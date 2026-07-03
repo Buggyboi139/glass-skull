@@ -70,14 +70,15 @@ The app settings default to this managed server path. External local builds can 
 
 ## App Workflow
 
-1. Configure the GGUF path, model alias, and llama.cpp server URL in `Settings`.
-2. Use `Settings` to inspect GGUF metadata and check the local server.
-3. Send a prompt in `Run`.
-4. If the local server exposes `/glass-skull/trace`, Glass Skull stores prompt tokens and layer input summaries.
-5. The app generates a run artifact containing prompt, output, trace rows, behavior scores, and diagnostics.
-6. `Map` renders the activation canvas and supporting tables.
-7. `Steer` validates optional direct activation node targets such as `L36-N175`; no selected nodes means no steering delta.
-8. `Reports` lists saved run reports.
+1. Start or point the app at a patched llama.cpp router server.
+2. Choose the active model from the Command Deck model dropdown. The router model list is auto-refreshed once on launch and can be refreshed manually from `Settings`.
+3. Use `Settings` to inspect GGUF metadata and check the local server when needed.
+4. Send a prompt in `Run`.
+5. If the local server exposes `/glass-skull/trace`, Glass Skull stores prompt tokens and layer input summaries.
+6. The app generates a run artifact containing prompt, output, trace rows, behavior scores, and diagnostics.
+7. `Map` renders the activation canvas and supporting tables.
+8. `Steer` validates optional direct activation node targets such as `L36-N175`; no selected nodes means no steering delta.
+9. `Reports` lists saved run reports.
 
 ## Data Layout
 

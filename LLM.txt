@@ -24,14 +24,15 @@ Minimal dependency set in `requirements.txt`: `streamlit`, `plotly`, `pandas`, `
 The normal local workflow is:
 
 1. Start the router-backed local llama.cpp server through `run_glass_skull.sh`, or point Settings at an already-running patched server.
-2. Choose the active router model from the Settings model dropdown. The dropdown is backed by `/v1/models` and cached in Streamlit session state because the router inventory only changes when the router restarts.
-3. Run a single prompt or batch from the Run tab.
-4. Optionally call `/glass-skull/trace` before generation to capture prompt tokens and `resid_pre` layer input activations.
-5. Generate through `/v1/chat/completions`, falling back to `/completion` only when the chat response has no usable assistant text.
-6. Persist a normalized run artifact under `data/experiments/<timestamp>_<run>/artifact.json`.
-7. Render the Map tab from the run artifact.
-8. Optionally select/tag nodes and use node IDs such as `L36-N175` as direct steering targets in the Steer tab.
-9. Write Markdown reports as `report.md` beside each artifact.
+2. On launch, the app makes one short-timeout `/v1/models` call and caches the router inventory in Streamlit session state. The inventory is reused because the router model list only changes when the router restarts.
+3. Choose the active router model from the Command Deck dropdown at the top of the app, or from the Settings dropdown. Selecting a different model loads `/glass-skull/info?model=<alias>` metadata and then reruns so model-dependent map/trace state is cleared before map widgets are created.
+4. Run a single prompt or batch from the Run tab.
+5. Optionally call `/glass-skull/trace` before generation to capture prompt tokens and `resid_pre` layer input activations.
+6. Generate through `/v1/chat/completions`, falling back to `/completion` only when the chat response has no usable assistant text.
+7. Persist a normalized run artifact under `data/experiments/<timestamp>_<run>/artifact.json`.
+8. Render the Map tab from the run artifact.
+9. Optionally select/tag nodes and use node IDs such as `L36-N175` as direct steering targets in the Steer tab.
+10. Write Markdown reports as `report.md` beside each artifact.
 
 Default local paths are in `glass_skull/config.py` and `glass_skull/llama_paths.py`. There is no hardcoded default GGUF path in the Python app anymore. `GLASS_SKULL_DEFAULT_GGUF_MODEL_PATH` may provide an optional manual single-model default, but the launcher defaults to llama.cpp router mode and generates `data/generated/router_models.ini` from `/home/dsmason321/models/Best`. Managed llama.cpp defaults:
 
@@ -56,12 +57,13 @@ The older multi-backend framing is gone in practice. `normalize_chat_backend()` 
 Important UI functions in `main.py`:
 
 - `render_run_section()`: single-message and batch controls, trace toggle, generation controls.
+- `render_command_deck_model_selector()`: top-level active router model dropdown backed by the cached `/v1/models` inventory.
 - `_run_single_prompt()`: trace then generate, persist artifact/report/log, update chat.
 - `_run_batch()`: run multiple prompts through `run_fuzz_experiment()`, persist artifact/report.
 - `render_map_section()`: build and render activation-map payload from the latest artifact.
 - `render_direct_activation_steering_panel()`: target-node text area, tag-based target selection, direction, strength, token scope, preview.
 - `render_reports_section()`: list saved reports.
-- `render_settings_expander()`: local server/model configuration.
+- `render_settings_expander()`: local server/model configuration and manual model-list refresh.
 
 The visual style is custom CSS in `glass_skull/ui_theme.py`; the activation-map renderer is a large HTML/JS payload in `glass_skull/activation_map_view.py`.
 

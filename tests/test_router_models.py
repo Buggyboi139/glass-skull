@@ -172,8 +172,39 @@ def test_settings_cache_router_model_dropdown_items() -> None:
     assert "cache_router_model_items(st.session_state" in source
     assert "cached_router_model_items(st.session_state)" in source
     assert "status_model_items or cached_router_model_items(st.session_state)" in source
-    assert "list_model_items(st.session_state.llama_url" not in source
+    assert "list_model_items(st.session_state.llama_url, timeout=ROUTER_MODEL_REFRESH_TIMEOUT)" in source
     assert '"router_model_items": None' not in source
+
+
+def test_app_auto_refreshes_router_models_on_launch() -> None:
+    source = Path("main.py").read_text(encoding="utf-8")
+    run_app_source = source.split("def run_app() -> None:", 1)[1]
+
+    assert "ROUTER_MODEL_REFRESH_TIMEOUT = 0.75" in source
+    assert '"router_models_auto_refreshed": False' in source
+    assert '"router_models_refreshed_url": ""' in source
+    assert "def auto_refresh_router_models_on_launch()" in source
+    assert "list_model_items(st.session_state.llama_url, timeout=ROUTER_MODEL_REFRESH_TIMEOUT)" in source
+    assert run_app_source.index("auto_refresh_router_models_on_launch()") < run_app_source.index("local_context =")
+
+
+def test_manual_refresh_marks_current_router_url_as_refreshed() -> None:
+    source = Path("main.py").read_text(encoding="utf-8")
+    check_source = source.split("def check_configured_server() -> None:", 1)[1].split("def render_server_status_panel()", 1)[0]
+
+    assert "st.session_state.router_models_auto_refreshed = True" in check_source
+    assert "st.session_state.router_models_refreshed_url = str(st.session_state.llama_url).strip()" in check_source
+    assert check_source.index("st.session_state.router_models_refreshed_url") < check_source.index("st.session_state.server_check_status")
+
+
+def test_command_deck_has_top_model_dropdown() -> None:
+    source = Path("main.py").read_text(encoding="utf-8")
+    run_app_source = source.split("def run_app() -> None:", 1)[1]
+
+    assert "def render_command_deck_model_selector()" in source
+    assert 'st.selectbox("Active model"' in source
+    assert "command_deck_model_selector" in source
+    assert run_app_source.index("render_command_deck_model_selector()") < run_app_source.index("render_run_section(")
 
 
 def test_map_token_dropdown_has_final_and_all_token_modes() -> None:

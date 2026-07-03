@@ -38,6 +38,7 @@ from glass_skull.llama_client import (
     check_server,
     direct_activation_steering_supported,
     get_glass_info,
+    list_model_items,
     tokenize_content,
     trace_glass_prompt,
     trace_vectors_supported,
@@ -48,6 +49,7 @@ from glass_skull.model_context import local_gguf_context
 from glass_skull.node_annotations import add_tag, delete_tag, list_tags_for_model, resolve_tagged_nodes, upsert_annotation
 from glass_skull.prompt_loader import load_jsonl, load_txt
 from glass_skull.reports import latest_reports, report_path_for_artifact, write_run_report
+from glass_skull.router_models import select_router_model_id
 from glass_skull.run_artifacts import (
     activation_path_df,
     batch_heatmap_df,
@@ -82,6 +84,7 @@ DEFAULT_CHAT_INPUT = "hi"
 DEFAULT_DIRECT_STEERING_STRENGTH = 0.4
 SEND_LIFECYCLE_LOG = LOG_DIR / "send_lifecycle.jsonl"
 AUTO_LOAD_ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
+ROUTER_MODEL_REFRESH_TIMEOUT = 0.75
 
 
 def normalize_chat_backend(label: str) -> str:
@@ -129,6 +132,8 @@ def init_state() -> None:
         "llama_url": "http://127.0.0.1:8080",
         "llama_status": None,
         "router_model_items": [],
+        "router_models_auto_refreshed": False,
+        "router_models_refreshed_url": "",
         "llama_model_alias": "",
         "llama_model_path": default_gguf_model_path_text(),
         "activeModelFingerprint": "",
@@ -357,7 +362,10 @@ def server_status_label(label: str, status) -> str:
 
 def check_configured_server() -> None:
     st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=st.session_state.llama_model_alias)
-    cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
+    model_items = cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
+    ensure_router_model_alias_from_items(model_items)
+    st.session_state.router_models_auto_refreshed = True
+    st.session_state.router_models_refreshed_url = str(st.session_state.llama_url).strip()
     st.session_state.server_check_status = server_status_label("Server", st.session_state.llama_status)
 
 
@@ -2063,6 +2071,58 @@ def cached_router_model_items(state) -> list[dict[str, Any]]:
     return _usable_router_model_items(state.get("router_model_items") or [])
 
 
+def ensure_router_model_alias_from_items(items: list[dict[str, Any]]) -> str:
+    usable = _usable_router_model_items(items)
+    current_alias = str(st.session_state.get("llama_model_alias") or "").strip()
+    option_ids = {_router_model_id(item) for item in usable}
+    preferred_alias = select_router_model_id(usable)
+    if preferred_alias and (not current_alias or current_alias not in option_ids):
+        st.session_state.llama_model_alias = preferred_alias
+        return preferred_alias
+    return current_alias
+
+
+def refresh_router_model_cache() -> list[dict[str, Any]]:
+    items = list_model_items(st.session_state.llama_url, timeout=ROUTER_MODEL_REFRESH_TIMEOUT)
+    usable = cache_router_model_items(st.session_state, items)
+    ensure_router_model_alias_from_items(usable)
+    return usable
+
+
+def auto_refresh_router_models_on_launch() -> None:
+    current_url = str(st.session_state.get("llama_url") or "").strip()
+    if (
+        st.session_state.get("router_models_auto_refreshed")
+        and st.session_state.get("router_models_refreshed_url") == current_url
+    ):
+        return
+    st.session_state.router_models_auto_refreshed = True
+    st.session_state.router_models_refreshed_url = current_url
+    try:
+        model_items = refresh_router_model_cache()
+        if model_items:
+            st.session_state.server_check_status = f"Model list: {len(model_items)} router models cached."
+    except Exception as exc:
+        st.session_state.server_check_status = f"Model list refresh failed: {exc}"
+
+
+def router_model_dropdown_items() -> list[dict[str, Any]]:
+    status_model_items = _router_model_items(st.session_state.llama_status)
+    if status_model_items:
+        cache_router_model_items(st.session_state, status_model_items)
+    model_items = status_model_items or cached_router_model_items(st.session_state)
+    ensure_router_model_alias_from_items(model_items)
+    return model_items
+
+
+def _router_model_selector_state(model_items: list[dict[str, Any]]) -> tuple[dict[str, str], list[str], str, int]:
+    labels = {_router_model_id(item): _router_model_label(item) for item in model_items}
+    option_ids = list(labels)
+    current_alias = str(st.session_state.get("llama_model_alias") or "").strip()
+    current_index = option_ids.index(current_alias) if current_alias in option_ids else 0
+    return labels, option_ids, current_alias, current_index
+
+
 def _router_model_status(item: dict[str, Any]) -> str:
     status = item.get("status")
     if isinstance(status, dict):
@@ -2088,32 +2148,53 @@ def _backend_info_model_path(info: dict | None) -> str:
     return ""
 
 
+def apply_router_model_selection(selected_model_alias: str) -> None:
+    selected_info = get_glass_info(st.session_state.llama_url, model_alias=selected_model_alias, timeout=300.0)
+    next_model_path = _backend_info_model_path(selected_info)
+    st.session_state.llama_model_alias = selected_model_alias
+    st.session_state.llama_model_path = next_model_path
+    st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=selected_model_alias, timeout=10.0)
+    cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
+
+
+def render_command_deck_model_selector() -> None:
+    model_items = router_model_dropdown_items()
+    selector_cols = st.columns([2.4, 1.6])
+    with selector_cols[0]:
+        if model_items:
+            labels, option_ids, current_alias, current_index = _router_model_selector_state(model_items)
+            selected_model_alias = st.selectbox("Active model", option_ids, index=current_index, format_func=lambda value: labels.get(value, value), key=f"command_deck_model_selector_{current_alias or 'unset'}")
+            if selected_model_alias != current_alias:
+                try:
+                    with st.spinner("Loading model metadata..."):
+                        apply_router_model_selection(selected_model_alias)
+                    st.session_state.settings_status = "Model changed. Cached backend info and trace artifacts were cleared."
+                    st.rerun()
+                except Exception as exc:
+                    st.session_state.settings_status = f"Model selection failed: {exc}"
+                    st.rerun()
+        else:
+            st.caption("Model list unavailable. Use Settings > Refresh models.")
+    with selector_cols[1]:
+        st.caption(f"Server: {st.session_state.llama_url}")
+        if model_items:
+            st.caption(f"Cached router models: {len(model_items)}")
+
+
 def render_settings_expander(local_context: dict) -> None:
     with st.expander("Settings", expanded=False):
         ui.section_header("Settings", "Local model, server, and default view configuration.")
         if st.session_state.get("settings_status"):
             st.info(st.session_state.settings_status)
         st.session_state.llama_url = st.text_input("Server URL", value=st.session_state.llama_url)
-        status_model_items = _router_model_items(st.session_state.llama_status)
-        if status_model_items:
-            cache_router_model_items(st.session_state, status_model_items)
-        model_items = status_model_items or cached_router_model_items(st.session_state)
+        model_items = router_model_dropdown_items()
         if model_items:
-            labels = {_router_model_id(item): _router_model_label(item) for item in model_items}
-            option_ids = list(labels)
-            current_alias = str(st.session_state.get("llama_model_alias") or "").strip()
-            current_index = option_ids.index(current_alias) if current_alias in option_ids else 0
-            selected_model_alias = st.selectbox("Model", option_ids, index=current_index, format_func=lambda value: labels.get(value, value))
+            labels, option_ids, current_alias, current_index = _router_model_selector_state(model_items)
+            selected_model_alias = st.selectbox("Model", option_ids, index=current_index, format_func=lambda value: labels.get(value, value), key=f"settings_model_selector_{current_alias or 'unset'}")
             if selected_model_alias != current_alias:
                 try:
                     with st.spinner("Loading model metadata..."):
-                        selected_info = get_glass_info(st.session_state.llama_url, model_alias=selected_model_alias, timeout=300.0)
-                        next_model_path = _backend_info_model_path(selected_info)
-                        st.session_state.llama_model_alias = selected_model_alias
-                        st.session_state.llama_model_path = next_model_path
-                        st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=selected_model_alias, timeout=10.0)
-                        cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
-                        invalidate_model_dependent_state(st.session_state, next_model_path, selected_model_alias)
+                        apply_router_model_selection(selected_model_alias)
                     st.session_state.settings_status = "Model changed. Cached backend info and trace artifacts were cleared."
                     st.rerun()
                 except Exception as exc:
@@ -2146,6 +2227,7 @@ def render_settings_expander(local_context: dict) -> None:
 
 def run_app() -> None:
     init_state()
+    auto_refresh_router_models_on_launch()
     invalidate_model_dependent_state(st.session_state, st.session_state.get("llama_model_path", ""), st.session_state.get("llama_model_alias", ""))
     active_backend = normalize_chat_backend(CHAT_BACKEND_LOCAL)
     local_context = local_gguf_context(st.session_state.get("llama_model_path", ""), st.session_state.get("llama_model_alias", ""), active_backend)
@@ -2171,6 +2253,7 @@ def run_app() -> None:
     ui.render_scroll_nav()
     ui.title_anchor("command_deck", "Command Deck")
     st.markdown('<div class="gs-command-deck">Command Deck</div>', unsafe_allow_html=True)
+    render_command_deck_model_selector()
     render_run_section(active_backend, summary, local_glass_info, local_steering_supported, include_trace_vectors)
     render_tokenization_panel(active_backend)
     try:
