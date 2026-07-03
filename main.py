@@ -465,6 +465,7 @@ def apply_map_component_selection(selection: dict[str, Any] | None, groups: list
     changed = st.session_state.get("map_annotation_selected_group") != selected_group
     if changed:
         st.session_state.map_annotation_selected_group = selected_group
+        st.session_state.map_annotation_selected_group_widget = selected_group
     if selection.get("type") == "glass-skull-map-node-send-to-steering":
         target = selected_activation_target_from_group(group)
         node_id = str(target["node_id"])
@@ -498,13 +499,18 @@ def render_node_annotation_inspector(payload: dict, artifact: dict | None = None
     selected_key = st.session_state.get("map_annotation_selected_group") or str((payload.get("diagnostics", {}).get("selectedGroup") or {}).get("groupId") or "")
     if selected_key not in labels:
         selected_key = next(iter(labels))
+    widget_key = "map_annotation_selected_group_widget"
+    if st.session_state.get(widget_key) not in labels:
+        st.session_state[widget_key] = selected_key
     selected_group_id = st.selectbox(
         "Node/cluster",
         list(labels),
         format_func=lambda value: labels.get(value, str(value)),
         index=list(labels).index(selected_key),
-        key="map_annotation_selected_group",
+        key=widget_key,
     )
+    if st.session_state.get("map_annotation_selected_group") != selected_group_id:
+        st.session_state.map_annotation_selected_group = selected_group_id
     st.caption("Use this Node/cluster selector as the source of truth for steering. Box 1 and Box 2 node clicks sync this selector.")
     group = next((item for item in groups if str(item.get("groupId")) == str(selected_group_id)), groups[0])
     annotation_ids = [item for item in group.get("annotationIds", []) if item]

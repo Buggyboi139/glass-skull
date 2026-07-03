@@ -166,6 +166,15 @@ def test_tokenize_content_includes_resolved_router_model(monkeypatch: pytest.Mon
     assert result["token_rows"][0]["id"] == 654
 
 
+def test_map_annotation_widget_uses_separate_widget_state_key() -> None:
+    source = Path("main.py").read_text(encoding="utf-8")
+
+    assert '"map_annotation_selected_group": ""' in source
+    assert 'widget_key = "map_annotation_selected_group_widget"' in source
+    assert "key=widget_key" in source
+    assert 'key="map_annotation_selected_group",' not in source
+
+
 def test_chat_completion_observes_primary_and_fallback_payloads(monkeypatch: pytest.MonkeyPatch) -> None:
     import glass_skull.llama_client as llama_client
 
