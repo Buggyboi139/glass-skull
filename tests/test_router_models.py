@@ -181,5 +181,6 @@ def test_map_token_dropdown_has_final_and_all_token_modes() -> None:
 
     assert '"map_token_selection_mode": "final_prompt_token"' in source
     assert "Final token per prompt" in source
+    assert "First context token" in source
     assert "All prompt tokens" in source
     assert '"token_selection_mode": st.session_state.map_token_selection_mode' in source

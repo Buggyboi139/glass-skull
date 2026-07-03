@@ -248,7 +248,8 @@ Visualization modes:
 Token selection modes:
 
 - `final_prompt_token`: default for map rendering. In batch overlay this chooses one path per prompt using each prompt's highest available token index. Different prompts may therefore render different token indices, and `rendererOptions.selectedTokenId` remains null.
-- `all_prompt_tokens`: renders all available prompt-token paths for aggregate coverage. This is useful for "which nodes mattered anywhere in the prompt," but it hides token-by-token causality.
+- `first_context_token`: chooses one path per prompt using each prompt's lowest available token index.
+- `all_prompt_tokens`: renders a capped preview of prompt-token paths for aggregate coverage. This is useful for "which nodes mattered anywhere in the prompt," but it hides token-by-token causality and can be large, so the payload strips raw vectors from path node dumps and reports cap diagnostics in `diagnostics.tokenSelection*`.
 - `specific_token`: numeric token selection from the UI. This filters all prompts to the requested token index.
 
 Layer resolution is deliberately conservative:

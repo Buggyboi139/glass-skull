@@ -32,6 +32,7 @@ PROMPT_PATH_PALETTE = (
 PROMPT_LEGEND_LIMIT = 10
 PROMPT_REUSE_OPACITIES = (1.0, 0.82, 0.68, 0.56)
 PROMPT_REUSE_DASHES = ([], [12, 6], [4, 5], [14, 4, 4, 4])
+ALL_PROMPT_TOKEN_PATH_LIMIT = 120
 COMPARE_UNIQUE_A_COLOR = "#FF4D5E"
 COMPARE_UNIQUE_A_RGB = [255, 77, 94]
 COMPARE_UNIQUE_B_COLOR = "#A855F7"
@@ -1238,6 +1239,8 @@ def _filter_rows_for_renderer(
 def _normalise_token_selection_mode(value: str | None, selected_token: int | None) -> str:
     if selected_token is not None:
         return "specific_token"
+    if value == "first_context_token":
+        return "first_context_token"
     if value == "all_prompt_tokens":
         return "all_prompt_tokens"
     return "final_prompt_token"
@@ -1265,6 +1268,29 @@ def _final_token_paths_by_prompt(paths: list[ActivationPath]) -> list[Activation
         if path_token > current_token:
             selected[key] = path
     return [selected[key] for key in sorted(selected)]
+
+
+def _first_token_paths_by_prompt(paths: list[ActivationPath]) -> list[ActivationPath]:
+    selected: dict[tuple[str, str], ActivationPath] = {}
+    for path in paths:
+        key = (_string_id(path.batch_id), _string_id(path.prompt_id))
+        current = selected.get(key)
+        if current is None:
+            selected[key] = path
+            continue
+        current_token = current.token_id if current.token_id is not None else 10**12
+        path_token = path.token_id if path.token_id is not None else 10**12
+        if path_token < current_token:
+            selected[key] = path
+    return [selected[key] for key in sorted(selected)]
+
+
+def _limit_token_paths(paths: list[ActivationPath], limit: int) -> tuple[list[ActivationPath], int, bool]:
+    effective_limit = max(1, int(limit or ALL_PROMPT_TOKEN_PATH_LIMIT))
+    uncapped_count = len(paths)
+    if uncapped_count <= effective_limit:
+        return paths, uncapped_count, False
+    return paths[:effective_limit], uncapped_count, True
 
 
 def _filter_rows_for_paths(rows: list[dict[str, Any]], paths: list[ActivationPath]) -> list[dict[str, Any]]:
@@ -1359,6 +1385,7 @@ def build_activation_map(
     selected_prompt: Any = None,
     selected_token: int | None = None,
     token_selection_mode: str = "final_prompt_token",
+    all_token_path_limit: int = ALL_PROMPT_TOKEN_PATH_LIMIT,
     compare_prompt: Any = None,
     top_k: int = DEFAULT_TOP_K,
 ) -> ActivationMap:
@@ -1401,10 +1428,25 @@ def build_activation_map(
             paths = [path for path in paths if _string_id(path.prompt_id) == _string_id(first_prompt)]
     if selected_token is not None and mode in {"single_prompt", "batch_overlay"}:
         paths = [path for path in paths if path.token_id == selected_token]
-    elif mode in {"single_prompt", "batch_overlay"} and paths and resolved_token_selection_mode == "final_prompt_token":
-        paths = _final_token_paths_by_prompt(paths)
+    elif mode in {"single_prompt", "batch_overlay"} and paths:
+        if resolved_token_selection_mode == "final_prompt_token":
+            paths = _final_token_paths_by_prompt(paths)
+        elif resolved_token_selection_mode == "first_context_token":
+            paths = _first_token_paths_by_prompt(paths)
     if mode in {"aggregate_heatmap", "compare_prompts"}:
         paths = []
+
+    path_count_uncapped = len(paths)
+    token_selection_capped = False
+    token_selection_path_limit = None
+    if mode in {"single_prompt", "batch_overlay"} and resolved_token_selection_mode == "all_prompt_tokens":
+        paths, path_count_uncapped, token_selection_capped = _limit_token_paths(paths, all_token_path_limit)
+        token_selection_path_limit = max(1, int(all_token_path_limit or ALL_PROMPT_TOKEN_PATH_LIMIT))
+        if token_selection_capped:
+            warnings.append(
+                f"All prompt tokens capped at {token_selection_path_limit} rendered paths out of {path_count_uncapped}. "
+                "Use a specific token or final/first token mode for full-detail inspection."
+            )
 
     path_incomplete_warnings = _path_completeness_warnings(paths, render_bounds.last_layer)
     warnings.extend(path_incomplete_warnings)
@@ -1412,7 +1454,7 @@ def build_activation_map(
     selected_prompt_id = selected_prompt if selected_prompt is not None else (paths[0].prompt_id if paths else None)
     selected_token_id = selected_token if resolved_token_selection_mode == "specific_token" else None
     selected_batch_id = paths[0].batch_id if paths else None
-    if mode in {"single_prompt", "batch_overlay"} and resolved_token_selection_mode == "final_prompt_token":
+    if mode in {"single_prompt", "batch_overlay"} and resolved_token_selection_mode in {"final_prompt_token", "first_context_token", "all_prompt_tokens"}:
         renderer_rows = _filter_rows_for_paths(rows, paths)
     else:
         renderer_rows = _filter_rows_for_renderer(
@@ -1454,6 +1496,10 @@ def build_activation_map(
         "selectedPromptId": selected_prompt_id,
         "selectedTokenId": selected_token_id,
         "tokenSelectionMode": resolved_token_selection_mode,
+        "tokenSelectionPathLimit": token_selection_path_limit,
+        "tokenSelectionPathCountUncapped": path_count_uncapped,
+        "tokenSelectionPathCountRendered": len(paths),
+        "tokenSelectionCapped": token_selection_capped,
         "comparePromptId": compare_prompt,
         "modelMeta": model_meta,
         "renderLayerSource": render_bounds.source,
@@ -2021,6 +2067,13 @@ def _nearest_render_layer(target: int | None, layer_ids: list[int]) -> int | Non
     return min(layer_ids, key=lambda layer: (abs(layer - target), layer))
 
 
+def _serializable_path_node(node: ActivationNode) -> dict[str, Any]:
+    data = asdict(node)
+    data.pop("vector", None)
+    data.pop("prompt_observations", None)
+    return data
+
+
 def _path_rows(
     paths: list[ActivationPath],
     render_bounds: RenderLayerBounds,
@@ -2091,7 +2144,7 @@ def _path_rows(
             "tokenId": path.token_id,
             "tokenIndex": path.token_id,
             "points": points,
-            "nodes": [asdict(node) for node in path.nodes],
+            "nodes": [_serializable_path_node(node) for node in path.nodes],
             "edges": [
                 {
                     "runId": edge.run_id,
@@ -2491,6 +2544,7 @@ def build_activation_map_payload(
     selected_prompt: Any = None,
     selected_token: int | None = None,
     token_selection_mode: str = "final_prompt_token",
+    all_token_path_limit: int = ALL_PROMPT_TOKEN_PATH_LIMIT,
     compare_prompt: Any = None,
     top_k: int = DEFAULT_TOP_K,
     compare_activation_threshold: float = COMPARE_DEFAULT_NORMALIZED_THRESHOLD,
@@ -2516,6 +2570,7 @@ def build_activation_map_payload(
         selected_prompt=selected_prompt,
         selected_token=selected_token,
         token_selection_mode=token_selection_mode,
+        all_token_path_limit=all_token_path_limit,
         compare_prompt=compare_prompt,
         top_k=top_k,
     )

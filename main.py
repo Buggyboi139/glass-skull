@@ -1823,6 +1823,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
     with map_cols[3]:
         token_labels = {
             "final_prompt_token": "Final token per prompt",
+            "first_context_token": "First context token",
             "all_prompt_tokens": "All prompt tokens",
         }
         token_choices = list(token_labels) + [f"token:{item}" for item in token_options]

@@ -156,6 +156,26 @@ def test_batch_overlay_defaults_to_each_prompts_final_token() -> None:
     assert {group["groupId"] for group in payload["nodeGroups"]}.isdisjoint({"L0-N1"})
 
 
+def test_batch_overlay_can_show_each_prompts_first_context_token() -> None:
+    payload = build_activation_map_payload(
+        _multi_token_batch_artifact(),
+        {"model_name": "local", "layers": 2, "d_model": 64},
+        visualization_mode="batch_overlay",
+        selected_token=None,
+        token_selection_mode="first_context_token",
+    )
+
+    assert {
+        (path["promptId"], path["tokenIndex"])
+        for path in payload["activationPaths"]
+    } == {(0, 0), (7, 0)}
+    assert payload["rendererOptions"]["selectedTokenId"] is None
+    assert payload["rendererOptions"]["tokenSelectionMode"] == "first_context_token"
+    assert payload["diagnostics"]["tokenSelectionMode"] == "first_context_token"
+    assert {group["groupId"] for group in payload["nodeGroups"]} >= {"L0-N1"}
+    assert {group["groupId"] for group in payload["nodeGroups"]}.isdisjoint({"L0-N21", "L0-N31"})
+
+
 def test_batch_overlay_can_show_all_prompt_tokens_or_a_manual_token() -> None:
     artifact = _multi_token_batch_artifact()
 
@@ -185,6 +205,64 @@ def test_batch_overlay_can_show_all_prompt_tokens_or_a_manual_token() -> None:
     } == {(0, 0), (7, 0)}
     assert token_zero["rendererOptions"]["selectedTokenId"] == 0
     assert token_zero["rendererOptions"]["tokenSelectionMode"] == "specific_token"
+
+
+def test_all_prompt_tokens_caps_paths_and_removes_raw_vectors_from_path_nodes() -> None:
+    prompts = []
+    for prompt_id in range(2):
+        trace_rows = []
+        for token_index in range(3):
+            trace_rows.append(
+                {
+                    "layer": 0,
+                    "stream": "resid_pre",
+                    "token_index": token_index,
+                    "token": f"p{prompt_id}-t{token_index}",
+                    "activation_norm": 1.0,
+                    "vector": [float(token_index + prompt_id), 0.0, 0.0, 0.0],
+                }
+            )
+        prompts.append(
+            {
+                "prompt_id": prompt_id,
+                "label": f"prompt-{prompt_id}",
+                "prompt": f"Prompt {prompt_id}",
+                "output": "ok",
+                "trace_rows": normalize_llama_trace(
+                    {
+                        "activations": {"supported": True, "vectors": True, "n_embd": 4},
+                        "layer_inputs": trace_rows,
+                    },
+                    prompt_id=prompt_id,
+                    label=f"prompt-{prompt_id}",
+                    metadata={"run_id": "many_tokens"},
+                ),
+            }
+        )
+    artifact = build_run_artifact(
+        run_id="many_tokens",
+        mode="Batch run",
+        backend="llama.cpp",
+        model="local",
+        prompts=prompts,
+    )
+
+    payload = build_activation_map_payload(
+        artifact,
+        {"model_name": "local", "layers": 1, "d_model": 4},
+        visualization_mode="batch_overlay",
+        selected_token=None,
+        token_selection_mode="all_prompt_tokens",
+        all_token_path_limit=3,
+    )
+
+    assert len(payload["activationPaths"]) == 3
+    assert payload["diagnostics"]["tokenSelectionPathCountUncapped"] == 6
+    assert payload["diagnostics"]["tokenSelectionPathCountRendered"] == 3
+    assert payload["diagnostics"]["tokenSelectionPathLimit"] == 3
+    assert payload["diagnostics"]["tokenSelectionCapped"] is True
+    assert any("All prompt tokens capped" in warning for warning in payload["diagnostics"]["warnings"])
+    assert all("vector" not in node for path in payload["activationPaths"] for node in path["nodes"])
 
 
 def test_compare_prompt_payload_marks_unique_a_red_and_unique_b_purple_without_mutating_artifact() -> None:
