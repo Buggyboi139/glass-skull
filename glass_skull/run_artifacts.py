@@ -202,11 +202,12 @@ def build_run_artifact(
     unavailable_count = 0
 
     for idx, prompt in enumerate(prompts):
-        trace_rows = list(prompt.get("trace_rows") or [])
+        original_trace_rows = list(prompt.get("trace_rows") or [])
+        trace_rows_count += sum(1 for row in original_trace_rows if row.get("trace_available", True))
+        unavailable_count += sum(1 for row in original_trace_rows if row.get("trace_available") is False)
+        trace_rows = original_trace_rows
         if any(row.get("trace_available", True) for row in trace_rows):
             trace_rows = [row for row in trace_rows if row.get("trace_available", True)]
-        trace_rows_count += sum(1 for row in trace_rows if row.get("trace_available", True))
-        unavailable_count += sum(1 for row in trace_rows if row.get("trace_available") is False)
         if prompt.get("error"):
             error_count += 1
         if prompt.get("elapsed_ms") is not None:

@@ -1,0 +1,517 @@
+from __future__ import annotations
+
+import ast
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from glass_skull.direct_activation_steering import selected_activation_target_from_group
+from glass_skull.prompt_loader import PromptItem
+from glass_skull.run_artifacts import build_run_artifact
+from glass_skull.ui_local import append_map_batch_history, batch_items_from_inputs
+
+
+class RerunSignal(BaseException):
+    pass
+
+
+class SessionState(dict):
+    def __getattr__(self, key: str) -> Any:
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        self[key] = value
+
+
+class FakeStatus:
+    def __init__(self, app: "FakeStreamlit") -> None:
+        self.app = app
+        self.lines: list[str] = []
+        self.updates: list[dict[str, Any]] = []
+
+    def __enter__(self) -> "FakeStatus":
+        self.app.status_blocks.append(self)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+    def write(self, value: str) -> None:
+        self.lines.append(str(value))
+
+    def update(self, **kwargs: Any) -> None:
+        self.updates.append(dict(kwargs))
+
+
+class FakePlaceholder:
+    def __init__(self, app: "FakeStreamlit") -> None:
+        self.app = app
+        self.messages: list[str] = []
+        self.cleared = False
+
+    def info(self, value: str) -> None:
+        self.messages.append(str(value))
+
+    def empty(self) -> None:
+        self.cleared = True
+
+
+class FakeProgress:
+    def __init__(self, app: "FakeStreamlit", initial: float) -> None:
+        self.app = app
+        self.values = [initial]
+        self.cleared = False
+
+    def progress(self, value: float) -> None:
+        self.values.append(value)
+
+    def empty(self) -> None:
+        self.cleared = True
+
+
+class FakeStreamlit:
+    def __init__(self) -> None:
+        self.session_state = SessionState(
+            chat_messages=[],
+            llama_model_alias="local",
+            llama_model_path="/models/local.gguf",
+            llama_server_bin="/repo/managed/llama.cpp-glass/build/bin/llama-server",
+            local_dashboard_trace_meta={},
+            behavior_profile="concise_helpfulness",
+            behavior_run_history=[],
+            map_batch_history=[],
+            map_batch_index=-1,
+            last_behavior_artifact=None,
+            last_behavior_scores=pd.DataFrame(),
+            send_busy=False,
+        )
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+        self.infos: list[str] = []
+        self.successes: list[str] = []
+        self.status_blocks: list[FakeStatus] = []
+        self.progress_blocks: list[FakeProgress] = []
+        self.placeholders: list[FakePlaceholder] = []
+
+    def warning(self, value: str) -> None:
+        self.warnings.append(str(value))
+
+    def error(self, value: str) -> None:
+        self.errors.append(str(value))
+
+    def info(self, value: str) -> None:
+        self.infos.append(str(value))
+
+    def success(self, value: str) -> None:
+        self.successes.append(str(value))
+
+    def status(self, *args: Any, **kwargs: Any) -> FakeStatus:
+        return FakeStatus(self)
+
+    def progress(self, initial: float) -> FakeProgress:
+        progress = FakeProgress(self, initial)
+        self.progress_blocks.append(progress)
+        return progress
+
+    def empty(self) -> FakePlaceholder:
+        placeholder = FakePlaceholder(self)
+        self.placeholders.append(placeholder)
+        return placeholder
+
+    def rerun(self) -> None:
+        raise RerunSignal()
+
+
+def load_main_functions(names: set[str], namespace: dict[str, Any]) -> dict[str, Any]:
+    source = Path("main.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    found = {node.name for node in body}
+    missing = names - found
+    assert not missing, f"missing main.py functions: {sorted(missing)}"
+    ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    exec(compile(ast.Module(body=body, type_ignores=[]), "main.py", "exec"), namespace)
+    return {name: namespace[name] for name in names}
+
+
+def fake_artifact(run_id: str, prompts: list[dict[str, Any]]) -> dict[str, Any]:
+    return build_run_artifact(
+        run_id=run_id,
+        mode="Batch run" if len(prompts) > 1 else "Single message",
+        backend="llama.cpp",
+        model="local",
+        prompts=[
+            {
+                "prompt_id": prompt.get("prompt_id", index),
+                "label": prompt.get("label", f"prompt-{index}"),
+                "prompt": prompt["prompt"],
+                "output": prompt.get("output", ""),
+                "error": prompt.get("error"),
+                "trace_rows": prompt.get("trace_rows", []),
+                "metadata": {"run_id": run_id},
+            }
+            for index, prompt in enumerate(prompts)
+        ],
+    )
+
+
+def base_namespace(st: FakeStreamlit, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    events = events if events is not None else []
+
+    def store_behavior_artifact(artifact: dict[str, Any]) -> pd.DataFrame:
+        st.session_state.last_behavior_artifact = artifact
+        st.session_state.last_behavior_scores = pd.DataFrame()
+        return st.session_state.last_behavior_scores
+
+    return {
+        "Any": Any,
+        "datetime": datetime,
+        "pd": pd,
+        "time": time,
+        "traceback": traceback,
+        "st": st,
+        "append_map_batch_history": append_map_batch_history,
+        "active_model_label": lambda: "local",
+        "new_run_id": lambda prefix="run": f"{prefix}_test",
+        "_active_backend_url": lambda chat_backend: "http://127.0.0.1:8080",
+        "managed_backend_process_model_path": lambda value=None: "/models/local.gguf",
+        "resolve_trace_plan": lambda *args, **kwargs: {"layers": [0], "backend_info": {"capabilities": {"trace": {"layer_inputs": {"supported": True}}}}},
+        "trace_vectors_supported": lambda info: True,
+        "trace_glass_prompt": lambda *args, **kwargs: {"layer_inputs": []},
+        "set_local_dashboard_trace": lambda *args, **kwargs: None,
+        "get_glass_info": lambda *args, **kwargs: {"capabilities": {"direct_activation_steering": {"supported": True}}},
+        "direct_activation_steering_supported": lambda info: True,
+        "chat_completion": lambda *args, **kwargs: "assistant reply",
+        "record_last_sent_payload": lambda *args, **kwargs: None,
+        "save_chat": lambda messages: None,
+        "single_trace_artifact_from_llama": lambda trace_payload, dash_meta, output="", error=None, trace_error=None: fake_artifact(
+            st.session_state.active_run_id,
+            [{"prompt_id": 0, "prompt": dash_meta.get("prompt", ""), "output": output, "error": error}],
+        ),
+        "store_behavior_artifact": store_behavior_artifact,
+        "persist_single_run_artifact": lambda *args, **kwargs: None,
+        "log_run": lambda *args, **kwargs: None,
+        "log_send_event": lambda event, **fields: events.append({"event": event, **fields}),
+    }
+
+
+def run_single(namespace: dict[str, Any], *, auto_trace: bool = False) -> None:
+    funcs = load_main_functions({"chat_history_for_send", "reset_map_selection_for_new_run", "_request_rerender_log", "_run_single_prompt"}, namespace)
+    try:
+        funcs["_run_single_prompt"](
+            "hello",
+            "llama.cpp",
+            {"layers": 1},
+            auto_trace,
+            16,
+            0.2,
+            True,
+            {"capabilities": {"direct_activation_steering": {"supported": True}}},
+            True,
+            {"enabled": True, "targets": []},
+            None,
+        )
+    except RerunSignal:
+        pass
+
+
+def run_batch(namespace: dict[str, Any], prompt_items: list[PromptItem]) -> None:
+    funcs = load_main_functions({"batch_chat_messages", "reset_map_selection_for_new_run", "_request_rerender_log", "_run_batch"}, namespace)
+    try:
+        funcs["_run_batch"](
+            prompt_items,
+            "llama.cpp",
+            {"layers": 1},
+            False,
+            16,
+            0.2,
+            True,
+            {"capabilities": {"direct_activation_steering": {"supported": True}}},
+            True,
+            {"enabled": True, "targets": []},
+            None,
+        )
+    except RerunSignal:
+        pass
+
+
+def test_batch_parser_ignores_empty_lines_and_preserves_valid_prompts() -> None:
+    items = batch_items_from_inputs(pasted_payload="\n alpha \n\nbeta\n   \ngamma  ")
+
+    assert [item.prompt for item in items] == ["alpha", "beta", "gamma"]
+    assert [item.prompt_id for item in items] == [0, 1, 2]
+
+
+def test_direct_steering_quick_toggle_off_stores_strength_and_sets_zero() -> None:
+    st = FakeStreamlit()
+    st.session_state.direct_steering_strength = 0.65
+    namespace = base_namespace(st)
+    namespace["DEFAULT_DIRECT_STEERING_STRENGTH"] = 0.4
+    funcs = load_main_functions({"_state_float", "apply_direct_steering_quick_toggle"}, namespace)
+
+    funcs["apply_direct_steering_quick_toggle"](False)
+
+    assert st.session_state.direct_steering_strength == 0.0
+    assert st.session_state.direct_steering_previous_strength == 0.65
+
+
+def test_direct_steering_quick_toggle_on_restores_previous_strength() -> None:
+    st = FakeStreamlit()
+    st.session_state.direct_steering_strength = 0.0
+    st.session_state.direct_steering_previous_strength = 0.65
+    namespace = base_namespace(st)
+    namespace["DEFAULT_DIRECT_STEERING_STRENGTH"] = 0.4
+    funcs = load_main_functions({"_state_float", "apply_direct_steering_quick_toggle"}, namespace)
+
+    funcs["apply_direct_steering_quick_toggle"](True)
+
+    assert st.session_state.direct_steering_strength == 0.65
+    assert st.session_state.direct_steering_previous_strength == 0.65
+
+
+def test_map_send_to_steering_fills_target_and_requests_rerun() -> None:
+    st = FakeStreamlit()
+    st.session_state.map_annotation_selected_group = ""
+    st.session_state.direct_steering_targets = ""
+    namespace = base_namespace(st)
+    namespace["selected_activation_target_from_group"] = selected_activation_target_from_group
+    funcs = load_main_functions({"apply_map_component_selection", "handle_map_component_selection"}, namespace)
+
+    with pytest.raises(RerunSignal):
+        funcs["handle_map_component_selection"](
+            {"type": "glass-skull-map-node-send-to-steering", "sourcePane": "box1-node", "groupId": "L10-N1875", "layerId": "L10"},
+            [{"groupId": "L10-N1875", "nodeId": "L10-N1875", "layerId": "L10"}],
+        )
+
+    assert st.session_state.map_annotation_selected_group == "L10-N1875"
+    assert st.session_state.direct_steering_targets == "L10-N1875"
+
+
+def test_single_send_updates_state_and_clears_busy_on_success() -> None:
+    st = FakeStreamlit()
+    namespace = base_namespace(st)
+
+    run_single(namespace)
+
+    assert st.session_state.chat_messages[-2]["content"] == "hello"
+    assert st.session_state.chat_messages[-1]["content"] == "assistant reply"
+    assert st.session_state.last_run_status["generation_error"] is None
+    assert st.session_state.send_busy is False
+
+
+def test_single_trace_failure_does_not_suppress_chat_and_generation_runs_first() -> None:
+    st = FakeStreamlit()
+    order: list[str] = []
+    namespace = base_namespace(st)
+
+    def chat_completion(*args: Any, **kwargs: Any) -> str:
+        order.append("chat")
+        return "assistant reply"
+
+    def trace_glass_prompt(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        order.append("trace")
+        raise RuntimeError("trace socket closed")
+
+    namespace["chat_completion"] = chat_completion
+    namespace["trace_glass_prompt"] = trace_glass_prompt
+
+    run_single(namespace, auto_trace=True)
+
+    assert order.index("chat") < order.index("trace")
+    assert st.session_state.chat_messages[-1]["content"] == "assistant reply"
+    assert st.session_state.last_run_status["trace_error"] == "trace socket closed"
+    assert st.session_state.send_busy is False
+
+
+def test_single_map_artifact_failure_does_not_suppress_chat_response() -> None:
+    st = FakeStreamlit()
+    namespace = base_namespace(st)
+    namespace["single_trace_artifact_from_llama"] = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("artifact write failed"))
+
+    run_single(namespace)
+
+    assert st.session_state.chat_messages[-1]["content"] == "assistant reply"
+    assert st.session_state.last_run_status["map_error"] == "artifact write failed"
+    assert st.session_state.send_busy is False
+
+
+def test_batch_send_updates_chat_state_and_one_latest_map_history_item() -> None:
+    st = FakeStreamlit()
+    st.session_state.map_selected_batch = "batch-1"
+    st.session_state.map_selected_prompt = "1"
+    st.session_state.map_selected_token = 4
+    namespace = base_namespace(st)
+    prompts = [
+        PromptItem(prompt_id=0, prompt="alpha"),
+        PromptItem(prompt_id=1, prompt="beta"),
+        PromptItem(prompt_id=2, prompt="gamma"),
+    ]
+    artifact = fake_artifact(
+        "batch_test",
+        [
+            {"prompt_id": 0, "prompt": "alpha", "output": "A"},
+            {"prompt_id": 1, "prompt": "beta", "output": "B"},
+            {"prompt_id": 2, "prompt": "gamma", "output": "C"},
+        ],
+    )
+
+    namespace["run_fuzz_experiment"] = lambda **kwargs: {
+        "summary": {
+            "run_id": "batch_test",
+            "prompt_count": 3,
+            "error_count": 0,
+            "trace_supported": False,
+            "artifact_path": "/tmp/artifact.json",
+            "report_path": "/tmp/report.md",
+        },
+        "records": [
+            {"prompt": "alpha", "output": "A", "error": None},
+            {"prompt": "beta", "output": "B", "error": None},
+            {"prompt": "gamma", "output": "C", "error": None},
+        ],
+        "artifact": artifact,
+    }
+
+    run_batch(namespace, prompts)
+
+    assert "Batch run: 3 prompts" in st.session_state.chat_messages[-2]["content"]
+    assert "alpha" in st.session_state.chat_messages[-1]["content"]
+    assert "A" in st.session_state.chat_messages[-1]["content"]
+    assert st.session_state.last_run_status["trace_error"] is None
+    assert len(st.session_state.map_batch_history) == 1
+    assert st.session_state.map_batch_history[0]["artifact"]["run_id"] == "batch_test"
+    assert st.session_state.map_batch_index == 0
+    assert st.session_state.map_selected_batch is None
+    assert st.session_state.map_selected_prompt is None
+    assert st.session_state.map_selected_token is None
+    assert st.session_state.send_busy is False
+
+
+def test_batch_per_prompt_errors_are_visible_and_busy_clears() -> None:
+    st = FakeStreamlit()
+    namespace = base_namespace(st)
+    prompts = [PromptItem(prompt_id=0, prompt="alpha"), PromptItem(prompt_id=1, prompt="beta")]
+    artifact = fake_artifact(
+        "batch_test",
+        [
+            {"prompt_id": 0, "prompt": "alpha", "output": "", "error": "backend timeout"},
+            {"prompt_id": 1, "prompt": "beta", "output": "B", "error": None},
+        ],
+    )
+    namespace["run_fuzz_experiment"] = lambda **kwargs: {
+        "summary": {
+            "run_id": "batch_test",
+            "prompt_count": 2,
+            "error_count": 1,
+            "trace_supported": False,
+            "artifact_path": "/tmp/artifact.json",
+            "report_path": "/tmp/report.md",
+        },
+        "records": [
+            {"prompt": "alpha", "output": "", "error": "backend timeout"},
+            {"prompt": "beta", "output": "B", "error": None},
+        ],
+        "artifact": artifact,
+    }
+
+    run_batch(namespace, prompts)
+
+    assert "1/2 prompts failed" in st.session_state.last_run_status["generation_error"]
+    assert "backend timeout" in st.session_state.chat_messages[-1]["content"]
+    assert st.session_state.send_busy is False
+
+
+def test_batch_backend_exception_surfaces_error_logs_traceback_and_clears_busy() -> None:
+    st = FakeStreamlit()
+    events: list[dict[str, Any]] = []
+    namespace = base_namespace(st, events)
+    namespace["run_fuzz_experiment"] = lambda **kwargs: (_ for _ in ()).throw(RuntimeError("backend offline"))
+
+    run_batch(namespace, [PromptItem(prompt_id=0, prompt="alpha")])
+
+    assert any("backend offline" in error for error in st.errors)
+    assert st.session_state.last_run_status["generation_error"] == "backend offline"
+    assert st.session_state.send_busy is False
+    failure_events = [event for event in events if event["event"] == "request_completed" and event.get("success") is False]
+    assert failure_events
+    assert "Traceback" in failure_events[-1]["traceback"]
+
+
+def test_no_global_llama_cpp_fallback_path() -> None:
+    checked = [
+        Path("run_glass_skull.sh"),
+        Path("glass_skull/llama_paths.py"),
+        Path("scripts/setup_llama_cpp_glass.py"),
+    ]
+
+    for path in checked:
+        source = path.read_text(encoding="utf-8")
+        assert "/home/dsmason321/llama.cpp" not in source
+
+    assert "managed/llama.cpp-glass/build/bin/llama-server" in Path("run_glass_skull.sh").read_text(encoding="utf-8")
+
+
+def test_latest_run_artifacts_uses_summary_without_loading_artifact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import glass_skull.experiment_store as experiment_store
+
+    exp_dir = tmp_path / "20260630_batch"
+    exp_dir.mkdir()
+    (exp_dir / "artifact.json").write_text("{this would fail if loaded", encoding="utf-8")
+    (exp_dir / "summary.json").write_text(
+        '{"run_id":"batch_test","mode":"Batch run","chat_backend":"llama.cpp","artifact_path":"%s"}'
+        % str(exp_dir / "artifact.json"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(experiment_store, "EXPERIMENT_DIR", tmp_path)
+
+    rows = experiment_store.latest_run_artifacts(limit=5)
+
+    assert rows == [{
+        "name": "20260630_batch",
+        "path": str(exp_dir),
+        "artifact_path": str(exp_dir / "artifact.json"),
+        "run_id": "batch_test",
+        "mode": "Batch run",
+        "backend": "llama.cpp",
+        "model": "",
+        "created_at": "",
+        "summary": {
+            "run_id": "batch_test",
+            "mode": "Batch run",
+            "chat_backend": "llama.cpp",
+            "artifact_path": str(exp_dir / "artifact.json"),
+        },
+    }]
+
+
+def test_latest_saved_behavior_artifact_skips_oversized_autoload(tmp_path: Path) -> None:
+    st = FakeStreamlit()
+    artifact_path = tmp_path / "artifact.json"
+    artifact_path.write_text("01234567890", encoding="utf-8")
+    events: list[dict[str, Any]] = []
+    namespace = {
+        "Path": Path,
+        "st": st,
+        "AUTO_LOAD_ARTIFACT_MAX_BYTES": 10,
+        "latest_run_artifacts": lambda limit=50: [{
+            "run_id": "huge",
+            "mode": "Batch run",
+            "artifact_path": str(artifact_path),
+        }],
+        "load_run_artifact": lambda path: (_ for _ in ()).throw(AssertionError("oversized artifact should not be loaded")),
+        "log_send_event": lambda event, **fields: events.append({"event": event, **fields}),
+    }
+
+    funcs = load_main_functions({"latest_saved_behavior_artifact"}, namespace)
+
+    assert funcs["latest_saved_behavior_artifact"]() == {}
+    assert events[0]["event"] == "artifact_autoload_skipped"
+    assert events[0]["artifact_size_bytes"] == 11

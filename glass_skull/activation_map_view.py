@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import html
 import json
+from pathlib import Path
 from typing import Any
+
+
+_COMPONENT_DIR = Path(__file__).parent / "components" / "activation_map"
 
 
 def _json_script_payload(payload: dict[str, Any]) -> str:
@@ -22,7 +26,7 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
       width: 100%;
       min-height: 320px;
       border-radius: 18px;
-      overflow: hidden;
+      overflow: visible;
       background:
         radial-gradient(circle at top, rgba(87, 204, 255, 0.20), transparent 28%),
         linear-gradient(180deg, rgba(12, 17, 31, 0.98), rgba(8, 11, 22, 0.98));
@@ -45,7 +49,7 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
       left: 12px;
       right: 12px;
       top: 10px;
-      display: grid;
+      display: none;
       grid-template-columns: repeat(5, minmax(112px, 1fr));
       gap: 8px;
       padding: 8px;
@@ -126,9 +130,56 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
       text-align: right;
       overflow-wrap: anywhere;
     }}
+    .gs-map-context-menu {{
+      position: absolute;
+      z-index: 6;
+      display: none;
+      min-width: 178px;
+      padding: 6px;
+      border-radius: 10px;
+      border: 1px solid rgba(146, 188, 255, 0.30);
+      background: rgba(7, 11, 22, 0.96);
+      color: rgba(238, 245, 255, 0.96);
+      backdrop-filter: blur(16px);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.46);
+      font-size: 12px;
+      line-height: 1.35;
+    }}
+    .gs-map-context-title {{
+      padding: 7px 9px 6px;
+      color: rgba(142, 219, 255, 0.95);
+      font-size: 11px;
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }}
+    .gs-map-context-menu button {{
+      display: block;
+      width: 100%;
+      padding: 8px 9px;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: rgba(238, 245, 255, 0.94);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }}
+    .gs-map-context-menu button:hover,
+    .gs-map-context-menu button:focus {{
+      outline: none;
+      background: rgba(98, 228, 255, 0.14);
+      color: rgba(255, 255, 255, 1);
+    }}
+    .gs-map-note {{
+      color: rgba(167, 180, 208, 0.86);
+      font-size: 11px;
+      margin-bottom: 8px;
+    }}
   </style>
+  <div class="gs-map-note">Node clicks sync the Streamlit Node/cluster selector for steering.</div>
   <div class="gs-map-controls">
     <label><span>Mode</span><select id="visualization-mode"></select></label>
+    <label><span>Box 2 order</span><select id="box2-arrangement"></select></label>
     <label><span>Prompt</span><select id="selected-prompt"></select></label>
     <label><span>Token</span><select id="selected-token"></select></label>
     <label><span>Top K</span><input id="top-k" type="range" min="1" max="32" step="1"></label>
@@ -140,15 +191,20 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
   </div>
   <canvas id="gs-activation-map"></canvas>
   <div id="gs-map-tooltip" class="gs-map-tooltip"></div>
+  <div id="gs-map-context-menu" class="gs-map-context-menu" role="menu" aria-hidden="true"></div>
   <script id="gs-map-data" type="application/json">{data}</script>
   <script>
+  const MAP_NODE_SELECTED = 'glass-skull-map-node-selected';
+  const MAP_NODE_SEND_TO_STEERING = 'glass-skull-map-node-send-to-steering';
   const payload = JSON.parse(document.getElementById('gs-map-data').textContent);
   const canvas = document.getElementById('gs-activation-map');
   const tooltip = document.getElementById('gs-map-tooltip');
+  const contextMenu = document.getElementById('gs-map-context-menu');
   const ctx = canvas.getContext('2d');
   const shell = canvas.parentElement;
   const controls = {{
     mode: document.getElementById('visualization-mode'),
+    box2Arrangement: document.getElementById('box2-arrangement'),
     prompt: document.getElementById('selected-prompt'),
     token: document.getElementById('selected-token'),
     topK: document.getElementById('top-k'),
@@ -168,8 +224,10 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     showAggregateHeatmap: Boolean(payload.rendererOptions?.showAggregateHeatmap),
     showSecondaryBranches: payload.rendererOptions?.showSecondaryBranches !== false,
     developerDiagnostics: Boolean(payload.rendererOptions?.developerDiagnostics),
+    box2ArrangementMode: payload.rendererOptions?.box2ArrangementMode || payload.box2Ordering?.defaultMode || 'position_order',
   }};
   let hoverTarget = null;
+  let contextTarget = null;
   let selected = {{
     layerId: payload.diagnostics?.selectedLayer?.layerId || payload.layers?.[0]?.layerId || null,
     groupId: payload.diagnostics?.selectedGroup?.groupId || payload.nodeGroups?.[0]?.groupId || null,
@@ -177,6 +235,10 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     edgeId: null
   }};
   let hitTargets = [];
+  let box5SortMode = 'activation_desc';
+  let box5ScrollOffset = 0;
+  let copyStatusMessage = '';
+  let copyStatusUntil = 0;
 
   function option(select, value, label) {{
     const node = document.createElement('option');
@@ -188,6 +250,18 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
   function initControls() {{
     ['single_prompt', 'batch_overlay', 'aggregate_heatmap', 'compare_prompts'].forEach((mode) => option(controls.mode, mode, mode));
     controls.mode.value = rendererOptions.visualizationMode;
+    const box2Modes = Array.isArray(payload.box2Ordering?.modes) && payload.box2Ordering.modes.length
+      ? payload.box2Ordering.modes
+      : [
+        {{ id: 'position_order', label: 'Position order' }},
+        {{ id: 'activation_desc', label: 'Activation desc' }},
+        {{ id: 'activation_asc', label: 'Activation asc' }},
+        {{ id: 'cluster_id', label: 'Cluster ID' }},
+        {{ id: 'node_range', label: 'Node range' }},
+        {{ id: 'annotated_first', label: 'Annotated first' }},
+      ];
+    box2Modes.forEach((mode) => option(controls.box2Arrangement, mode.id, mode.label));
+    controls.box2Arrangement.value = rendererOptions.box2ArrangementMode;
     const promptIds = [...new Set((payload.activationPaths || []).map((path) => path.promptId).filter((value) => value !== null && value !== undefined))];
     if (!promptIds.length) option(controls.prompt, '', 'unavailable');
     promptIds.forEach((promptId) => option(controls.prompt, promptId, promptId));
@@ -212,6 +286,7 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
       rendererOptions.showAggregateHeatmap = controls.showAggregate.checked;
       rendererOptions.showSecondaryBranches = controls.showSecondary.checked;
       rendererOptions.developerDiagnostics = controls.developerDiagnostics.checked;
+      rendererOptions.box2ArrangementMode = controls.box2Arrangement.value || 'position_order';
       requestAnimationFrame(drawAll);
     }}));
   }}
@@ -233,6 +308,11 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
 
   function fmtNumber(value) {{
     if (value === null || value === undefined || Number.isNaN(Number(value))) return '0.00';
+    return Number(value).toFixed(2);
+  }}
+
+  function fmtOptionalNumber(value) {{
+    if (value === null || value === undefined || Number.isNaN(Number(value))) return 'unavailable';
     return Number(value).toFixed(2);
   }}
 
@@ -301,13 +381,54 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
   }}
 
   function annotationRows(detail) {{
-    const tags = Array.isArray(detail?.annotationTags) ? detail.annotationTags.filter(Boolean) : [];
-    const note = trimText(detail?.annotationNote || '', 150);
+    const tags = Array.isArray(detail?.annotationTags) && detail.annotationTags.length
+      ? detail.annotationTags.filter(Boolean)
+      : (Array.isArray(detail?.tags) ? detail.tags.filter(Boolean) : []);
+    const note = trimText(detail?.annotationNote || detail?.notes || detail?.note || '', 150);
     const match = detail?.annotationMatchType || 'none';
     const rows = [['annotation match', match]];
     if (tags.length) rows.push(['tags', tags.join(', ')]);
     if (note) rows.push(['note', note]);
     return rows;
+  }}
+
+  function nodeDisplayId(detail) {{
+    return String(detail?.nodeId || detail?.groupId || detail?.node_id || '').trim();
+  }}
+
+  function nodeTooltipTitle(detail) {{
+    const nodeId = nodeDisplayId(detail);
+    return nodeId ? `Node ${{nodeId}}` : 'Node';
+  }}
+
+  function nodeTooltipRows(detail, group = null) {{
+    const nodeId = nodeDisplayId(detail) || nodeDisplayId(group);
+    const resolvedGroup = group || groupById(nodeId) || groupById(detail?.groupId) || null;
+    const layer = detail?.layerId || resolvedGroup?.layerId || (detail?.layer !== undefined ? `L${{detail.layer}}` : '');
+    const tags = [
+      ...(Array.isArray(resolvedGroup?.annotationTags) ? resolvedGroup.annotationTags : []),
+      ...(Array.isArray(detail?.annotationTags) ? detail.annotationTags : []),
+      ...(Array.isArray(detail?.tags) ? detail.tags : []),
+    ].filter(Boolean);
+    const annotationDetail = {{
+      annotationTags: [...new Set(tags)],
+      annotationNote: resolvedGroup?.annotationNote || detail?.annotationNote || detail?.notes || detail?.note || '',
+      annotationMatchType: resolvedGroup?.annotationMatchType || detail?.annotationMatchType || 'none',
+    }};
+    return [
+      ['node_id', nodeId],
+      ['layer', layer],
+      ['cluster_id', detail?.clusterId ?? resolvedGroup?.clusterId],
+      ...annotationRows(annotationDetail),
+      ['activation', fmtOptionalNumber(detail?.activation ?? detail?.activationValue ?? resolvedGroup?.activationValue)],
+      ['normalized_activation', fmtOptionalNumber(detail?.normalizedActivation ?? resolvedGroup?.normalizedActivation)],
+      ['prompt_id', detail?.promptId],
+      ['batch_id', detail?.batchId],
+      ['token_id', detail?.tokenIndex ?? detail?.tokenId],
+      ['token', trimText(detail?.token || detail?.tokenText || '', 30)],
+      ['confidence', fmtOptionalNumber(detail?.confidence ?? resolvedGroup?.confidence)],
+      ['mode', detail?.visualizationMode || detail?.dataMode || resolvedGroup?.visualizationMode || ''],
+    ];
   }}
 
   function layerById(layerId) {{
@@ -412,6 +533,78 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     return `${{value[0]}}..${{value[1]}}`;
   }}
 
+  function displayValue(value) {{
+    if (value === null || value === undefined || value === '') return 'unavailable';
+    if (Array.isArray(value)) return value.length ? value.join('..') : 'unavailable';
+    return String(value);
+  }}
+
+  function groupActivationValue(group) {{
+    const raw = Number(group?.activationValue ?? group?.activation ?? 0);
+    return Number.isFinite(raw) ? raw : 0;
+  }}
+
+  function nodeNumber(value) {{
+    const text = String(value ?? '');
+    const match = text.match(/(?:^|-)N?(-?\\d+)$/);
+    if (match) return Number(match[1]);
+    const parsed = Number(text);
+    return Number.isFinite(parsed) ? parsed : null;
+  }}
+
+  function nodeSortText(value) {{
+    const number = nodeNumber(value);
+    return number === null ? `z:${{String(value ?? '')}}` : `a:${{String(number).padStart(10, '0')}}`;
+  }}
+
+  function nodeRangeStart(group) {{
+    const range = group?.nodeRange;
+    if (Array.isArray(range) && range.length) {{
+      const start = Number(range[0]);
+      if (Number.isFinite(start)) return start;
+    }}
+    return null;
+  }}
+
+  function hasAnnotation(group) {{
+    const tags = Array.isArray(group?.annotationTags) ? group.annotationTags.filter(Boolean) : [];
+    return Boolean(tags.length || String(group?.annotationNote || '').trim());
+  }}
+
+  function orderedGroupsForBox2(layerId) {{
+    const groups = groupsForLayer(layerId);
+    const mode = rendererOptions.box2ArrangementMode || 'position_order';
+    const order = payload.box2Ordering?.ordersByLayer?.[layerId]?.[mode] || [];
+    if (order.length) {{
+      const byId = new Map(groups.map((group) => [String(group.groupId), group]));
+      const ordered = order.map((groupId) => byId.get(String(groupId))).filter(Boolean);
+      const included = new Set(ordered.map((group) => String(group.groupId)));
+      groups.forEach((group) => {{
+        if (!included.has(String(group.groupId))) ordered.push(group);
+      }});
+      return ordered;
+    }}
+    const stable = (group) => nodeSortText(group?.nodeId || group?.groupId);
+    const copy = groups.slice();
+    if (mode === 'activation_desc') return copy.sort((a, b) => groupActivationValue(b) - groupActivationValue(a) || stable(a).localeCompare(stable(b)));
+    if (mode === 'activation_asc') return copy.sort((a, b) => groupActivationValue(a) - groupActivationValue(b) || stable(a).localeCompare(stable(b)));
+    if (mode === 'cluster_id') return copy.sort((a, b) => nodeSortText(a?.clusterId).localeCompare(nodeSortText(b?.clusterId)) || stable(a).localeCompare(stable(b)));
+    if (mode === 'node_range') {{
+      return copy.sort((a, b) => {{
+        const left = nodeRangeStart(a);
+        const right = nodeRangeStart(b);
+        if (left === null && right !== null) return 1;
+        if (left !== null && right === null) return -1;
+        if (left !== null && right !== null && left !== right) return left - right;
+        return stable(a).localeCompare(stable(b));
+      }});
+    }}
+    if (mode === 'annotated_first') {{
+      return copy.sort((a, b) => Number(!hasAnnotation(a)) - Number(!hasAnnotation(b)) || groupActivationValue(b) - groupActivationValue(a) || stable(a).localeCompare(stable(b)));
+    }}
+    return copy.sort((a, b) => Number(a?.yPosition ?? 0.5) - Number(b?.yPosition ?? 0.5) || stable(a).localeCompare(stable(b)));
+  }}
+
   function addHitTarget(x, y, w, h, tooltipHtmlValue, meta = {{}}) {{
     hitTargets.push({{ x, y, w, h, tooltip: tooltipHtmlValue, ...meta }});
   }}
@@ -427,6 +620,35 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
       tooltip: tooltipHtmlValue,
       ...meta,
     }});
+  }}
+
+  function targetContains(target, x, y) {{
+    if (target.type === 'segment') {{
+      return distanceToSegment(x, y, target.x1, target.y1, target.x2, target.y2) <= (target.padding || 0);
+    }}
+    return x >= target.x && x <= target.x + target.w && y >= target.y && y <= target.y + target.h;
+  }}
+
+  function isNodeContextTarget(target) {{
+    return Boolean(
+      target?.groupId &&
+      (target.sourcePane === 'box1' || target.sourcePane === 'box1-node' || target.sourcePane === 'box2' || target.sourcePane === 'comparison')
+    );
+  }}
+
+  function mapNodeId(target) {{
+    return nodeDisplayId(target) || nodeDisplayId(groupById(target?.groupId)) || String(target?.groupId || '').trim();
+  }}
+
+  function publishMapNodeSelection(target, messageType = MAP_NODE_SELECTED) {{
+    if (!target?.groupId) return;
+    window.parent?.postMessage({{
+      type: messageType,
+      groupId: target.groupId,
+      nodeId: mapNodeId(target),
+      layerId: target.layerId || null,
+      sourcePane: target.sourcePane || '',
+    }}, '*');
   }}
 
   function filteredPaths() {{
@@ -605,25 +827,16 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
         coord.y - 10,
         20,
         20,
-        tooltipHtml('Path', [
-          ['type', 'Prompt path'],
-          ['batch_id', path.batchId],
-          ['prompt_id', path.promptId],
-          ['tokenIndex', coord.point.tokenIndex],
-          ['token_id', coord.point.tokenId],
-          ...promptRows(coord.point),
-          ['layer', coord.point.layerId],
-          ['group', coord.point.groupId],
-          ['token', trimText(coord.point.token || '')],
-          ['strength', fmtNumber(path.strength)],
-          ['method', path.pathMethod || ''],
-          ...visualizationRows(path),
-        ]),
+        tooltipHtml(nodeTooltipTitle(coord.point), nodeTooltipRows(coord.point, groupById(coord.point.groupId)).concat([
+          ['path_method', path.pathMethod || ''],
+        ])),
         {{
           batchId: path.batchId,
           pathId: path.pathId,
           groupId: coord.point.groupId,
           layerId: coord.point.layerId,
+          sourcePane: 'box1-node',
+          priority: 30,
         }},
       );
     }});
@@ -747,6 +960,185 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     }});
   }}
 
+  function comparisonMarkersForLayer(layerId = null) {{
+    const markers = Array.isArray(payload.comparePrompts?.comparisonMarkers)
+      ? payload.comparePrompts.comparisonMarkers
+      : [];
+    if (!layerId) return markers;
+    return markers.filter((marker) => marker.layerId === layerId);
+  }}
+
+  function comparisonLegendRows() {{
+    const legend = Array.isArray(payload.comparePrompts?.legend) ? payload.comparePrompts.legend : [];
+    if (legend.length) return legend;
+    return [
+      {{ label: 'Unique to Prompt A', color: '#FF4D5E', relation: 'unique_to_a' }},
+      {{ label: 'Unique to Prompt B', color: '#A855F7', relation: 'unique_to_b' }},
+      {{ label: 'Overlap', color: '#72F2B6', relation: 'overlap' }},
+    ];
+  }}
+
+  function markerRgb(marker) {{
+    if (Array.isArray(marker?.markerRgb) && marker.markerRgb.length >= 3) return marker.markerRgb;
+    return hexToRgb(marker?.markerColor || '#FF4D5E');
+  }}
+
+  function comparisonMarkerTooltip(marker) {{
+    return tooltipHtml(nodeTooltipTitle(marker), nodeTooltipRows(marker, groupById(marker.nodeId)).concat([
+      ['relation', marker.relation],
+      ['prompt_role', marker.promptRole],
+      ['prompt', marker.promptName || `prompt ${{marker.promptId}}`],
+      ['minor_activation', marker.isMinor ? 'yes' : 'no'],
+      ['overlap_or_delta', marker.isDelta ? 'delta' : 'overlap'],
+      ['reason', trimText(marker.approximationReason || '', 38)],
+    ]));
+  }}
+
+  function drawComparisonMarker(marker, left, right, top, bottom, scale = 1) {{
+    const rgb = markerRgb(marker);
+    const size = Math.max(3, Number(marker.markerSize || 6) * scale);
+    const point = clampedPoint(
+      layerX(marker.layerId, left, right),
+      top + Number(marker.y ?? 0.5) * (bottom - top),
+      {{
+        left: left + size + 8,
+        right: right - size - 8,
+        top: top + size + 8,
+        bottom: bottom - size - 8,
+      }},
+    );
+    const x = point.x;
+    const y = point.y;
+    const opacity = Math.max(0.16, Math.min(1, Number(marker.markerOpacity ?? 0.9)));
+    ctx.save();
+    ctx.fillStyle = rgba(rgb, opacity);
+    ctx.strokeStyle = rgba(rgb, Math.min(1, opacity + 0.08));
+    ctx.shadowColor = rgba(rgb, 0.38 * opacity);
+    ctx.shadowBlur = marker.isMinor ? 6 : 16;
+    ctx.beginPath();
+    if (marker.markerShape === 'diamond') {{
+      ctx.moveTo(x, y - size);
+      ctx.lineTo(x + size, y);
+      ctx.lineTo(x, y + size);
+      ctx.lineTo(x - size, y);
+      ctx.closePath();
+    }} else {{
+      ctx.arc(x, y, size, 0, Math.PI * 2);
+    }}
+    ctx.fill();
+    if (marker.isMinor) {{
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+    }}
+    ctx.restore();
+    addHitTarget(
+      x - size - 8,
+      y - size - 8,
+      (size + 8) * 2,
+      (size + 8) * 2,
+      comparisonMarkerTooltip(marker),
+      {{
+        layerId: marker.layerId,
+        groupId: marker.nodeId,
+        sourcePane: 'comparison',
+        comparisonMarkerId: marker.markerId,
+        priority: 30,
+      }},
+    );
+  }}
+
+  function drawComparisonMarkers(left, right, top, bottom, layerId = null, scale = 1) {{
+    if (rendererOptions.visualizationMode !== 'compare_prompts') return;
+    comparisonMarkersForLayer(layerId).forEach((marker) => drawComparisonMarker(marker, left, right, top, bottom, scale));
+  }}
+
+  function drawComparisonLayerMarker(marker, bounds, scale = 1) {{
+    const rgb = markerRgb(marker);
+    const size = Math.max(3, Number(marker.markerSize || 6) * scale);
+    const laneOffset = marker.promptRole === 'B' ? 26 : 0;
+    const x = clamp(bounds.left + 24 + laneOffset, bounds.left + size + 8, bounds.right - size - 8);
+    const y = clamp(
+      bounds.top + Number(marker.y ?? 0.5) * (bounds.bottom - bounds.top),
+      bounds.top + size + 8,
+      bounds.bottom - size - 8,
+    );
+    const opacity = Math.max(0.18, Math.min(1, Number(marker.markerOpacity ?? 0.9)));
+    ctx.save();
+    ctx.fillStyle = rgba(rgb, opacity);
+    ctx.strokeStyle = rgba(rgb, Math.min(1, opacity + 0.10));
+    ctx.shadowColor = rgba(rgb, 0.42 * opacity);
+    ctx.shadowBlur = marker.isMinor ? 6 : 16;
+    ctx.beginPath();
+    if (marker.markerShape === 'diamond') {{
+      ctx.moveTo(x, y - size);
+      ctx.lineTo(x + size, y);
+      ctx.lineTo(x, y + size);
+      ctx.lineTo(x - size, y);
+      ctx.closePath();
+    }} else {{
+      ctx.arc(x, y, size, 0, Math.PI * 2);
+    }}
+    ctx.fill();
+    ctx.lineWidth = marker.isMinor ? 1.1 : 1.4;
+    ctx.stroke();
+    ctx.restore();
+    addHitTarget(
+      x - size - 8,
+      y - size - 8,
+      (size + 8) * 2,
+      (size + 8) * 2,
+      comparisonMarkerTooltip(marker),
+      {{
+        layerId: marker.layerId,
+        groupId: marker.nodeId,
+        sourcePane: 'comparison',
+        comparisonMarkerId: marker.markerId,
+        priority: 30,
+      }},
+    );
+  }}
+
+  function drawComparisonLayerMarkers(bounds, layerId, scale = 1) {{
+    if (rendererOptions.visualizationMode !== 'compare_prompts') return;
+    comparisonMarkersForLayer(layerId).forEach((marker) => drawComparisonLayerMarker(marker, bounds, scale));
+  }}
+
+  function comparisonVisibleCommonNodeIds() {{
+    const ids = Array.isArray(payload.comparePrompts?.visibleCommonNodeIds)
+      ? payload.comparePrompts.visibleCommonNodeIds
+      : [];
+    return new Set(ids.map((value) => String(value)));
+  }}
+
+  function comparisonGroupVisible(group) {{
+    if (rendererOptions.visualizationMode !== 'compare_prompts') return true;
+    return comparisonVisibleCommonNodeIds().has(String(group?.groupId || group?.nodeId || ''));
+  }}
+
+  function comparisonFilteredGroups(groups) {{
+    if (rendererOptions.visualizationMode !== 'compare_prompts') return groups;
+    return (groups || []).filter((group) => comparisonGroupVisible(group));
+  }}
+
+  function drawComparisonLegend(x, y) {{
+    if (rendererOptions.visualizationMode !== 'compare_prompts') return;
+    const rows = comparisonLegendRows();
+    drawLabel('Red = unique to Prompt A', x, y, 'left', 'rgba(255, 96, 112, 0.94)', 11, 800);
+    drawLabel('Purple = unique to Prompt B', x + 180, y, 'left', 'rgba(191, 140, 255, 0.94)', 11, 800);
+    drawLabel(`Threshold ≥ ${{fmtNumber(payload.comparePrompts?.thresholdsUsed?.normalizedActivation ?? 0)}}`, x + 390, y, 'left', 'rgba(167, 180, 208, 0.82)', 11, 700);
+    rows.slice(0, 3).forEach((row, index) => {{
+      const rgb = hexToRgb(row.color);
+      const sx = x + index * 132;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(sx, y + 21, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = rgba(rgb, 0.9);
+      ctx.fill();
+      ctx.restore();
+      drawLabel(row.relation || row.label, sx + 10, y + 21, 'left', 'rgba(221, 231, 250, 0.82)', 10, 650);
+    }});
+  }}
+
   function drawOverviewNode(group, left, right, top, bottom) {{
     const cx = layerX(group.layerId, left, right);
     const cy = groupY(group, top, bottom);
@@ -781,26 +1173,15 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
       cy - radius - 8,
       (radius + 8) * 2,
       (radius + 8) * 2,
-      tooltipHtml('Node', [
-        ['layer', group.layerId],
-        ['node', group.groupId],
-        ['batch_id', group.batchId],
-        ['prompt_id', group.promptId],
-        ['token_id', group.tokenIndex],
-        ...promptRows(group),
-        ...annotationRows(group),
-        ['activation', fmtNumber(group.activationValue || 0)],
-        ['normalized', fmtNumber(group.normalizedActivation || 0)],
-        ['tokenRange', rangeText(group.tokenRange)],
+      tooltipHtml(nodeTooltipTitle(group), nodeTooltipRows(group).concat([
         ['nodeRange', rangeText(group.nodeRange)],
-        ['confidence', fmtNumber(group.confidence || 0)],
         ['source', (group.sourceFields || []).join(', ')],
-        ['reason', trimText(group.approximationReason || '', 38)],
-        ...visualizationRows(group),
-      ]),
+      ])),
       {{
         groupId: group.groupId,
         layerId: group.layerId,
+        sourcePane: 'box1-node',
+        priority: 30,
       }},
     );
   }}
@@ -1010,6 +1391,7 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
       {{
         groupId: group.groupId,
         layerId: group.layerId,
+        sourcePane: 'box2',
       }},
     );
   }}
@@ -1106,6 +1488,372 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     }};
   }}
 
+  function pathForPromptHit(entry, group) {{
+    const promptId = entry?.promptId;
+    const batchId = entry?.batchId;
+    const tokenId = entry?.tokenIndex ?? entry?.tokenId;
+    return (payload.activationPaths || []).find((path) => {{
+      if (promptId !== null && promptId !== undefined && String(path.promptId) !== String(promptId)) return false;
+      if (batchId !== null && batchId !== undefined && String(path.batchId) !== String(batchId)) return false;
+      if (tokenId !== null && tokenId !== undefined && Number(path.tokenIndex ?? path.tokenId) !== Number(tokenId)) return false;
+      const points = Array.isArray(path.points) ? path.points : [];
+      return points.some((point) => String(point.groupId || point.nodeId) === String(group?.groupId || group?.nodeId));
+    }}) || null;
+  }}
+
+  function promptHitsForGroup(group) {{
+    if (!group) return [];
+    const entries = box2PromptEntries(group).filter((entry) => {{
+      return (entry?.promptId !== null && entry?.promptId !== undefined)
+        || entry?.batchId
+        || (entry?.tokenIndex !== null && entry?.tokenIndex !== undefined)
+        || (entry?.tokenId !== null && entry?.tokenId !== undefined)
+        || entry?.promptText
+        || entry?.promptPreview;
+    }});
+    return entries.map((entry) => {{
+      const path = pathForPromptHit(entry, group);
+      const batch = batchById(entry.batchId);
+      const promptTextValue = entry.promptText || group.promptText || '';
+      return {{
+        run_id: payload.diagnostics?.runId || '',
+        prompt_id: entry.promptId,
+        batch_id: entry.batchId,
+        token_id: entry.tokenIndex ?? entry.tokenId,
+        token_text: entry.tokenText || entry.token || group.token || '',
+        prompt_text: promptTextValue,
+        prompt_excerpt: entry.promptPreview || trimText(promptTextValue, 260),
+        output_token: path?.outputToken || batch?.outputToken || '',
+        activation: Number(entry.activationValue ?? entry.activation ?? group.activationValue ?? 0),
+        normalized_activation: Number(entry.normalizedActivation ?? group.normalizedActivation ?? 0),
+        layer: entry.layerId || group.layerId,
+        cluster_id: entry.clusterId ?? group.clusterId,
+        node_id: entry.nodeId || group.nodeId || group.groupId,
+        node_range: group.nodeRange,
+        path_id: path?.pathId || '',
+      }};
+    }}).sort((left, right) => {{
+      const activationDelta = Number(right.activation || 0) - Number(left.activation || 0);
+      if (activationDelta) return activationDelta;
+      const promptDelta = String(left.prompt_id ?? '').localeCompare(String(right.prompt_id ?? ''), undefined, {{ numeric: true }});
+      if (promptDelta) return promptDelta;
+      return Number(left.token_id ?? -1) - Number(right.token_id ?? -1);
+    }});
+  }}
+
+  function activationRank(group) {{
+    if (!group) return null;
+    const ranked = groupsForLayer(group.layerId).slice().sort((left, right) => groupActivationValue(right) - groupActivationValue(left));
+    const index = ranked.findIndex((item) => item.groupId === group.groupId);
+    return index >= 0 ? index + 1 : null;
+  }}
+
+  function activationPercentile(group) {{
+    if (!group) return null;
+    const values = groupsForLayer(group.layerId).map(groupActivationValue).sort((left, right) => left - right);
+    if (!values.length) return null;
+    const activation = groupActivationValue(group);
+    const belowOrEqual = values.filter((value) => value <= activation).length;
+    return (belowOrEqual / values.length) * 100;
+  }}
+
+  function selectedNodeDetails() {{
+    const group = groupById(selected.groupId) || payload.diagnostics?.selectedGroup || null;
+    const selectedLayer = layerById(selected.layerId) || payload.diagnostics?.selectedLayer || null;
+    const hits = promptHitsForGroup(group);
+    const initialDetails = payload.selectedNodeDetails || {{}};
+    const hitActivations = hits.map((hit) => Number(hit.activation || 0));
+    const activationValue = group ? groupActivationValue(group) : null;
+    const summaryValues = hitActivations.length ? hitActivations : (activationValue === null ? [] : [activationValue]);
+    const dataMode = payload.dataMode || payload.diagnostics?.dataMode || '';
+    const aggregated = dataMode === 'aggregated' || payload.diagnostics?.data_granularity === 'aggregated';
+    const unavailableReason = hits.length
+      ? ''
+      : aggregated
+        ? 'Prompt-level hits unavailable because this trace is aggregated.'
+        : (initialDetails.promptHitsUnavailableReason || 'Prompt-level hits unavailable for this node.');
+    return {{
+      selected: {{
+        model: payload.modelMeta?.modelName || payload.diagnostics?.model || '',
+        backend: payload.modelMeta?.backend || payload.diagnostics?.backend || '',
+        run_id: payload.diagnostics?.runId || '',
+        layer: group?.layerId || selectedLayer?.layerId || selected.layerId,
+        cluster_id: group?.clusterId,
+        node_id: group?.nodeId || group?.groupId,
+        node_range: group?.nodeRange,
+        group_label: group?.label || group?.name || '',
+        match: group?.annotationMatchType || 'none',
+        confidence: group?.confidence ?? payload.diagnostics?.confidence,
+        visualization_mode: group?.visualizationMode || payload.visualizationMode || '',
+        annotation_tags: Array.isArray(group?.annotationTags) ? group.annotationTags : [],
+        annotation_note: group?.annotationNote || '',
+      }},
+      activationSummary: {{
+        activation: activationValue,
+        normalized_activation: group?.normalizedActivation ?? null,
+        activation_rank_within_selected_layer: activationRank(group),
+        activation_percentile: activationPercentile(group),
+        prompt_hit_count: hits.length,
+        max_activation: summaryValues.length ? Math.max(...summaryValues) : null,
+        mean_activation: summaryValues.length ? summaryValues.reduce((total, value) => total + value, 0) / summaryValues.length : null,
+        median_activation: summaryValues.length ? summaryValues.slice().sort((a, b) => a - b)[Math.floor(summaryValues.length / 2)] : null,
+      }},
+      promptLevelHitsAvailable: Boolean(hits.length),
+      promptHitsUnavailableReason: unavailableReason,
+      promptHits: hits,
+      annotation: {{
+        tags: Array.isArray(group?.annotationTags) ? group.annotationTags : [],
+        note: group?.annotationNote || '',
+        match_type: group?.annotationMatchType || 'none',
+      }},
+    }};
+  }}
+
+  function drawSmallRow(label, value, x, y, width, valueColor = 'rgba(238, 245, 255, 0.94)') {{
+    drawLabel(label, x, y, 'left', 'rgba(155, 169, 199, 0.78)', 10, 700);
+    drawLabel(displayValue(value), x + width, y, 'right', valueColor, 11, 650);
+  }}
+
+  function drawWrappedText(text, x, y, maxWidth, lineHeight = 14, maxLines = 2, color = 'rgba(221, 231, 250, 0.88)', size = 11, weight = 500) {{
+    const words = String(text || 'unavailable').replace(/\\s+/g, ' ').trim().split(' ');
+    const lines = [];
+    let line = '';
+    ctx.save();
+    ctx.font = `${{weight}} ${{size}}px Inter, sans-serif`;
+    words.forEach((word) => {{
+      const candidate = line ? `${{line}} ${{word}}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth || !line) {{
+        line = candidate;
+      }} else {{
+        lines.push(line);
+        line = word;
+      }}
+    }});
+    if (line) lines.push(line);
+    ctx.fillStyle = color;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    lines.slice(0, maxLines).forEach((value, index) => {{
+      const suffix = index === maxLines - 1 && lines.length > maxLines ? '...' : '';
+      ctx.fillText(value + suffix, x, y + index * lineHeight);
+    }});
+    ctx.restore();
+    return Math.min(lines.length, maxLines) * lineHeight;
+  }}
+
+  function drawSelectedGroupInfo(bounds, details = selectedNodeDetails()) {{
+    drawLabel('Selected node / group', bounds.left, bounds.top + 10, 'left', 'rgba(141, 228, 255, 0.86)', 11, 800);
+    const selectedInfo = details.selected || {{}};
+    const summary = details.activationSummary || {{}};
+    const rows = [
+      ['layer', selectedInfo.layer],
+      ['cluster_id', selectedInfo.cluster_id],
+      ['node_id', selectedInfo.node_id],
+      ['node_range', selectedInfo.node_range],
+      ['group label', selectedInfo.group_label],
+      ['tags', (selectedInfo.annotation_tags || []).join(', ')],
+      ['note', trimText(selectedInfo.annotation_note || '', 44)],
+      ['activation', fmtOptionalNumber(summary.activation)],
+      ['normalized', fmtOptionalNumber(summary.normalized_activation)],
+    ];
+    rows.forEach((row, index) => drawSmallRow(row[0], row[1], bounds.left, bounds.top + 34 + index * 19, Math.max(84, bounds.right - bounds.left - 8)));
+  }}
+
+  function drawComparisonDiffSummary(content, topY) {{
+    if (rendererOptions.visualizationMode !== 'compare_prompts') return;
+    const compare = payload.comparePrompts || {{}};
+    const counts = compare.counts || {{}};
+    drawLabel('Comparison diff', content.left, topY, 'left', 'rgba(141, 228, 255, 0.86)', 11, 800);
+    const rows = [
+      ['Prompt A', compare.selectedPromptId],
+      ['Prompt B', compare.comparePromptId],
+      ['A-only', counts.uniqueToA ?? 0],
+      ['B-only', counts.uniqueToB ?? 0],
+      ['minor A', counts.minorUniqueToA ?? 0],
+      ['minor B', counts.minorUniqueToB ?? 0],
+      ['overlap', counts.overlap ?? 0],
+    ];
+    rows.forEach((row, index) => {{
+      const x = content.left + (index % 4) * 170;
+      const y = topY + 24 + Math.floor(index / 4) * 18;
+      drawSmallRow(row[0], row[1], x, y, 120);
+    }});
+  }}
+
+  function markdownText(value) {{
+    return displayValue(value).replace(/\\s+/g, ' ').trim();
+  }}
+
+  function markdownCell(value) {{
+    return markdownText(value).replaceAll('|', '\\\\|');
+  }}
+
+  function markdownLine(label, value) {{
+    return `- **${{label}}:** ${{markdownText(value)}}`;
+  }}
+
+  function currentMapMarkdown() {{
+    const details = selectedNodeDetails();
+    const selectedInfo = details.selected || {{}};
+    const summary = details.activationSummary || {{}};
+    const annotation = details.annotation || {{}};
+    const compare = payload.comparePrompts || {{}};
+    const counts = compare.counts || {{}};
+    const hits = sortPromptHits(Array.isArray(details.promptHits) ? details.promptHits : []);
+    const lines = [];
+    lines.push('# Glass Skull Map Selection', '');
+    lines.push('## Map context');
+    lines.push(markdownLine('visualization_mode', rendererOptions.visualizationMode));
+    lines.push(markdownLine('selected_layer', selected.layerId));
+    lines.push(markdownLine('selected_group', selected.groupId));
+    lines.push(markdownLine('selected_batch', selected.batchId));
+    lines.push('');
+    lines.push('## Selected node / group');
+    [
+      ['model', selectedInfo.model],
+      ['backend', selectedInfo.backend],
+      ['run_id', selectedInfo.run_id],
+      ['layer', selectedInfo.layer],
+      ['cluster_id', selectedInfo.cluster_id],
+      ['node_id', selectedInfo.node_id],
+      ['node_range', selectedInfo.node_range],
+      ['match', selectedInfo.match],
+      ['confidence', fmtOptionalNumber(selectedInfo.confidence)],
+      ['confidence_label', selectedInfo.confidence_label],
+      ['data_mode', selectedInfo.data_mode],
+      ['trace_source', selectedInfo.trace_source],
+      ['visualization', selectedInfo.visualization_mode],
+    ].forEach((row) => lines.push(markdownLine(row[0], row[1])));
+    lines.push('');
+    lines.push('## Activation summary');
+    [
+      ['activation', fmtOptionalNumber(summary.activation)],
+      ['normalized', fmtOptionalNumber(summary.normalized_activation)],
+      ['rank', summary.activation_rank_within_selected_layer],
+      ['percentile', summary.activation_percentile === null || summary.activation_percentile === undefined ? 'unavailable' : `${{fmtNumber(summary.activation_percentile)}}%`],
+      ['prompt_hits', summary.prompt_hit_count],
+      ['max_activation', fmtOptionalNumber(summary.max_activation)],
+      ['mean_activation', fmtOptionalNumber(summary.mean_activation)],
+      ['median_activation', fmtOptionalNumber(summary.median_activation)],
+    ].forEach((row) => lines.push(markdownLine(row[0], row[1])));
+    lines.push('');
+    lines.push('## Annotation');
+    lines.push(markdownLine('match_type', annotation.match_type || 'none'));
+    lines.push(markdownLine('tags', Array.isArray(annotation.tags) && annotation.tags.length ? annotation.tags.join(', ') : 'unavailable'));
+    lines.push(markdownLine('note', annotation.note || 'unavailable'));
+    if (rendererOptions.visualizationMode === 'compare_prompts') {{
+      lines.push('');
+      lines.push('## Comparison diff');
+      [
+        ['prompt_a', compare.selectedPromptId],
+        ['prompt_b', compare.comparePromptId],
+        ['unique_to_a', counts.uniqueToA ?? 0],
+        ['unique_to_b', counts.uniqueToB ?? 0],
+        ['minor_unique_to_a', counts.minorUniqueToA ?? 0],
+        ['minor_unique_to_b', counts.minorUniqueToB ?? 0],
+        ['overlap', counts.overlap ?? 0],
+        ['threshold_normalized_activation', compare.thresholdsUsed?.normalizedActivation],
+      ].forEach((row) => lines.push(markdownLine(row[0], row[1])));
+    }}
+    lines.push('');
+    lines.push('## Prompt hits');
+    lines.push(markdownLine('sort', box5SortMode === 'prompt_numeric' ? 'numeric order' : 'activation order'));
+    if (!hits.length) {{
+      lines.push(details.promptHitsUnavailableReason || 'Prompt-level hits unavailable.');
+    }} else {{
+      lines.push('');
+      lines.push('| activation | normalized | prompt_id | batch_id | token_id | path_id | layer | node_id | cluster_id | text |');
+      lines.push('|---:|---:|---|---|---|---|---|---|---|---|');
+      hits.forEach((hit) => {{
+        const text = `${{hit.token_text ? `token ${{hit.token_text}} | ` : ''}}${{hit.output_token ? `output ${{hit.output_token}} | ` : ''}}${{hit.prompt_excerpt || hit.prompt_text || 'unavailable'}}`;
+        lines.push(`| ${{markdownCell(fmtOptionalNumber(hit.activation))}} | ${{markdownCell(fmtOptionalNumber(hit.normalized_activation))}} | ${{markdownCell(hit.prompt_id)}} | ${{markdownCell(hit.batch_id)}} | ${{markdownCell(hit.token_id)}} | ${{markdownCell(hit.path_id)}} | ${{markdownCell(hit.layer)}} | ${{markdownCell(hit.node_id)}} | ${{markdownCell(hit.cluster_id)}} | ${{markdownCell(text)}} |`);
+      }});
+    }}
+    return lines.join('\\n');
+  }}
+
+  function fallbackCopyText(text) {{
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', 'readonly');
+    area.style.position = 'fixed';
+    area.style.left = '-9999px';
+    document.body.appendChild(area);
+    area.select();
+    let copied = false;
+    try {{
+      copied = document.execCommand('copy');
+    }} catch (error) {{
+      copied = false;
+    }}
+    document.body.removeChild(area);
+    return copied;
+  }}
+
+  function setCopyStatus(message) {{
+    copyStatusMessage = message;
+    copyStatusUntil = Date.now() + 2200;
+    requestAnimationFrame(drawAll);
+  }}
+
+  async function copyCurrentMapMarkdown() {{
+    const markdown = currentMapMarkdown();
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        await navigator.clipboard.writeText(markdown);
+      }} else if (!fallbackCopyText(markdown)) {{
+        throw new Error('clipboard unavailable');
+      }}
+      setCopyStatus('Copied Markdown');
+    }} catch (error) {{
+      setCopyStatus(fallbackCopyText(markdown) ? 'Copied Markdown' : 'Copy failed');
+    }}
+  }}
+
+  async function copyNodeId(target) {{
+    const nodeId = mapNodeId(target);
+    if (!nodeId) {{
+      setCopyStatus('Copy failed');
+      return;
+    }}
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        await navigator.clipboard.writeText(nodeId);
+      }} else if (!fallbackCopyText(nodeId)) {{
+        throw new Error('clipboard unavailable');
+      }}
+      setCopyStatus('Copied node ID');
+    }} catch (error) {{
+      setCopyStatus(fallbackCopyText(nodeId) ? 'Copied node ID' : 'Copy failed');
+    }}
+  }}
+
+  function drawMapCopyButton(x, y, w, h) {{
+    ctx.save();
+    roundedPath(x, y, w, h, 7);
+    ctx.fillStyle = 'rgba(98, 228, 255, 0.14)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(98, 228, 255, 0.34)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+    drawLabel('Copy MD', x + w / 2, y + h / 2 + 0.5, 'center', 'rgba(218, 248, 255, 0.96)', 10, 800);
+    addHitTarget(
+      x,
+      y,
+      w,
+      h,
+      tooltipHtml('Copy map Markdown', [
+        ['scope', 'current map selection'],
+        ['includes', 'Box 4 and Box 5 data'],
+      ]),
+      {{
+        sourcePane: 'box4',
+        copyMapMarkdown: true,
+      }},
+    );
+  }}
+
   function drawDiagnosticText(x, y, d) {{
     const state = effectiveVisualizationState(d);
     const rows = [
@@ -1172,7 +1920,7 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     const layers = payload.layers || [];
     const edges = filteredEdges();
     const paths = filteredPaths();
-    const groups = payload.nodeGroups || [];
+    const groups = comparisonFilteredGroups(payload.nodeGroups || []);
     const left = x + 56, right = x + w - 56, top = y + 48, bottom = y + h - 54;
 
     ctx.save();
@@ -1197,18 +1945,43 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
         paths.forEach((path, index) => drawPath(path, left, right, top, bottom, index));
       }}
       groups.forEach((group) => drawOverviewNode(group, left, right, top, bottom));
+      drawComparisonMarkers(left, right, top, bottom, null, 1);
     }});
     layers.forEach((layer, index) => drawFret(layer, index, layers.length, left, right, top, bottom));
+    drawComparisonLegend(x + 18, y + 20);
+  }}
+
+  function panelLayout(rect) {{
+    const panelGap = 24;
+    const layerY = Math.max(760, rect.height * 0.40);
+    const layerH = 300;
+    const drilldownH = 300;
+    const drilldownY = layerY + layerH + panelGap;
+    const infoY = drilldownY + drilldownH + panelGap;
+    const infoH = 250;
+    const box5Y = infoY + infoH + panelGap;
+    return {{
+      layerY,
+      layerH,
+      drilldownY: layerY + layerH + panelGap,
+      drilldownH,
+      infoY,
+      infoH,
+      box5Y,
+      box5H: Math.max(220, rect.height - box5Y - 16),
+    }};
   }}
 
   function drawLayerPane(rect) {{
-    const x = 62, y = Math.max(720, rect.height * 0.45), w = rect.width - 124, h = 300;
+    const layout = panelLayout(rect);
+    const x = 62, y = layout.layerY, w = rect.width - 124, h = layout.layerH;
     panel(x, y, w, h);
     const layer = layerById(selected.layerId) || payload.layers?.[0] || null;
-    const groups = (payload.nodeGroups || []).filter((g) => g.layerId === selected.layerId);
+    const groups = comparisonFilteredGroups(orderedGroupsForBox2(selected.layerId));
     const layerBounds = {{ left: x + 76, right: x + w - 56, top: y + 46, bottom: y + h - 24 }};
     withPanelClip(layerBounds, () => {{
       groups.forEach((group, index) => drawGroupDot(group, index, groups.length, x + 76, y + 46, w - 132, h - 70, groups));
+      drawComparisonLayerMarkers(layerBounds, selected.layerId, 1.18);
     }});
     if (layer) {{
       drawLabel(layer.name || layer.layerId, x + 18, y + 19, 'left', 'rgba(141, 228, 255, 0.82)', 11, 700);
@@ -1216,14 +1989,233 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     if (selected.groupId) {{
       drawLabel(selected.groupId, x + 18, y + h - 18, 'left', 'rgba(141, 228, 255, 0.82)', 11, 700);
     }}
+    drawLabel(rendererOptions.box2ArrangementMode || 'position_order', x + w - 18, y + 19, 'right', 'rgba(167, 180, 208, 0.76)', 11, 600);
   }}
 
   function drawDrilldownPane(rect) {{
-    const x = 62, y = Math.max(1060, rect.height * 0.64), w = rect.width - 124, h = 300;
+    const layout = panelLayout(rect);
+    const x = 62, y = layout.drilldownY, w = rect.width - 124, h = layout.drilldownH;
     panel(x, y, w, h);
     const drilldownBounds = {{ left: x + 18, right: x + w - 18, top: y + 42, bottom: y + h - 18 }};
+    const infoBounds = {{ left: x + 18, right: Math.min(x + 260, x + w * 0.34), top: y + 46, bottom: y + h - 18 }};
+    withPanelClip(infoBounds, () => {{
+      drawSelectedGroupInfo(infoBounds);
+    }});
     withPanelClip(drilldownBounds, () => {{
       drawSelectedTarget(x + w / 2, y + h / 2 + 6, selected.groupId, drilldownBounds);
+    }});
+  }}
+
+  function drawInfoPane(rect) {{
+    const layout = panelLayout(rect);
+    const x = 62, y = layout.infoY, w = rect.width - 124, h = layout.infoH;
+    panel(x, y, w, h);
+    const details = selectedNodeDetails();
+    const selectedInfo = details.selected || {{}};
+    const summary = details.activationSummary || {{}};
+    const annotation = details.annotation || {{}};
+    const content = {{ left: x + 18, right: x + w - 18, top: y + 8, bottom: y + h - 18 }};
+    const box4RowStep = 15;
+    withPanelClip(content, () => {{
+      drawLabel('Selected node / group', content.left, y + 20, 'left', 'rgba(141, 228, 255, 0.86)', 11, 800);
+      drawLabel('Activation summary', content.left + 260, y + 20, 'left', 'rgba(141, 228, 255, 0.86)', 11, 800);
+      drawLabel('Annotation', content.right - 260, y + 20, 'left', 'rgba(141, 228, 255, 0.86)', 11, 800);
+      drawMapCopyButton(content.right - 76, y + 8, 76, 24);
+      if (copyStatusMessage && Date.now() < copyStatusUntil) {{
+        drawLabel(copyStatusMessage, content.right - 88, y + 45, 'right', 'rgba(114, 242, 182, 0.94)', 10, 750);
+      }} else if (copyStatusMessage && Date.now() >= copyStatusUntil) {{
+        copyStatusMessage = '';
+      }}
+
+      const selectedRows = [
+        ['model', selectedInfo.model],
+        ['backend', selectedInfo.backend],
+        ['run_id', selectedInfo.run_id],
+        ['layer', selectedInfo.layer],
+        ['cluster_id', selectedInfo.cluster_id],
+        ['node_id', selectedInfo.node_id],
+        ['node_range', selectedInfo.node_range],
+        ['match', selectedInfo.match],
+        ['confidence', fmtOptionalNumber(selectedInfo.confidence)],
+        ['confidence label', selectedInfo.confidence_label],
+        ['data', selectedInfo.data_mode],
+        ['source', selectedInfo.trace_source],
+        ['visualization', selectedInfo.visualization_mode],
+      ];
+      selectedRows.forEach((row, index) => drawSmallRow(row[0], row[1], content.left, y + 48 + index * box4RowStep, 220));
+
+      const summaryRows = [
+        ['activation', fmtOptionalNumber(summary.activation)],
+        ['normalized', fmtOptionalNumber(summary.normalized_activation)],
+        ['rank', summary.activation_rank_within_selected_layer],
+        ['percentile', summary.activation_percentile === null || summary.activation_percentile === undefined ? 'unavailable' : `${{fmtNumber(summary.activation_percentile)}}%`],
+        ['prompt hits', summary.prompt_hit_count],
+        ['max activation', fmtOptionalNumber(summary.max_activation)],
+        ['mean activation', fmtOptionalNumber(summary.mean_activation)],
+        ['median activation', fmtOptionalNumber(summary.median_activation)],
+      ];
+      summaryRows.forEach((row, index) => drawSmallRow(row[0], row[1], content.left + 260, y + 48 + index * box4RowStep, 190));
+
+      const annotationRows = [
+        ['match type', annotation.match_type || 'none'],
+        ['tags', Array.isArray(annotation.tags) && annotation.tags.length ? annotation.tags.join(', ') : 'unavailable'],
+      ];
+      annotationRows.forEach((row, index) => drawSmallRow(row[0], row[1], content.right - 260, y + 48 + index * box4RowStep, 220));
+      drawWrappedText(annotation.note || 'unavailable', content.right - 260, y + 88, 230, 14, 3, 'rgba(221, 231, 250, 0.86)', 11, 500);
+      drawComparisonDiffSummary(content, y + 190);
+    }});
+  }}
+
+  function promptHitNumeric(value) {{
+    const number = Number(value);
+    return Number.isFinite(number) ? number : Number.MAX_SAFE_INTEGER;
+  }}
+
+  function sortPromptHits(hits) {{
+    const copy = (hits || []).slice();
+    if (box5SortMode === 'prompt_numeric') {{
+      return copy.sort((left, right) => {{
+        const promptDelta = promptHitNumeric(left.prompt_id) - promptHitNumeric(right.prompt_id);
+        if (promptDelta) return promptDelta;
+        const tokenDelta = promptHitNumeric(left.token_id) - promptHitNumeric(right.token_id);
+        if (tokenDelta) return tokenDelta;
+        return Number(right.activation || 0) - Number(left.activation || 0);
+      }});
+    }}
+    return copy.sort((left, right) => {{
+      const activationDelta = Number(right.activation || 0) - Number(left.activation || 0);
+      if (activationDelta) return activationDelta;
+      const promptDelta = promptHitNumeric(left.prompt_id) - promptHitNumeric(right.prompt_id);
+      if (promptDelta) return promptDelta;
+      return promptHitNumeric(left.token_id) - promptHitNumeric(right.token_id);
+    }});
+  }}
+
+  function drawBox5SortButton(label, mode, x, y, w, h) {{
+    const active = box5SortMode === mode;
+    ctx.save();
+    roundedPath(x, y, w, h, 7);
+    ctx.fillStyle = active ? 'rgba(98, 228, 255, 0.16)' : 'rgba(255, 255, 255, 0.035)';
+    ctx.fill();
+    ctx.strokeStyle = active ? 'rgba(98, 228, 255, 0.38)' : 'rgba(146, 188, 255, 0.16)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+    drawLabel(label, x + w / 2, y + h / 2 + 0.5, 'center', active ? 'rgba(213, 248, 255, 0.96)' : 'rgba(181, 194, 222, 0.88)', 10, 750);
+    addHitTarget(
+      x,
+      y,
+      w,
+      h,
+      tooltipHtml('Prompt hit sort', [
+        ['sort', label],
+        ['mode', mode],
+      ]),
+      {{
+        sourcePane: 'box5',
+        box5SortMode: mode,
+      }},
+    );
+  }}
+
+  function promptHitTooltip(hit) {{
+    return tooltipHtml('Prompt hit', [
+      ['prompt_id', hit.prompt_id],
+      ['batch_id', hit.batch_id],
+      ['token_id', hit.token_id],
+      ['node_id', hit.node_id],
+      ['cluster_id', hit.cluster_id],
+      ['layer', hit.layer],
+      ['activation', fmtOptionalNumber(hit.activation)],
+      ['normalized_activation', fmtOptionalNumber(hit.normalized_activation)],
+      ['path_id', hit.path_id],
+      ['token', trimText(hit.token_text || '', 32)],
+      ['output', trimText(hit.output_token || '', 32)],
+      ['prompt', trimText(hit.prompt_excerpt || hit.prompt_text || '', 72)],
+    ]);
+  }}
+
+  function drawPromptHitsBox5(rect) {{
+    const layout = panelLayout(rect);
+    const x = 62, y = layout.box5Y, w = rect.width - 124, h = layout.box5H;
+    panel(x, y, w, h);
+    const details = selectedNodeDetails();
+    const hits = sortPromptHits(Array.isArray(details.promptHits) ? details.promptHits : []);
+    const content = {{ left: x + 18, right: x + w - 18, top: y + 42, bottom: y + h - 18 }};
+    const rowH = 44;
+    const listTop = y + 58;
+    const listBottom = y + h - 18;
+    const visibleRows = Math.max(0, Math.floor((listBottom - listTop) / rowH));
+    const maxOffset = Math.max(0, hits.length - visibleRows);
+    box5ScrollOffset = Math.round(clamp(box5ScrollOffset, 0, maxOffset));
+
+    drawLabel('Prompt hits', content.left, y + 20, 'left', 'rgba(141, 228, 255, 0.86)', 11, 800);
+    drawLabel(`showing ${{hits.length ? box5ScrollOffset + 1 : 0}}-${{Math.min(hits.length, box5ScrollOffset + visibleRows)}} of ${{hits.length}}`, content.right - 244, y + 20, 'right', 'rgba(167, 180, 208, 0.76)', 10, 650);
+    drawBox5SortButton('Activation order', 'activation_desc', content.right - 232, y + 8, 112, 24);
+    drawBox5SortButton('Numeric order', 'prompt_numeric', content.right - 112, y + 8, 112, 24);
+
+    addHitTarget(
+      content.left,
+      listTop,
+      content.right - content.left,
+      Math.max(24, listBottom - listTop),
+      tooltipHtml('Prompt hits', [
+        ['rows', hits.length],
+        ['sort', box5SortMode === 'prompt_numeric' ? 'numeric order' : 'activation order'],
+        ['scroll', 'mouse wheel'],
+      ]),
+      {{
+        sourcePane: 'box5',
+        box5Scroll: true,
+      }},
+    );
+
+    withPanelClip({{ left: content.left, right: content.right, top: listTop, bottom: listBottom }}, () => {{
+      if (!hits.length) {{
+        drawWrappedText(details.promptHitsUnavailableReason || 'Prompt-level hits unavailable.', content.left, listTop + 20, content.right - content.left, 16, 3, 'rgba(255, 226, 122, 0.90)', 12, 600);
+        return;
+      }}
+      hits.slice(box5ScrollOffset, box5ScrollOffset + visibleRows).forEach((hit, index) => {{
+        const rowTop = listTop + index * rowH;
+        const rowY = rowTop + 17;
+        ctx.save();
+        roundedPath(content.left, rowTop + 3, content.right - content.left - (maxOffset > 0 ? 14 : 0), rowH - 8, 8);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.026)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(146, 188, 255, 0.10)';
+        ctx.stroke();
+        ctx.restore();
+        drawLabel(`act ${{fmtOptionalNumber(hit.activation)}} / norm ${{fmtOptionalNumber(hit.normalized_activation)}}`, content.left + 10, rowY, 'left', 'rgba(244, 248, 255, 0.94)', 11, 750);
+        drawLabel(`prompt ${{displayValue(hit.prompt_id)}} | batch ${{displayValue(hit.batch_id)}} | token ${{displayValue(hit.token_id)}}`, content.left + 220, rowY, 'left', 'rgba(221, 231, 250, 0.88)', 11, 650);
+        drawLabel(`path ${{displayValue(hit.path_id)}}`, content.right - 24, rowY, 'right', 'rgba(167, 180, 208, 0.80)', 10, 650);
+        drawWrappedText(`${{hit.token_text ? `token ${{hit.token_text}} | ` : ''}}${{hit.output_token ? `output ${{hit.output_token}} | ` : ''}}${{hit.prompt_excerpt || hit.prompt_text || 'unavailable'}}`, content.left + 10, rowY + 16, content.right - content.left - 38, 13, 1, 'rgba(181, 194, 222, 0.84)', 10, 500);
+        addHitTarget(
+          content.left,
+          rowTop + 3,
+          content.right - content.left - (maxOffset > 0 ? 14 : 0),
+          rowH - 8,
+          promptHitTooltip(hit),
+          {{
+            sourcePane: 'box5',
+            box5Scroll: true,
+          }},
+        );
+      }});
+      if (maxOffset > 0) {{
+        const trackX = content.right - 6;
+        const trackTop = listTop + 4;
+        const trackH = Math.max(24, listBottom - listTop - 8);
+        const thumbH = Math.max(24, trackH * (visibleRows / Math.max(visibleRows, hits.length)));
+        const thumbY = trackTop + (trackH - thumbH) * (box5ScrollOffset / maxOffset);
+        ctx.save();
+        roundedPath(trackX - 4, trackTop, 4, trackH, 3);
+        ctx.fillStyle = 'rgba(146, 188, 255, 0.10)';
+        ctx.fill();
+        roundedPath(trackX - 4, thumbY, 4, thumbH, 3);
+        ctx.fillStyle = 'rgba(98, 228, 255, 0.48)';
+        ctx.fill();
+        ctx.restore();
+      }}
     }});
   }}
 
@@ -1235,15 +2227,20 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
   }}
 
   function findTarget(x, y) {{
+    let best = null;
+    let bestPriority = -Infinity;
+    let bestIndex = -1;
     for (let i = hitTargets.length - 1; i >= 0; i--) {{
       const t = hitTargets[i];
-      if (t.type === 'segment') {{
-        if (distanceToSegment(x, y, t.x1, t.y1, t.x2, t.y2) <= (t.padding || 0)) return t;
-        continue;
+      if (!targetContains(t, x, y)) continue;
+      const priority = Number(t.priority || 0);
+      if (priority > bestPriority || (priority === bestPriority && i > bestIndex)) {{
+        best = t;
+        bestPriority = priority;
+        bestIndex = i;
       }}
-      if (x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h) return t;
     }}
-    return null;
+    return best;
   }}
 
   function drawAll() {{
@@ -1254,6 +2251,8 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     drawOverview(rect);
     drawLayerPane(rect);
     drawDrilldownPane(rect);
+    drawInfoPane(rect);
+    drawPromptHitsBox5(rect);
     drawDiagnostics(rect);
   }}
 
@@ -1268,14 +2267,85 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     drawAll();
   }}
 
+  function positionTooltip(event, target, rect) {{
+    const localX = event.clientX - rect.left;
+    const localY = event.clientY - rect.top;
+    const width = tooltip.offsetWidth || 280;
+    const height = tooltip.offsetHeight || 80;
+    const left = clamp(localX + 14, 8, Math.max(8, rect.width - width - 8));
+    const preferredTop = target?.sourcePane === 'box5'
+      ? event.clientY - rect.top - tooltip.offsetHeight - 14
+      : localY + 14;
+    const top = clamp(preferredTop, 8, Math.max(8, rect.height - height - 8));
+    tooltip.style.left = `${{left}}px`;
+    tooltip.style.top = `${{top}}px`;
+  }}
+
+  function hideContextMenu() {{
+    contextTarget = null;
+    contextMenu.style.display = 'none';
+    contextMenu.setAttribute('aria-hidden', 'true');
+  }}
+
+  function positionContextMenu(event, rect) {{
+    const localX = event.clientX - rect.left;
+    const localY = event.clientY - rect.top;
+    const width = contextMenu.offsetWidth || 180;
+    const height = contextMenu.offsetHeight || 140;
+    const left = clamp(localX, 8, Math.max(8, rect.width - width - 8));
+    const top = clamp(localY, 8, Math.max(8, rect.height - height - 8));
+    contextMenu.style.left = `${{left}}px`;
+    contextMenu.style.top = `${{top}}px`;
+  }}
+
+  function showContextMenu(event, target, rect) {{
+    contextTarget = target;
+    const nodeId = mapNodeId(target) || String(target.groupId || '');
+    contextMenu.innerHTML = `
+      <div class="gs-map-context-title">${{escapeHtml(nodeId)}}</div>
+      <button type="button" data-action="select">Select node</button>
+      <button type="button" data-action="copy">Copy node ID</button>
+      <button type="button" data-action="steering">Send to steering</button>
+    `;
+    contextMenu.style.display = 'block';
+    contextMenu.setAttribute('aria-hidden', 'false');
+    positionContextMenu(event, rect);
+  }}
+
+  function selectMapTarget(target) {{
+    if (!target) return;
+    if (target.layerId) {{
+      selected.layerId = target.layerId;
+    }}
+    if (target.groupId) {{
+      selected.groupId = target.groupId;
+      const group = groupById(target.groupId);
+      if (group?.layerId) {{
+        selected.layerId = group.layerId;
+      }}
+    }}
+    if (target.batchId) {{
+      selected.batchId = target.batchId;
+    }}
+    if (target.edgeId) {{
+      selected.edgeId = target.edgeId;
+    }}
+    syncSelection();
+  }}
+
+  function publishIfPrimaryMapNode(target) {{
+    if (target?.groupId && (target.sourcePane === 'box1' || target.sourcePane === 'box1-node' || target.sourcePane === 'box2')) {{
+      publishMapNodeSelection(target);
+    }}
+  }}
+
   canvas.addEventListener('mousemove', (event) => {{
     const rect = canvas.getBoundingClientRect();
     hoverTarget = findTarget(event.clientX - rect.left, event.clientY - rect.top);
     if (hoverTarget) {{
       tooltip.style.display = 'block';
-      tooltip.style.left = Math.min(rect.width - 300, event.clientX - rect.left + 14) + 'px';
-      tooltip.style.top = Math.min(rect.height - 110, event.clientY - rect.top + 14) + 'px';
       tooltip.innerHTML = hoverTarget.tooltip;
+      positionTooltip(event, hoverTarget, rect);
     }} else {{
       tooltip.style.display = 'none';
     }}
@@ -1288,26 +2358,89 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     requestAnimationFrame(drawAll);
   }});
 
-  canvas.addEventListener('click', () => {{
-    if (!hoverTarget) return;
-    if (hoverTarget.layerId) {{
-      selected.layerId = hoverTarget.layerId;
-    }}
-    if (hoverTarget.groupId) {{
-      selected.groupId = hoverTarget.groupId;
-      const group = groupById(hoverTarget.groupId);
-      if (group?.layerId) {{
-        selected.layerId = group.layerId;
-      }}
-    }}
-    if (hoverTarget.batchId) {{
-      selected.batchId = hoverTarget.batchId;
-    }}
-    if (hoverTarget.edgeId) {{
-      selected.edgeId = hoverTarget.edgeId;
-    }}
-    syncSelection();
+  canvas.addEventListener('wheel', (event) => {{
+    const rect = canvas.getBoundingClientRect();
+    const target = findTarget(event.clientX - rect.left, event.clientY - rect.top);
+    if (!target || target.sourcePane !== 'box5') return;
+    const layout = panelLayout(rect);
+    const rowH = 44;
+    const listTop = layout.box5Y + 58;
+    const listBottom = layout.box5Y + layout.box5H - 18;
+    const visibleRows = Math.max(0, Math.floor((listBottom - listTop) / rowH));
+    const details = selectedNodeDetails();
+    const hits = Array.isArray(details.promptHits) ? details.promptHits : [];
+    const maxOffset = Math.max(0, hits.length - visibleRows);
+    if (!maxOffset) return;
+    event.preventDefault();
+    const direction = event.deltaY > 0 ? 1 : -1;
+    const rows = Math.max(1, Math.ceil(Math.abs(event.deltaY) / 80));
+    box5ScrollOffset = Math.round(clamp(box5ScrollOffset + direction * rows, 0, maxOffset));
     requestAnimationFrame(drawAll);
+  }}, {{ passive: false }});
+
+  canvas.addEventListener('contextmenu', (event) => {{
+    event.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const target = findTarget(event.clientX - rect.left, event.clientY - rect.top);
+    if (!isNodeContextTarget(target)) {{
+      hideContextMenu();
+      return;
+    }}
+    hoverTarget = target;
+    tooltip.style.display = 'none';
+    showContextMenu(event, target, rect);
+    requestAnimationFrame(drawAll);
+  }});
+
+  contextMenu.addEventListener('click', async (event) => {{
+    const button = event.target?.closest?.('button[data-action]');
+    if (!button || !contextTarget) return;
+    const action = button.getAttribute('data-action');
+    if (action === 'select') {{
+      selectMapTarget(contextTarget);
+      publishMapNodeSelection(contextTarget);
+      hideContextMenu();
+      requestAnimationFrame(drawAll);
+      return;
+    }}
+    if (action === 'copy') {{
+      await copyNodeId(contextTarget);
+      hideContextMenu();
+      return;
+    }}
+    if (action === 'steering') {{
+      selectMapTarget(contextTarget);
+      publishMapNodeSelection(contextTarget, MAP_NODE_SEND_TO_STEERING);
+      setCopyStatus('Sent to steering');
+      hideContextMenu();
+      requestAnimationFrame(drawAll);
+    }}
+  }});
+
+  canvas.addEventListener('click', () => {{
+    hideContextMenu();
+    if (!hoverTarget) return;
+    if (hoverTarget.copyMapMarkdown) {{
+      copyCurrentMapMarkdown();
+      return;
+    }}
+    if (hoverTarget.box5SortMode) {{
+      box5SortMode = hoverTarget.box5SortMode;
+      box5ScrollOffset = 0;
+      requestAnimationFrame(drawAll);
+      return;
+    }}
+    selectMapTarget(hoverTarget);
+    publishIfPrimaryMapNode(hoverTarget);
+    requestAnimationFrame(drawAll);
+  }});
+
+  window.addEventListener('click', (event) => {{
+    if (!contextMenu.contains(event.target)) hideContextMenu();
+  }});
+
+  window.addEventListener('keydown', (event) => {{
+    if (event.key === 'Escape') hideContextMenu();
   }});
 
   window.addEventListener('resize', resizeCanvas);
@@ -1420,11 +2553,18 @@ def _legend_panel_html(payload: dict) -> str:
 """
 
 
-def render_activation_map(payload: dict, key: str = "activation_map_canvas", height: int = 1920) -> None:
-    _ = key
+def render_activation_map(payload: dict, key: str = "activation_map_canvas", height: int = 1920) -> dict[str, Any] | None:
     import streamlit as st
+    import streamlit.components.v1 as components
 
-    st.iframe(activation_map_html(payload, height=height), height=height, width="stretch")
+    activation_map_component = components.declare_component("activation_map", path=str(_COMPONENT_DIR))
+    selection = activation_map_component(
+        html=activation_map_html(payload, height=height),
+        height=height,
+        default=None,
+        key=key,
+    )
     legend_html = _legend_panel_html(payload)
     if legend_html:
         st.markdown(legend_html, unsafe_allow_html=True)
+    return selection if isinstance(selection, dict) else None

@@ -4,7 +4,7 @@ from typing import Any
 
 
 PATCH_MODES = ("replace", "add_delta", "scale", "zero", "blend")
-SOURCE_VECTOR_MODES = {"replace", "add_delta", "blend"}
+SOURCE_VECTOR_MODES = {"replace", "blend"}
 
 
 def _range_or_none(start: int | None, end: int | None) -> list[int] | None:
@@ -170,34 +170,41 @@ def build_activation_patch_backend_payload(recipe: dict[str, Any], source_artifa
     validation = validate_activation_patch_recipe(recipe)
     if "patches" not in recipe:
         validated = validation
-        return {
+        patches = [{
             "mode": validated["mode"],
             "layer": validated["layer"],
             "token_range": [validated["token_start"], validated["token_end"]],
+            "source_token_range": [validated["token_start"], validated["token_end"]],
             "node_range": _range_or_none(validated.get("node_start"), validated.get("node_end")),
             "strength": validated["strength"],
-            "baseline_run_id": validated.get("baseline_run_id"),
-            "patched_run_id": validated.get("patched_run_id"),
-        }
-    source_vectors = _source_vectors_for_recipe(recipe, source_artifact or {})
-    if source_artifact is not None and validation["mode"] in SOURCE_VECTOR_MODES and not source_vectors:
+        }]
+    else:
+        patches = list(recipe.get("patches") or [])
+
+    source_vectors = []
+    if isinstance(recipe.get("source_vectors"), list):
+        source_vectors = [item for item in recipe["source_vectors"] if isinstance(item, dict)]
+    if not source_vectors:
+        source_vectors = _source_vectors_for_recipe({"patches": patches}, source_artifact or {})
+
+    needs_source_vectors = any(
+        isinstance(patch, dict) and patch.get("mode") in SOURCE_VECTOR_MODES
+        for patch in patches
+    )
+    if needs_source_vectors and not source_vectors:
         raise RuntimeError(
-            "Activation patch recipe needs source activation vectors for replace, add_delta, or blend modes. "
+            "Activation patch recipe needs source activation vectors for replace or blend modes. "
             "Capture the source trace with include_vectors=True before running this patched generation."
         )
+
     return {
-        "recipe": recipe,
-        "source_vectors": source_vectors,
-        "mode": validation["mode"],
-        "layer": validation["layer"],
-        "token_range": [validation["token_start"], validation["token_end"]],
-        "node_range": _range_or_none(validation.get("node_start"), validation.get("node_end")),
-        "strength": validation["strength"],
-        "diagnostics": {
-            "backend": "llama.cpp",
-            "source_run_id": recipe.get("source_run_id"),
-            "target_run_id": recipe.get("target_run_id"),
-        },
+        "glass_skull": {
+            "activation_patch": {
+                "enabled": True,
+                "patches": patches,
+                "source_vectors": source_vectors,
+            }
+        }
     }
 
 

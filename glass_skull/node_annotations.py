@@ -12,6 +12,10 @@ from .config import NODE_ANNOTATION_PATH
 SCHEMA_VERSION = 1
 
 
+class AnnotationStoreError(RuntimeError):
+    """Raised when an annotation store cannot be safely read or written."""
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -83,13 +87,19 @@ def _same_model(annotation: dict[str, Any], model_meta: dict[str, Any] | None) -
     return bool(same_name and same_backend), "model_backend"
 
 
-def load_annotations(path: str | Path | None = None) -> dict[str, Any]:
+def load_annotations(path: str | Path | None = None, *, strict: bool = False) -> dict[str, Any]:
     target = _annotation_path(path)
     if not target.exists():
         return _blank_payload()
     try:
         payload = json.loads(target.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except json.JSONDecodeError as exc:
+        if strict:
+            raise AnnotationStoreError(f"Invalid annotation JSON at {target}: {exc}") from exc
+        return _blank_payload()
+    except OSError as exc:
+        if strict:
+            raise AnnotationStoreError(f"Could not read annotation store {target}: {exc}") from exc
         return _blank_payload()
     annotations = payload.get("annotations")
     if not isinstance(annotations, list):
@@ -102,7 +112,12 @@ def save_annotations(payload: dict[str, Any], path: str | Path | None = None) ->
     annotations = payload.get("annotations") if isinstance(payload, dict) else []
     clean = {"version": SCHEMA_VERSION, "annotations": [item for item in annotations or [] if isinstance(item, dict)]}
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(clean, indent=2), encoding="utf-8")
+    tmp_path = target.with_name(f"{target.name}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(clean, indent=2), encoding="utf-8")
+        tmp_path.replace(target)
+    except OSError as exc:
+        raise AnnotationStoreError(f"Could not write annotation store {target}: {exc}") from exc
     return clean
 
 
@@ -164,7 +179,7 @@ def upsert_annotation(
     created_from: dict[str, Any] | None = None,
     path: str | Path | None = None,
 ) -> dict[str, Any]:
-    payload = load_annotations(path)
+    payload = load_annotations(path, strict=True)
     existing = _find_annotation(payload, model_meta, layer=layer, cluster_id=cluster_id, node_id=node_id, node_range=node_range)
     annotation = _annotation_payload(
         model_meta,
@@ -187,7 +202,7 @@ def upsert_annotation(
 
 
 def _update_annotation(annotation_id: str, path: str | Path | None, updater) -> dict[str, Any]:
-    payload = load_annotations(path)
+    payload = load_annotations(path, strict=True)
     for annotation in payload["annotations"]:
         if annotation.get("id") == annotation_id:
             updater(annotation)
@@ -226,7 +241,7 @@ def delete_note(annotation_id: str, path: str | Path | None = None) -> dict[str,
 
 
 def delete_annotation(annotation_id: str, path: str | Path | None = None) -> bool:
-    payload = load_annotations(path)
+    payload = load_annotations(path, strict=True)
     before = len(payload["annotations"])
     payload["annotations"] = [item for item in payload["annotations"] if item.get("id") != annotation_id]
     save_annotations(payload, path)
@@ -305,3 +320,81 @@ def annotation_file_metadata(path: str | Path | None = None) -> dict[str, Any]:
         "count": len(payload["annotations"]),
         "updated_at": updated_at,
     }
+
+
+def list_tags_for_model(model_meta: dict[str, Any] | None, path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return persisted tags for nodes matching the active model identity."""
+    payload = load_annotations(path)
+    by_tag: dict[str, set[str]] = {}
+    for annotation in payload.get("annotations", []):
+        same_model, _basis = _same_model(annotation, model_meta)
+        if not same_model:
+            continue
+        node_id = str(annotation.get("node_id") or "").strip()
+        if not node_id:
+            layer = annotation.get("layer")
+            node_range = _normalise_range(annotation.get("node_range"))
+            if layer is not None and node_range:
+                node_id = f"L{int(layer)}-N{int(node_range[0])}"
+        if not node_id:
+            continue
+        for tag in _normalise_tags(annotation.get("tags") or []):
+            by_tag.setdefault(tag, set()).add(node_id)
+    return [
+        {"tag": tag, "node_ids": sorted(node_ids), "count": len(node_ids)}
+        for tag, node_ids in sorted(by_tag.items())
+    ]
+
+
+def resolve_tagged_nodes(
+    model_meta: dict[str, Any] | None,
+    tags: list[str] | tuple[str, ...] | set[str] | str | None,
+    path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve one or more tags to unique direct-steering node targets."""
+    if isinstance(tags, str):
+        wanted = set(_normalise_tags(tags.replace("\n", ",").split(",")))
+    else:
+        wanted = set(_normalise_tags(tags))
+    if not wanted:
+        return []
+
+    payload = load_annotations(path)
+    targets: dict[str, dict[str, Any]] = {}
+    for annotation in payload.get("annotations", []):
+        same_model, _basis = _same_model(annotation, model_meta)
+        if not same_model:
+            continue
+        annotation_tags = _normalise_tags(annotation.get("tags") or [])
+        if not wanted.intersection(annotation_tags):
+            continue
+        node_id = str(annotation.get("node_id") or "").strip()
+        node_range = _normalise_range(annotation.get("node_range"))
+        try:
+            layer = int(annotation.get("layer"))
+        except (TypeError, ValueError):
+            layer = None
+        if not node_id and layer is not None and node_range:
+            node_id = f"L{layer}-N{int(node_range[0])}"
+        if not node_id:
+            continue
+        try:
+            node = int(node_id.split("-N", 1)[1])
+        except (IndexError, ValueError):
+            node = int(node_range[0]) if node_range else 0
+        if node_id not in targets:
+            targets[node_id] = {
+                "node_id": node_id,
+                "layer": layer if layer is not None else int(str(node_id).split("-N", 1)[0].replace("L", "")),
+                "node": node,
+                "node_range": node_range or [node, node],
+                "tags": [],
+                "annotation_ids": [],
+            }
+        for tag in annotation_tags:
+            if tag not in targets[node_id]["tags"]:
+                targets[node_id]["tags"].append(tag)
+        annotation_id = str(annotation.get("id") or "")
+        if annotation_id:
+            targets[node_id]["annotation_ids"].append(annotation_id)
+    return [targets[node_id] for node_id in sorted(targets)]

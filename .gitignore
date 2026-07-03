@@ -16,6 +16,9 @@ data/features/
 data/chats/
 data/control_sets/
 data/control_vectors/
+data/generated/
+data/node_annotations/
+data/reports/
 .streamlit/
 .cache/
 managed/

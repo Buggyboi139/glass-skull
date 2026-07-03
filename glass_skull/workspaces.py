@@ -6,16 +6,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, MutableMapping
 
-from .config import DEFAULT_BATCH_MESSAGES, DEFAULT_GGUF_MODEL_PATH, GLOBAL_WORKSPACE_DIR, TAB_WORKSPACE_DIR
+from .config import DEFAULT_BATCH_MESSAGES, GLOBAL_WORKSPACE_DIR, TAB_WORKSPACE_DIR, default_gguf_model_path_text
 from .experiment_store import safe_slug
 from .llama_paths import DEFAULT_LLAMA_SERVER
 from .node_annotations import annotation_file_metadata
 
 
-DEFAULT_CHAT_BACKEND_LABEL = "Local GGUF normal (llama.cpp)"
-
 DIRECT_STEERING_CLEAR_DEFAULTS: dict[str, Any] = {
-    "direct_steering_enabled": False,
+    "direct_steering_enabled": True,
     "direct_steering_targets": "",
     "direct_steering_direction": "Toward",
     "direct_steering_strength": 0.4,
@@ -26,11 +24,9 @@ DIRECT_STEERING_CLEAR_DEFAULTS: dict[str, Any] = {
 GLOBAL_STATE_KEYS = [
     "active_run_id",
     "active_run_mode",
-    "chat_backend_label",
     "llama_model_alias",
     "llama_model_path",
     "llama_url",
-    "llama_glass_url",
     "llama_server_bin",
     "behavior_profile",
     "batch_pasted_prompts",
@@ -40,6 +36,7 @@ GLOBAL_STATE_KEYS = [
     "map_selected_prompt",
     "map_selected_batch",
     "map_selected_token",
+    "map_token_selection_mode",
     "map_top_k",
     "map_background_opacity",
     "map_edge_threshold",
@@ -58,15 +55,13 @@ GLOBAL_STATE_KEYS = [
 
 GLOBAL_CLEAR_DEFAULTS: dict[str, Any] = {
     "chat_messages": [],
-    "chat_backend_label": DEFAULT_CHAT_BACKEND_LABEL,
     "active_run_id": None,
     "active_run_mode": "Single message",
     "last_run_id": None,
     "last_output": "",
-    "llama_model_alias": "local",
-    "llama_model_path": str(DEFAULT_GGUF_MODEL_PATH),
+    "llama_model_alias": "",
+    "llama_model_path": default_gguf_model_path_text(),
     "llama_url": "http://127.0.0.1:8080",
-    "llama_glass_url": "http://127.0.0.1:8088",
     "llama_server_bin": str(DEFAULT_LLAMA_SERVER),
     **DIRECT_STEERING_CLEAR_DEFAULTS,
     "local_dashboard_trace": None,
@@ -94,6 +89,7 @@ GLOBAL_CLEAR_DEFAULTS: dict[str, Any] = {
     "map_selected_prompt": None,
     "map_selected_batch": None,
     "map_selected_token": None,
+    "map_token_selection_mode": "final_prompt_token",
     "map_top_k": 8,
     "map_background_opacity": 0.24,
     "map_edge_threshold": 0.0,
@@ -108,7 +104,6 @@ GLOBAL_CLEAR_DEFAULTS: dict[str, Any] = {
 TAB_STATE_KEYS: dict[str, list[str]] = {
     "Run": [
         "active_run_mode",
-        "chat_backend_label",
         "batch_pasted_prompts",
         "batch_pasted_prompts_user_set",
         "batch_pasted_prompts_source",
@@ -119,6 +114,7 @@ TAB_STATE_KEYS: dict[str, list[str]] = {
         "map_selected_prompt",
         "map_selected_batch",
         "map_selected_token",
+        "map_token_selection_mode",
         "map_top_k",
         "map_background_opacity",
         "map_edge_threshold",
@@ -154,22 +150,19 @@ TAB_STATE_KEYS: dict[str, list[str]] = {
         "llama_model_alias",
         "llama_model_path",
         "llama_url",
-        "llama_glass_url",
     ],
     "Settings": [
         "llama_model_alias",
         "llama_model_path",
         "llama_url",
-        "llama_glass_url",
         "llama_server_bin",
     ],
 }
 
 MODEL_AND_SETTINGS_CLEAR_DEFAULTS: dict[str, Any] = {
-    "llama_model_alias": "local",
-    "llama_model_path": str(DEFAULT_GGUF_MODEL_PATH),
+    "llama_model_alias": "",
+    "llama_model_path": default_gguf_model_path_text(),
     "llama_url": "http://127.0.0.1:8080",
-    "llama_glass_url": "http://127.0.0.1:8088",
     "llama_server_bin": str(DEFAULT_LLAMA_SERVER),
 }
 
@@ -185,6 +178,7 @@ TAB_CLEAR_DEFAULTS: dict[str, dict[str, Any]] = {
         "map_selected_prompt": None,
         "map_selected_batch": None,
         "map_selected_token": None,
+        "map_token_selection_mode": "final_prompt_token",
         "map_top_k": 8,
         "map_background_opacity": 0.24,
         "map_edge_threshold": 0.0,
@@ -194,7 +188,7 @@ TAB_CLEAR_DEFAULTS: dict[str, dict[str, Any]] = {
         "map_steering_selected_target": None,
     },
     "Steer": {
-        "direct_steering_enabled": False,
+        "direct_steering_enabled": True,
         "direct_steering_targets": "",
         "direct_steering_direction": "Toward",
         "direct_steering_strength": 0.4,
@@ -219,7 +213,7 @@ TAB_CLEAR_DEFAULTS: dict[str, dict[str, Any]] = {
     "Model": {
         key: value
         for key, value in MODEL_AND_SETTINGS_CLEAR_DEFAULTS.items()
-        if key in {"llama_model_alias", "llama_model_path", "llama_url", "llama_glass_url"}
+        if key in {"llama_model_alias", "llama_model_path", "llama_url"}
     },
     "Settings": MODEL_AND_SETTINGS_CLEAR_DEFAULTS,
 }
@@ -299,16 +293,15 @@ def collect_workspace_state(state: MutableMapping[str, Any]) -> dict[str, Any]:
     selected["model"] = {
         "alias": _jsonable(state.get("llama_model_alias", "")),
         "path": _jsonable(state.get("llama_model_path", "")),
-        "normal_url": _jsonable(state.get("llama_url", "")),
-        "glass_url": _jsonable(state.get("llama_glass_url", "")),
+        "server_url": _jsonable(state.get("llama_url", "")),
         "server_bin": _jsonable(state.get("llama_server_bin", "")),
-        "backend": _jsonable(state.get("chat_backend_label", "")),
     }
     selected["map"] = {
         "visualization_mode": _jsonable(state.get("map_visualization_mode", "")),
         "selected_prompt": _jsonable(state.get("map_selected_prompt")),
         "selected_batch": _jsonable(state.get("map_selected_batch")),
         "selected_token": _jsonable(state.get("map_selected_token")),
+        "token_selection_mode": _jsonable(state.get("map_token_selection_mode", "final_prompt_token")),
         "top_k": _jsonable(state.get("map_top_k", 8)),
         "background_opacity": _jsonable(state.get("map_background_opacity", 0.24)),
         "edge_threshold": _jsonable(state.get("map_edge_threshold", 0.0)),
@@ -317,7 +310,6 @@ def collect_workspace_state(state: MutableMapping[str, Any]) -> dict[str, Any]:
         "steering_selected_target": _jsonable(state.get("map_steering_selected_target")),
     }
     selected["steering"] = {
-        "enabled": _jsonable(state.get("direct_steering_enabled", False)),
         "targets": _jsonable(state.get("direct_steering_targets", "")),
         "direction": _jsonable(state.get("direct_steering_direction", "Toward")),
         "strength": _jsonable(state.get("direct_steering_strength", 0.4)),
@@ -382,10 +374,8 @@ def apply_workspace_state(target: MutableMapping[str, Any], state: dict[str, Any
     key_map = {
         "alias": "llama_model_alias",
         "path": "llama_model_path",
-        "normal_url": "llama_url",
-        "glass_url": "llama_glass_url",
+        "server_url": "llama_url",
         "server_bin": "llama_server_bin",
-        "backend": "chat_backend_label",
     }
     for source, dest in key_map.items():
         if source in model:
@@ -395,6 +385,7 @@ def apply_workspace_state(target: MutableMapping[str, Any], state: dict[str, Any
         "selected_prompt": "map_selected_prompt",
         "selected_batch": "map_selected_batch",
         "selected_token": "map_selected_token",
+        "token_selection_mode": "map_token_selection_mode",
         "top_k": "map_top_k",
         "background_opacity": "map_background_opacity",
         "edge_threshold": "map_edge_threshold",
@@ -404,10 +395,9 @@ def apply_workspace_state(target: MutableMapping[str, Any], state: dict[str, Any
     }.items():
         if source in map_state:
             target[dest] = map_state[source]
-    direct_steering_keys = {"enabled", "targets", "direction", "token_scope", "selected_target"}
+    direct_steering_keys = {"targets", "direction", "token_scope", "selected_target"}
     if direct_steering_keys.intersection(steering):
         for source, dest in {
-            "enabled": "direct_steering_enabled",
             "targets": "direct_steering_targets",
             "direction": "direct_steering_direction",
             "strength": "direct_steering_strength",

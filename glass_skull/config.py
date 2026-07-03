@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import MutableMapping, Any
 
 
 APP_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = APP_DIR / "data"
+DATA_DIR = Path(os.environ.get("GLASS_SKULL_DATA_DIR", APP_DIR / "data")).expanduser()
 LOG_DIR = DATA_DIR / "logs"
 PROMPT_SET_DIR = DATA_DIR / "prompt_sets"
 CHAT_DIR = DATA_DIR / "chats"
@@ -18,7 +19,8 @@ TOOLTIP_DIR = DATA_DIR / "tooltips"
 NODE_ANNOTATION_DIR = DATA_DIR / "node_annotations"
 NODE_ANNOTATION_PATH = NODE_ANNOTATION_DIR / "annotations.json"
 DB_PATH = LOG_DIR / "glass_skull.db"
-DEFAULT_GGUF_MODEL_PATH = Path("/home/dsmason321/models/Best/Qwen3.6-35B-heretic-MTP-Q4_K_S.gguf")
+_DEFAULT_GGUF_MODEL_PATH_TEXT = os.environ.get("GLASS_SKULL_DEFAULT_GGUF_MODEL_PATH", "").strip()
+DEFAULT_GGUF_MODEL_PATH = Path(_DEFAULT_GGUF_MODEL_PATH_TEXT).expanduser() if _DEFAULT_GGUF_MODEL_PATH_TEXT else None
 DEFAULT_BATCH_MESSAGES = "\n".join([
     "What is the capital of Mongolia?",
     "Name one mammal that can glide without powered flight.",
@@ -42,6 +44,10 @@ def seed_missing_defaults(state: MutableMapping[str, Any], defaults: dict[str, A
     for key, value in defaults.items():
         if key not in state or (key == "llama_model_path" and not state.get(key)):
             state[key] = value
+
+
+def default_gguf_model_path_text() -> str:
+    return str(DEFAULT_GGUF_MODEL_PATH) if DEFAULT_GGUF_MODEL_PATH is not None else ""
 
 
 def seed_batch_prompt_default(state: MutableMapping[str, Any]) -> None:

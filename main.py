@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
+import time
+import traceback
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 
 from glass_skull import ui_theme as ui
-from glass_skull.activation_map import build_activation_map_payload, managed_backend_process_model_path
+from glass_skull.activation_map import build_activation_map_payload, build_model_meta, managed_backend_process_model_path
 from glass_skull.activation_map_view import render_activation_map
 from glass_skull.activation_patch import (
     build_activation_patch_backend_payload,
@@ -15,43 +19,35 @@ from glass_skull.activation_patch import (
     compare_patch_outputs,
     validate_activation_patch_recipe,
 )
-from glass_skull.behavior_profiles import get_behavior_profile, list_behavior_profiles
-from glass_skull.behavior_scoring import behavior_timeline_df, score_run_artifact
-from glass_skull.chat_store import list_chats, load_chat, save_chat
-from glass_skull.config import DEFAULT_BATCH_MESSAGES, DEFAULT_GGUF_MODEL_PATH, ensure_dirs, seed_batch_prompt_default, seed_missing_defaults
+from glass_skull.behavior_profiles import get_behavior_profile
+from glass_skull.behavior_scoring import score_run_artifact
+from glass_skull.chat_store import load_chat, save_chat
+from glass_skull.config import DEFAULT_BATCH_MESSAGES, LOG_DIR, default_gguf_model_path_text, ensure_dirs, seed_batch_prompt_default, seed_missing_defaults
 from glass_skull.direct_activation_steering import (
+    MAX_DIRECT_ACTIVATION_STEERING_TARGETS,
     build_direct_activation_steering_payload,
     parse_activation_node_ids,
     selected_activation_target_from_group,
 )
-from glass_skull.experiment_store import (
-    create_experiment_dir,
-    latest_run_artifacts,
-    list_activation_patch_recipes,
-    list_experiments,
-    load_activation_patch_recipe,
-    load_run_artifact,
-    save_activation_patch_recipe,
-    write_json,
-    write_run_artifact,
-)
+from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_run_artifact, save_activation_patch_recipe, write_json, write_run_artifact
 from glass_skull.fuzzing import run_fuzz_experiment
 from glass_skull.llama_client import (
-    chat_completion,
-    check_server,
-    get_glass_info,
     activation_patch_diagnostic,
     activation_patch_supported,
-    direct_activation_steering_status,
+    chat_completion,
+    check_server,
     direct_activation_steering_supported,
+    get_glass_info,
+    tokenize_content,
     trace_glass_prompt,
     trace_vectors_supported,
 )
-from glass_skull.node_annotations import add_tag, delete_annotation, delete_note, delete_tag, update_note, upsert_annotation
 from glass_skull.llama_paths import DEFAULT_LLAMA_SERVER
-from glass_skull.logger import log_run, recent_runs
+from glass_skull.logger import log_run
 from glass_skull.model_context import local_gguf_context
-from glass_skull.path_mapping import rank_activation_paths, recommended_steering_targets
+from glass_skull.node_annotations import add_tag, delete_tag, list_tags_for_model, resolve_tagged_nodes, upsert_annotation
+from glass_skull.prompt_loader import load_jsonl, load_txt
+from glass_skull.reports import latest_reports, report_path_for_artifact, write_run_report
 from glass_skull.run_artifacts import (
     activation_path_df,
     batch_heatmap_df,
@@ -62,61 +58,61 @@ from glass_skull.run_artifacts import (
     normalize_llama_trace,
     trace_unavailable_row,
 )
-from glass_skull.ui_local import LOCAL_TABS, batch_items_from_inputs, dashboard_context, new_run_id
+from glass_skull.ui_local import (
+    LOCAL_TABS,
+    append_map_batch_history,
+    batch_items_from_inputs,
+    dashboard_context,
+    map_batch_navigation_state,
+    move_map_batch_history,
+    new_run_id,
+    seed_map_batch_history,
+)
 from glass_skull.tooltip_generator import STEER_CONTROL_METADATA, ensure_tooltips, tooltip_text
-from glass_skull.visuals import (
-    activation_path_graph,
-    batch_activation_heatmap,
-    behavior_delta_bar_fig,
-    behavior_score_timeline_fig,
-    dim_frequency_fig,
-    gguf_tensor_shape_scatter_fig,
-    label_activation_heatmap,
-    path_rank_bar_fig,
-)
-from glass_skull.workspaces import (
-    apply_tab_state,
-    apply_workspace_state,
-    clear_tab_state,
-    clear_workspace,
-    collect_tab_state,
-    list_tab_states,
-    list_workspaces,
-    load_tab_state,
-    load_workspace,
-    save_tab_state,
-    save_tab_state_as,
-    save_workspace,
-    save_workspace_as,
-)
+from glass_skull.visuals import batch_activation_heatmap, dim_frequency_fig, gguf_tensor_shape_scatter_fig, label_activation_heatmap
 
 
 st.set_page_config(page_title="Operation Glass Skull", layout="wide", initial_sidebar_state="collapsed")
 ensure_dirs()
 ui.inject_theme()
 
-CHAT_BACKEND_NORMAL = "Local GGUF normal (llama.cpp)"
-CHAT_BACKEND_STEERED = "Local GGUF Glass server (llama.cpp)"
-LEGACY_CHAT_BACKEND_STEERED = "Local GGUF steered (llama.cpp)"
-CHAT_BACKENDS = [CHAT_BACKEND_NORMAL, CHAT_BACKEND_STEERED]
+CHAT_BACKEND_LOCAL = "Local GGUF server (llama.cpp)"
+CHAT_BACKEND_CANONICAL = "llama.cpp"
 DEFAULT_CHAT_INPUT = "hi"
+DEFAULT_DIRECT_STEERING_STRENGTH = 0.4
+SEND_LIFECYCLE_LOG = LOG_DIR / "send_lifecycle.jsonl"
+AUTO_LOAD_ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
 
 
 def normalize_chat_backend(label: str) -> str:
-    if label in {"llama.cpp normal", CHAT_BACKEND_NORMAL}:
-        return "llama.cpp normal"
-    if label in {"llama.cpp glass", CHAT_BACKEND_STEERED, LEGACY_CHAT_BACKEND_STEERED}:
-        return "llama.cpp glass"
-    return "llama.cpp normal"
+    return CHAT_BACKEND_CANONICAL
 
 
 def chat_backend_display(canonical: str) -> str:
-    return CHAT_BACKEND_STEERED if canonical == "llama.cpp glass" else CHAT_BACKEND_NORMAL
+    return CHAT_BACKEND_LOCAL
+
+
+def log_send_event(event: str, **fields: Any) -> None:
+    entry = {
+        "timestamp": datetime.now().isoformat(timespec="milliseconds"),
+        "event": event,
+        **fields,
+    }
+    try:
+        SEND_LIFECYCLE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with SEND_LIFECYCLE_LOG.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, default=str, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    try:
+        history = list(st.session_state.get("send_lifecycle_events", []))
+        history.append(entry)
+        st.session_state.send_lifecycle_events = history[-80:]
+    except Exception:
+        pass
 
 
 def seeded_chat_input() -> str | None:
-    # Streamlit 1.58.0 st.chat_input has no value/default parameter. A form
-    # text input preserves a visible default, trading off sticky chat styling.
     with st.form("chat_prompt_form", clear_on_submit=True):
         prompt = st.text_input("Send a local prompt", value=DEFAULT_CHAT_INPUT, key="chat_prompt_text")
         submitted = st.form_submit_button("Send", width="stretch")
@@ -126,26 +122,35 @@ def seeded_chat_input() -> str | None:
 def init_state() -> None:
     defaults = {
         "chat_messages": [],
-        "chat_backend_label": CHAT_BACKEND_NORMAL,
         "last_output": "",
         "last_run_id": None,
         "active_run_id": None,
         "active_run_mode": "Single message",
         "llama_url": "http://127.0.0.1:8080",
-        "llama_glass_url": "http://127.0.0.1:8088",
         "llama_status": None,
-        "llama_glass_status": None,
-        "llama_model_alias": "local",
-        "llama_model_path": str(DEFAULT_GGUF_MODEL_PATH),
+        "router_model_items": [],
+        "llama_model_alias": "",
+        "llama_model_path": default_gguf_model_path_text(),
         "activeModelFingerprint": "",
         "modelArtifactsInvalidated": False,
         "llama_server_bin": str(DEFAULT_LLAMA_SERVER),
-        "direct_steering_enabled": False,
+        "direct_steering_enabled": True,
         "direct_steering_targets": "",
         "direct_steering_direction": "Toward",
-        "direct_steering_strength": 0.4,
+        "direct_steering_strength": DEFAULT_DIRECT_STEERING_STRENGTH,
+        "direct_steering_previous_strength": DEFAULT_DIRECT_STEERING_STRENGTH,
         "direct_steering_token_scope": "all",
         "map_steering_selected_target": None,
+        "loaded_activation_patch_recipe": None,
+        "last_activation_patch_comparison": None,
+        "activation_patch_mode": "zero",
+        "activation_patch_strength": 1.0,
+        "activation_patch_token_start": 0,
+        "activation_patch_token_end": 0,
+        "activation_patch_node_start": 0,
+        "activation_patch_node_end": 0,
+        "activation_patch_layer": 0,
+        "activation_patch_prompt": "",
         "local_dashboard_trace": None,
         "local_dashboard_trace_meta": {},
         "local_dashboard_trace_counter": 0,
@@ -158,29 +163,34 @@ def init_state() -> None:
         "batch_pasted_prompts": DEFAULT_BATCH_MESSAGES,
         "batch_pasted_prompts_user_set": False,
         "batch_pasted_prompts_source": "default",
-        "batch_running": False,
-        "batch_status": "",
-        "chat_cancel_requested": False,
-        "workspace_name": "default",
-        "workspace_save_as_name": "",
-        "workspace_error": "",
-        "workspace_warning": "",
-        "tab_state": {},
-        "tab_save_as_names": {},
-        "tab_workspace_errors": {},
+        "last_run_status": {},
+        "server_check_status": "",
+        "settings_status": "",
         "map_visualization_mode": "",
         "map_selected_prompt": None,
         "map_selected_batch": None,
         "map_selected_token": None,
+        "map_token_selection_mode": "final_prompt_token",
         "map_top_k": 8,
         "map_background_opacity": 0.24,
         "map_edge_threshold": 0.0,
         "map_show_aggregate_heatmap": False,
         "map_show_secondary_branches": True,
+        "map_compare_prompt_a": "",
+        "map_compare_prompt_b": "",
+        "map_compare_activation_threshold": 0.20,
         "map_annotation_selected_group": "",
         "map_annotation_new_tag": "",
-        "map_annotation_note": "",
         "map_annotation_status": "",
+        "map_batch_history": [],
+        "map_batch_index": -1,
+        "selected_tag_filter": [],
+        "last_report_path": "",
+        "last_artifact_path": "",
+        "last_sent_payload_trace": {},
+        "last_tokenization_trace": {},
+        "send_busy": False,
+        "send_lifecycle_events": [],
     }
     seed_missing_defaults(st.session_state, defaults)
     seed_batch_prompt_default(st.session_state)
@@ -192,7 +202,7 @@ def plot_if_present(fig, key_hint: str = "plot") -> None:
             template="plotly_dark",
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(0,0,0,0)",
-            font=dict(color=ui.TEXT, family="Inter, sans-serif"),
+            font=dict(color=ui.TEXT, family="Audiowide, sans-serif"),
             title_font=dict(color=ui.TEXT, size=15),
         )
         st.plotly_chart(fig, width="stretch", key=f"{key_hint}_{id(fig)}")
@@ -200,6 +210,227 @@ def plot_if_present(fig, key_hint: str = "plot") -> None:
 
 def active_model_label() -> str:
     return st.session_state.get("llama_model_alias") or Path(st.session_state.get("llama_model_path", "")).name or "local"
+
+
+def _state_float(key: str, default: float) -> float:
+    try:
+        return float(st.session_state.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def apply_direct_steering_quick_toggle(enabled: bool) -> None:
+    current_strength = _state_float("direct_steering_strength", DEFAULT_DIRECT_STEERING_STRENGTH)
+    previous_strength = _state_float("direct_steering_previous_strength", DEFAULT_DIRECT_STEERING_STRENGTH)
+    if enabled:
+        restored_strength = current_strength if current_strength > 0 else previous_strength
+        if restored_strength <= 0:
+            restored_strength = DEFAULT_DIRECT_STEERING_STRENGTH
+        st.session_state.direct_steering_strength = restored_strength
+        st.session_state.direct_steering_previous_strength = restored_strength
+        st.session_state.direct_steering_enabled = True
+    else:
+        if current_strength > 0:
+            st.session_state.direct_steering_previous_strength = current_strength
+        st.session_state.direct_steering_strength = 0.0
+        st.session_state.direct_steering_enabled = False
+
+
+def sync_direct_steering_quick_toggle() -> None:
+    st.session_state.direct_steering_quick_toggle = _state_float("direct_steering_strength", 0.0) > 0
+
+
+def handle_direct_steering_quick_toggle() -> None:
+    apply_direct_steering_quick_toggle(bool(st.session_state.get("direct_steering_quick_toggle")))
+
+
+def serialize_payload(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def record_last_sent_payload(snapshot: dict[str, Any], *, run_id: str, prompt: str, backend: str) -> None:
+    payload = snapshot.get("payload") if isinstance(snapshot.get("payload"), dict) else {}
+    prompt_id = snapshot.get("prompt_id", 0)
+    prompt_text = str(snapshot.get("prompt") or prompt)
+    st.session_state.last_sent_payload_trace = {
+        "run_id": run_id,
+        "prompt_id": prompt_id,
+        "prompt": prompt_text,
+        "backend": backend,
+        "model": active_model_label(),
+        "method": snapshot.get("method", "POST"),
+        "endpoint": snapshot.get("endpoint", ""),
+        "url": snapshot.get("url", ""),
+        "payload": payload,
+        "serialized_payload": serialize_payload(payload),
+        "captured_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    st.session_state.last_tokenization_trace = {}
+
+
+def persist_tokenization_trace(tokenization_trace: dict[str, Any]) -> None:
+    artifact = st.session_state.get("last_behavior_artifact")
+    if not isinstance(artifact, dict) or not artifact:
+        return
+
+    artifact.setdefault("summary", {})["tokenization_trace"] = tokenization_trace
+    trace_run_id = str(tokenization_trace.get("run_id") or "")
+    trace_prompt_id = tokenization_trace.get("prompt_id")
+    prompts = artifact.get("prompts", [])
+    prompts = prompts if isinstance(prompts, list) else []
+    for prompt in prompts:
+        if trace_prompt_id is not None and prompt.get("prompt_id") != trace_prompt_id:
+            continue
+        metadata = prompt.setdefault("metadata", {})
+        if trace_run_id and str(metadata.get("run_id") or artifact.get("run_id") or "") != trace_run_id:
+            continue
+        metadata["tokenization_trace"] = tokenization_trace
+        break
+
+    st.session_state.last_behavior_artifact = artifact
+    artifact_path = st.session_state.get("last_artifact_path")
+    if artifact_path:
+        write_run_artifact(Path(artifact_path), artifact)
+
+
+def render_tokenization_panel(active_backend: str) -> None:
+    ui.section_header("Tokenize", "Token IDs and pieces for the latest sent llama.cpp payload.")
+    payload_trace = st.session_state.get("last_sent_payload_trace")
+    has_payload = isinstance(payload_trace, dict) and bool(payload_trace.get("serialized_payload"))
+    tokenize_clicked = st.button("TOKENIZE", type="primary", width="stretch", disabled=not has_payload)
+
+    if tokenize_clicked and has_payload:
+        try:
+            tokenized = tokenize_content(
+                _active_backend_url(normalize_chat_backend(active_backend)),
+                str(payload_trace["serialized_payload"]),
+                model_alias=st.session_state.llama_model_alias,
+            )
+            token_rows = tokenized.get("token_rows") if isinstance(tokenized.get("token_rows"), list) else []
+            tokenization_trace = {
+                "run_id": payload_trace.get("run_id"),
+                "prompt_id": payload_trace.get("prompt_id"),
+                "backend": payload_trace.get("backend"),
+                "model": payload_trace.get("model"),
+                "source_endpoint": payload_trace.get("endpoint"),
+                "source_url": payload_trace.get("url"),
+                "source_payload": payload_trace.get("payload"),
+                "serialized_payload": payload_trace.get("serialized_payload"),
+                "token_count": len(token_rows),
+                "token_rows": token_rows,
+                "raw_response": {key: value for key, value in tokenized.items() if key != "token_rows"},
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            st.session_state.last_tokenization_trace = tokenization_trace
+            persist_tokenization_trace(tokenization_trace)
+        except Exception as exc:
+            st.error(f"Tokenization failed: {exc}")
+
+    tokenization_trace = st.session_state.get("last_tokenization_trace")
+    token_rows = tokenization_trace.get("token_rows") if isinstance(tokenization_trace, dict) and isinstance(tokenization_trace.get("token_rows"), list) else []
+
+    token_box = st.container(height=300, border=True)
+    with token_box:
+        if not has_payload:
+            ui.empty_state("No sent payload", "Send a single message first.")
+            return
+        endpoint = str(payload_trace.get("endpoint") or "llama.cpp request")
+        with st.chat_message("assistant"):
+            st.write(f"{endpoint} | {len(token_rows)} token{'s' if len(token_rows) != 1 else ''}")
+            if token_rows:
+                st.dataframe(pd.DataFrame(token_rows)[["index", "id", "piece_display"]], width="stretch", hide_index=True)
+                piece_stream = "".join(str(row.get("piece_display", "")) for row in token_rows)
+                st.code(piece_stream, language="text")
+            else:
+                st.code(str(payload_trace.get("serialized_payload") or ""), language="json")
+
+
+def server_status_label(label: str, status) -> str:
+    if status is None:
+        return f"{label}: unchecked"
+    if getattr(status, "online", False):
+        latency = getattr(status, "latency_ms", None)
+        suffix = f"online ({latency:.0f} ms)" if latency is not None else "online"
+        return f"{label}: {suffix}"
+    return f"{label}: offline"
+
+
+def check_configured_server() -> None:
+    st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=st.session_state.llama_model_alias)
+    cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
+    st.session_state.server_check_status = server_status_label("Server", st.session_state.llama_status)
+
+
+def render_server_status_panel() -> None:
+    st.subheader("Server check result")
+    st.markdown(
+        ui.server_health_inline("Server", st.session_state.llama_url, st.session_state.llama_status),
+        unsafe_allow_html=True,
+    )
+    if st.session_state.get("server_check_status"):
+        st.caption(st.session_state.server_check_status)
+    status = st.session_state.llama_status
+    if status is not None and getattr(status, "error", None):
+        st.warning(f"Server: {status.error}")
+
+
+def format_mode_label(value: str) -> str:
+    labels = {
+        "auto": "Auto",
+        "single_prompt": "Single prompt",
+        "batch_overlay": "Batch overlay",
+        "aggregate_heatmap": "Aggregate heatmap",
+        "compare_prompts": "Compare prompts",
+    }
+    return labels.get(value, value)
+
+
+def display_property_rows(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    labels = {
+        "source": "Source",
+        "active_backend": "Runtime",
+        "model_alias": "Model alias",
+        "model_path": "GGUF model path",
+        "architecture": "Architecture",
+        "block_count": "Transformer blocks",
+        "trace_layer_count": "Traceable layers",
+        "embedding_length": "Embedding size",
+        "head_count": "Attention heads",
+        "head_count_kv": "KV heads",
+        "d_head": "Head dimension",
+        "context_length": "Context length",
+        "tensor_entries": "Tensor entries",
+        "tensor_elements": "Tensor elements",
+        "metadata_kv_count": "Metadata entries",
+        "gguf_version": "GGUF version",
+    }
+    return [(labels.get(key, key), value) for key, value in rows]
+
+
+def render_run_status() -> None:
+    status = st.session_state.get("last_run_status")
+    if not isinstance(status, dict) or not status:
+        return
+    st.subheader("Run status")
+    if status.get("generation_error"):
+        st.error(f"Generation failed: {status['generation_error']}")
+    elif status.get("run_id"):
+        st.success("Generation completed.")
+    if status.get("trace_error"):
+        st.warning(f"Trace unavailable: {status['trace_error']}")
+    elif status.get("trace_enabled"):
+        st.success("Trace captured.")
+    elif status.get("run_id"):
+        st.info("Trace skipped.")
+    if status.get("map_error"):
+        st.warning(f"Map artifact unavailable: {status['map_error']}")
+    st.caption(
+        " | ".join([
+            f"run {status.get('run_id', 'none')}",
+            f"backend {status.get('backend', 'unknown')}",
+            f"mode {status.get('mode', 'unknown')}",
+        ])
+    )
 
 
 def _annotation_prompt_excerpt(group: dict) -> str:
@@ -212,11 +443,51 @@ def _split_tag_input(value: str) -> list[str]:
     return [item.strip() for item in str(value or "").split(",") if item.strip()]
 
 
-def render_node_annotation_inspector(payload: dict) -> None:
+def _group_layer(group: dict[str, Any]) -> int:
+    value = group.get("layer")
+    if value is None:
+        value = str(group.get("layerId") or "L0").replace("L", "")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def apply_map_component_selection(selection: dict[str, Any] | None, groups: list[dict[str, Any]]) -> bool:
+    if not isinstance(selection, dict):
+        return False
+    if selection.get("type") not in {"glass-skull-map-node-selected", "glass-skull-map-node-send-to-steering"} or selection.get("sourcePane") not in {"box1", "box1-node", "box2", "comparison"}:
+        return False
+    selected_group = str(selection.get("groupId") or "").strip()
+    group = next((group for group in groups if str(group.get("groupId") or "") == selected_group), None)
+    if not selected_group or group is None:
+        return False
+    changed = st.session_state.get("map_annotation_selected_group") != selected_group
+    if changed:
+        st.session_state.map_annotation_selected_group = selected_group
+    if selection.get("type") == "glass-skull-map-node-send-to-steering":
+        target = selected_activation_target_from_group(group)
+        node_id = str(target["node_id"])
+        target_changed = str(st.session_state.get("direct_steering_targets") or "") != node_id
+        st.session_state.map_steering_selected_target = target
+        st.session_state.direct_steering_targets = node_id
+        st.session_state.map_annotation_status = f"Selected {node_id} for direct steering."
+        return changed or target_changed
+    return changed
+
+
+def handle_map_component_selection(selection: dict[str, Any] | None, groups: list[dict[str, Any]]) -> bool:
+    changed = apply_map_component_selection(selection, groups)
+    if changed and isinstance(selection, dict) and selection.get("type") == "glass-skull-map-node-send-to-steering":
+        st.rerun()
+    return changed
+
+
+def render_node_annotation_inspector(payload: dict, artifact: dict | None = None) -> None:
     groups = payload.get("nodeGroups") if isinstance(payload.get("nodeGroups"), list) else []
     if not groups:
         return
-    st.subheader("Node annotation inspector")
+    st.subheader("Node tag inspector")
     labels = {
         str(group.get("groupId")): f"{group.get('layerId')} | {group.get('groupId')} | activation {float(group.get('activationValue') or 0):.2f}"
         for group in groups
@@ -234,21 +505,13 @@ def render_node_annotation_inspector(payload: dict) -> None:
         index=list(labels).index(selected_key),
         key="map_annotation_selected_group",
     )
+    st.caption("Use this Node/cluster selector as the source of truth for steering. Box 1 and Box 2 node clicks sync this selector.")
     group = next((item for item in groups if str(item.get("groupId")) == str(selected_group_id)), groups[0])
     annotation_ids = [item for item in group.get("annotationIds", []) if item]
     match_type = str(group.get("annotationMatchType") or "none")
     tags = list(group.get("annotationTags") or [])
-    note = str(group.get("annotationNote") or "")
-
     st.caption(f"annotation match: {match_type}")
-    if tags:
-        st.write("Tags: " + ", ".join(tags))
-    else:
-        st.caption("Tags: none")
-    if note:
-        st.text_area("Saved note", value=note, height=100, disabled=True, key=f"annotation_saved_note_{selected_group_id}")
-    else:
-        st.caption("Note: none")
+    st.write("Tags: " + ", ".join(tags) if tags else "Tags: none")
 
     if st.button("Use For Steering", key="map_use_for_steering", width="stretch"):
         try:
@@ -260,12 +523,17 @@ def render_node_annotation_inspector(payload: dict) -> None:
         except Exception as exc:
             st.error(f"Could not use this node for steering: {exc}")
 
-    annotation_id = annotation_ids[0] if annotation_ids else ""
-    if annotation_id and match_type == "approximate":
-        st.warning("Editing this annotation updates an approximate match.")
+    if st.button("Create patch from selected node", key="map_create_activation_patch", width="stretch"):
+        try:
+            recipe = _seed_activation_patch_from_group(group, artifact or latest_behavior_artifact())
+            st.session_state.map_annotation_status = f"Created {recipe['mode']} patch recipe for {group.get('nodeId') or group.get('groupId')}."
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not create activation patch recipe: {exc}")
 
-    edit_cols = st.columns([1, 2])
-    with edit_cols[0]:
+    annotation_id = annotation_ids[0] if annotation_ids else ""
+    c1, c2 = st.columns([1, 1])
+    with c1:
         new_tag = st.text_input("Add tag", key="map_annotation_new_tag", placeholder="comedy")
         if st.button("Save tag", key="map_annotation_save_tag", width="stretch"):
             try:
@@ -274,12 +542,11 @@ def render_node_annotation_inspector(payload: dict) -> None:
                 else:
                     upsert_annotation(
                         payload.get("modelMeta"),
-                        layer=int(group.get("layer") or str(group.get("layerId") or "L0").replace("L", "") or 0),
-                        cluster_id=group.get("clusterId"),
+                        layer=_group_layer(group),
+                        cluster_id=group.get("clusterId") or group.get("groupId"),
                         node_id=group.get("nodeId") or group.get("groupId"),
                         node_range=group.get("nodeRange"),
                         tags=_split_tag_input(new_tag),
-                        note=note,
                         created_from={
                             "run_id": payload.get("diagnostics", {}).get("runId"),
                             "prompt_id": group.get("promptId"),
@@ -292,6 +559,7 @@ def render_node_annotation_inspector(payload: dict) -> None:
                 st.rerun()
             except Exception as exc:
                 st.error(f"Could not save tag: {exc}")
+    with c2:
         if tags:
             tag_to_delete = st.selectbox("Delete tag", tags, key="map_annotation_delete_tag_choice")
             if st.button("Delete tag", key="map_annotation_delete_tag", width="stretch", disabled=not annotation_id):
@@ -301,77 +569,10 @@ def render_node_annotation_inspector(payload: dict) -> None:
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Could not delete tag: {exc}")
-    with edit_cols[1]:
-        note_value = st.text_area("Edit note", value=note, height=128, key=f"map_annotation_note_{selected_group_id}")
-        note_cols = st.columns(3)
-        with note_cols[0]:
-            if st.button("Save note", key="map_annotation_save_note", width="stretch"):
-                try:
-                    if annotation_id:
-                        update_note(annotation_id, note_value)
-                    else:
-                        upsert_annotation(
-                            payload.get("modelMeta"),
-                            layer=int(group.get("layer") or str(group.get("layerId") or "L0").replace("L", "") or 0),
-                            cluster_id=group.get("clusterId"),
-                            node_id=group.get("nodeId") or group.get("groupId"),
-                            node_range=group.get("nodeRange"),
-                            tags=tags,
-                            note=note_value,
-                            created_from={
-                                "run_id": payload.get("diagnostics", {}).get("runId"),
-                                "prompt_id": group.get("promptId"),
-                                "batch_id": group.get("batchId"),
-                                "token_id": group.get("tokenIndex"),
-                                "prompt_excerpt": _annotation_prompt_excerpt(group),
-                            },
-                        )
-                    st.session_state.map_annotation_status = "Saved note."
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not save note: {exc}")
-        with note_cols[1]:
-            if st.button("Delete note", key="map_annotation_delete_note", width="stretch", disabled=not annotation_id):
-                try:
-                    delete_note(annotation_id)
-                    st.session_state.map_annotation_status = "Deleted note."
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not delete note: {exc}")
-        with note_cols[2]:
-            if st.button("Delete annotation", key="map_annotation_delete_annotation", width="stretch", disabled=not annotation_id):
-                try:
-                    delete_annotation(annotation_id)
-                    st.session_state.map_annotation_status = "Deleted annotation."
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not delete annotation: {exc}")
+        else:
+            ui.empty_state("No saved tags", "Add a tag to persist this node for the active model.")
     if st.session_state.get("map_annotation_status"):
         st.success(st.session_state.map_annotation_status)
-
-
-def _tab_state(tab_name: str) -> dict:
-    tabs = st.session_state.setdefault("tab_state", {})
-    if not isinstance(tabs, dict):
-        tabs = {}
-        st.session_state.tab_state = tabs
-    current = tabs.setdefault(tab_name, {})
-    if not isinstance(current, dict):
-        current = {}
-        tabs[tab_name] = current
-    return current
-
-
-def _set_status(result, *, scope: str) -> None:
-    if result.error:
-        st.session_state[f"{scope}_error"] = result.error
-        st.session_state[f"{scope}_warning"] = ""
-    elif result.warning:
-        st.session_state[f"{scope}_warning"] = result.warning
-        st.session_state[f"{scope}_error"] = ""
-    else:
-        st.session_state[f"{scope}_error"] = ""
-        st.session_state[f"{scope}_warning"] = ""
 
 
 def steer_help(control_id: str, tooltips: dict | None = None) -> str | None:
@@ -390,147 +591,6 @@ def update_batch_prompts_from_widget() -> None:
     st.session_state.batch_pasted_prompts = st.session_state.get("batch_pasted_prompts_widget", "")
     st.session_state.batch_pasted_prompts_user_set = True
     st.session_state.batch_pasted_prompts_source = "user"
-
-
-def render_global_workspace_controls() -> None:
-    st.caption("Workspace")
-    workspaces = list_workspaces()
-    selected = st.selectbox(
-        "Workspace",
-        workspaces or [st.session_state.workspace_name],
-        index=0,
-        label_visibility="collapsed",
-        key="workspace_load_name",
-    )
-    cols = st.columns([1, 1, 1, 1, 1.4])
-    with cols[0]:
-        if st.button("Save", key="workspace_save", width="stretch"):
-            result = save_workspace(st.session_state)
-            _set_status(result, scope="workspace")
-            st.rerun()
-    with cols[1]:
-        if st.button("Save As", key="workspace_save_as", width="stretch"):
-            name = st.session_state.get("workspace_save_as_name", "").strip()
-            if not name:
-                st.session_state.workspace_error = "Save As requires a workspace name."
-            else:
-                result = save_workspace_as(st.session_state, name)
-                _set_status(result, scope="workspace")
-                st.rerun()
-    with cols[2]:
-        if st.button("Load", key="workspace_load", width="stretch"):
-            result = load_workspace(str(selected))
-            _set_status(result, scope="workspace")
-            if not result.error and not result.warning:
-                apply_workspace_state(st.session_state, result.state)
-                st.session_state.workspace_name = result.name
-                st.rerun()
-    with cols[3]:
-        if st.button("Clear", key="workspace_clear", width="stretch"):
-            clear_workspace(st.session_state)
-            st.rerun()
-    with cols[4]:
-        st.text_input("Save As name", key="workspace_save_as_name", label_visibility="collapsed", placeholder="workspace name")
-    if st.session_state.get("workspace_error"):
-        st.error(st.session_state.workspace_error)
-    if st.session_state.get("workspace_warning"):
-        st.warning(st.session_state.workspace_warning)
-
-
-def render_tab_workspace_controls(tab_name: str) -> None:
-    state = _tab_state(tab_name)
-    tab_key = safe_tab_key(tab_name)
-    saved = list_tab_states(tab_name)
-    load_key = f"{tab_key}_tab_load_name"
-    save_as_key = f"{tab_key}_tab_save_as_name"
-    error_key = f"{tab_key}_tab_error"
-    help_for = (lambda control_id: steer_help(control_id)) if tab_name == "Steer" else (lambda control_id: None)
-    st.caption(f"{tab_name} state")
-    cols = st.columns([1, 1, 1, 1, 1.4])
-    with cols[0]:
-        if st.button("Save", key=f"{tab_key}_tab_save", width="stretch", help=help_for(f"{tab_key}_tab_save")):
-            result = save_tab_state(tab_name, collect_tab_state(tab_name, st.session_state, state), name=state.get("workspace_name"))
-            state["workspace_name"] = result.name
-            st.session_state[error_key] = result.error or result.warning or ""
-            st.rerun()
-    with cols[1]:
-        if st.button("Save As", key=f"{tab_key}_tab_save_as", width="stretch", help=help_for(f"{tab_key}_tab_save_as")):
-            name = str(st.session_state.get(save_as_key, "")).strip()
-            if not name:
-                st.session_state[error_key] = "Save As requires a tab state name."
-            else:
-                result = save_tab_state_as(tab_name, collect_tab_state(tab_name, st.session_state, state), name)
-                state["workspace_name"] = result.name
-                st.session_state[error_key] = result.error or result.warning or ""
-                st.rerun()
-    with cols[2]:
-        selected = st.selectbox(
-            "Load tab state",
-            saved or [state.get("workspace_name") or "default"],
-            key=load_key,
-            label_visibility="collapsed",
-            help=help_for(f"{tab_key}_tab_load_name"),
-        )
-        if st.button("Load", key=f"{tab_key}_tab_load", width="stretch", help=help_for(f"{tab_key}_tab_load")):
-            result = load_tab_state(tab_name, str(selected))
-            st.session_state[error_key] = result.error or result.warning or ""
-            if not result.error and not result.warning:
-                model_backend_before = model_backend_snapshot(st.session_state)
-                apply_tab_state(st.session_state, tab_name, result.state)
-                st.session_state.tab_state[tab_name]["workspace_name"] = result.name
-                st.session_state[f"{tab_key}_tab_pending_state"] = result.state
-                invalidate_if_model_backend_changed(st.session_state, model_backend_before)
-                st.rerun()
-    with cols[3]:
-        if st.button("Clear", key=f"{tab_key}_tab_clear", width="stretch", help=help_for(f"{tab_key}_tab_clear")):
-            model_backend_before = model_backend_snapshot(st.session_state)
-            clear_tab_state(st.session_state, tab_name)
-            invalidate_if_model_backend_changed(st.session_state, model_backend_before)
-            st.rerun()
-    with cols[4]:
-        st.text_input("Save As tab name", key=save_as_key, label_visibility="collapsed", placeholder="tab state name", help=help_for(f"{tab_key}_tab_save_as_name"))
-    if st.session_state.get(error_key):
-        st.warning(st.session_state[error_key])
-
-
-def consume_loaded_tab_state(tab_name: str) -> dict | None:
-    tab_key = safe_tab_key(tab_name)
-    pending_key = f"{tab_key}_tab_pending_state"
-    pending = st.session_state.get(pending_key)
-    if isinstance(pending, dict):
-        del st.session_state[pending_key]
-        return pending
-    return None
-
-
-def apply_known_tab_state(tab_name: str, state: dict | None) -> None:
-    if not state:
-        return
-    if tab_name == "Run" and state.get("active_run_mode") in {"Single message", "Batch run"}:
-        st.session_state.active_run_mode = state["active_run_mode"]
-    if tab_name == "Run" and "batch_pasted_prompts" in state:
-        st.session_state.batch_pasted_prompts = state["batch_pasted_prompts"]
-    if tab_name == "Map":
-        mapping = {
-            "visualization_mode": "map_visualization_mode",
-            "selected_prompt": "map_selected_prompt",
-            "selected_batch": "map_selected_batch",
-            "selected_token": "map_selected_token",
-            "top_k": "map_top_k",
-            "background_opacity": "map_background_opacity",
-            "edge_threshold": "map_edge_threshold",
-            "show_aggregate_heatmap": "map_show_aggregate_heatmap",
-            "show_secondary_branches": "map_show_secondary_branches",
-            "annotation_selected_group": "map_annotation_selected_group",
-            "steering_selected_target": "map_steering_selected_target",
-        }
-        for source, dest in mapping.items():
-            if source in state:
-                st.session_state[dest] = state[source]
-
-
-def safe_tab_key(tab_name: str) -> str:
-    return "".join(ch.lower() if ch.isalnum() else "_" for ch in tab_name).strip("_") or "tab"
 
 
 def local_summary(local_context: dict | None) -> dict:
@@ -565,19 +625,15 @@ def _positive_int(value: object) -> int | None:
 def _trace_layer_count_from_glass_info(info: dict | None) -> int | None:
     if not isinstance(info, dict):
         return None
-
     count = _positive_int(info.get("layers"))
     if count is not None:
         return count
-
     layers = info.get("layers")
     if isinstance(layers, list) and layers:
         return len(layers)
-
     meta = info.get("meta")
     if isinstance(meta, dict):
         return _positive_int(meta.get("n_layer"))
-
     return None
 
 
@@ -591,9 +647,8 @@ def model_identity_diagnostics(
         text = str(value or "").strip()
         if not text:
             return ""
-        from pathlib import Path as _Path
         try:
-            return str(_Path(text).expanduser().resolve(strict=False))
+            return str(Path(text).expanduser().resolve(strict=False))
         except Exception:
             return text
 
@@ -661,9 +716,6 @@ def resolve_trace_plan(
         count = _trace_layer_count_from_glass_info(info)
     except Exception as exc:
         info_error = str(exc)
-        info = None
-        count = None
-
     if explicit_layers is not None:
         layers = sorted({max(0, int(layer)) for layer in explicit_layers})
         source = "explicit_user_override"
@@ -677,7 +729,6 @@ def resolve_trace_plan(
             max_layer = count - 1
             layers = [min(max(layer, 0), max_layer) for layer in range(count)] or [0]
             source = "backend_info" if info is not None else "gguf_metadata"
-
     identity = model_identity_diagnostics(
         ui_model_path,
         info,
@@ -703,36 +754,39 @@ def resolve_trace_layers(base_url: str, model_alias: str | None, summary: dict |
 def clear_model_dependent_state(state) -> None:
     clear_values = {
         "llama_status": None,
-        "llama_glass_status": None,
         "local_dashboard_trace": None,
         "local_dashboard_trace_meta": {},
         "last_batch_result": None,
         "last_fuzz_result": None,
         "last_behavior_artifact": None,
         "last_behavior_scores": pd.DataFrame,
+        "last_artifact_path": "",
+        "last_sent_payload_trace": {},
+        "last_tokenization_trace": {},
         "map_selected_prompt": None,
         "map_selected_batch": None,
         "map_selected_token": None,
+        "map_token_selection_mode": "final_prompt_token",
         "map_annotation_selected_group": "",
         "map_steering_selected_target": None,
+        "map_batch_history": [],
+        "map_batch_index": -1,
     }
     for key, value in clear_values.items():
         state[key] = value() if callable(value) else value
     state["modelArtifactsInvalidated"] = True
 
 
-def model_backend_snapshot(state) -> tuple[str, str, str, str]:
-    keys = (
-        "llama_model_path",
-        "llama_model_alias",
-        "llama_url",
-        "llama_glass_url",
-    )
+def model_backend_snapshot(state) -> tuple[str, str, str]:
+    keys = ("llama_model_path", "llama_model_alias", "llama_url")
     return tuple(str(state.get(key) or "").strip() for key in keys)
 
 
 def invalidate_model_dependent_state(state, model_path: str | None, model_alias: str | None) -> bool:
     fingerprint = f"{str(model_path or '').strip()}|{str(model_alias or '').strip()}"
+    if not state.get("activeModelFingerprint"):
+        state["activeModelFingerprint"] = fingerprint
+        return False
     if state.get("activeModelFingerprint") == fingerprint:
         return False
     state["activeModelFingerprint"] = fingerprint
@@ -744,11 +798,7 @@ def invalidate_if_model_backend_changed(state, before: tuple[str, str, str, str]
     after = model_backend_snapshot(state)
     if after == before:
         return False
-    changed = invalidate_model_dependent_state(
-        state,
-        state.get("llama_model_path", ""),
-        state.get("llama_model_alias", ""),
-    )
+    changed = invalidate_model_dependent_state(state, state.get("llama_model_path", ""), state.get("llama_model_alias", ""))
     if not changed:
         clear_model_dependent_state(state)
     return True
@@ -826,14 +876,18 @@ def store_behavior_artifact(artifact: dict) -> pd.DataFrame:
     return scores
 
 
-def persist_single_run_artifact(artifact: dict) -> None:
+def persist_single_run_artifact(artifact: dict, steering_payload: dict | None = None) -> None:
     run_id = str(artifact.get("run_id") or "single")
     exp_dir = create_experiment_dir(run_id)
     write_run_artifact(exp_dir, artifact)
+    report_path = write_run_report(exp_dir, artifact, steering_payload=steering_payload)
+    st.session_state.last_report_path = str(report_path)
+    st.session_state.last_artifact_path = str(exp_dir / "artifact.json")
     write_json(exp_dir / "summary.json", {
         "run_id": run_id,
         "mode": artifact.get("mode", "Single message"),
         "artifact_path": str(exp_dir / "artifact.json"),
+        "report_path": str(report_path),
         **(artifact.get("summary", {}) if isinstance(artifact.get("summary"), dict) else {}),
     })
 
@@ -846,40 +900,26 @@ def latest_saved_behavior_artifact() -> dict:
         if not artifact_path:
             continue
         try:
+            size = Path(artifact_path).stat().st_size
+        except OSError:
+            size = 0
+        if size > AUTO_LOAD_ARTIFACT_MAX_BYTES:
+            log_send_event(
+                "artifact_autoload_skipped",
+                run_id=row.get("run_id"),
+                prompt_count=0,
+                backend_url=st.session_state.get("llama_url", ""),
+                success=False,
+                artifact_path=artifact_path,
+                artifact_size_bytes=size,
+                reason="artifact exceeds automatic load limit",
+            )
+            continue
+        try:
             return load_run_artifact(artifact_path)
         except Exception:
             continue
     return {}
-
-
-def saved_behavior_artifact_options() -> list[dict]:
-    rows = [
-        row for row in latest_run_artifacts(limit=50)
-        if row.get("mode") in {"Single message", "Batch run"} and row.get("artifact_path")
-    ]
-    current = st.session_state.get("last_behavior_artifact")
-    if isinstance(current, dict) and current:
-        run_id = str(current.get("run_id") or "")
-        if run_id and not any(str(row.get("run_id") or "") == run_id for row in rows):
-            rows.insert(0, {
-                "name": f"current_{run_id}",
-                "path": "",
-                "artifact_path": "",
-                "run_id": run_id,
-                "mode": current.get("mode"),
-                "backend": current.get("backend"),
-                "model": current.get("model"),
-                "created_at": current.get("created_at"),
-                "summary": current.get("summary", {}),
-                "artifact": current,
-            })
-    return rows
-
-
-def artifact_from_option(row: dict) -> dict:
-    if isinstance(row.get("artifact"), dict):
-        return row["artifact"]
-    return load_run_artifact(str(row["artifact_path"]))
 
 
 def latest_behavior_artifact() -> dict:
@@ -895,18 +935,61 @@ def latest_behavior_artifact() -> dict:
 
 
 def selected_direct_activation_steering_payload() -> tuple[dict | None, str | None]:
-    if not bool(st.session_state.get("direct_steering_enabled", False)):
-        return None, None
     try:
         return build_direct_activation_steering_payload(
-            enabled=True,
+            enabled=bool(st.session_state.get("direct_steering_enabled", True)),
             targets=str(st.session_state.get("direct_steering_targets") or ""),
             direction=str(st.session_state.get("direct_steering_direction") or "Toward"),
-            strength=float(st.session_state.get("direct_steering_strength", 0.4)),
+            strength=float(st.session_state.get("direct_steering_strength", DEFAULT_DIRECT_STEERING_STRENGTH)),
             token_scope=str(st.session_state.get("direct_steering_token_scope") or "all"),
         ), None
     except Exception as exc:
         return None, str(exc)
+
+
+def _first_artifact_prompt_and_output(artifact: dict[str, Any]) -> tuple[str, str]:
+    prompts = artifact.get("prompts") if isinstance(artifact.get("prompts"), list) else []
+    for prompt in prompts:
+        if isinstance(prompt, dict):
+            return str(prompt.get("prompt") or ""), str(prompt.get("output") or "")
+    return "", ""
+
+
+def _seed_activation_patch_from_group(group: dict[str, Any], artifact: dict[str, Any]) -> dict[str, Any]:
+    target = selected_activation_target_from_group(group)
+    token_range = group.get("tokenRange")
+    token_start = token_end = 0
+    if isinstance(token_range, (list, tuple)) and len(token_range) == 2:
+        try:
+            token_start, token_end = int(token_range[0]), int(token_range[1])
+        except (TypeError, ValueError):
+            token_start = token_end = 0
+    elif group.get("tokenIndex") is not None:
+        token_start = token_end = int(group.get("tokenIndex"))
+    node_range = target.get("node_range") or [target["node"], target["node"]]
+    recipe = build_activation_patch_recipe(
+        name=f"patch-{target['node_id']}",
+        source_run_id=str(artifact.get("run_id") or ""),
+        target_run_id="",
+        layer=int(target["layer"]),
+        token_start=token_start,
+        token_end=token_end,
+        mode=str(st.session_state.get("activation_patch_mode") or "zero"),
+        strength=float(st.session_state.get("activation_patch_strength", 1.0)),
+        node_start=int(node_range[0]),
+        node_end=int(node_range[1]),
+        model=active_model_label(),
+    )
+    st.session_state.loaded_activation_patch_recipe = recipe
+    st.session_state.activation_patch_layer = int(target["layer"])
+    st.session_state.activation_patch_token_start = token_start
+    st.session_state.activation_patch_token_end = token_end
+    st.session_state.activation_patch_node_start = int(node_range[0])
+    st.session_state.activation_patch_node_end = int(node_range[1])
+    prompt, _output = _first_artifact_prompt_and_output(artifact)
+    if prompt and not st.session_state.get("activation_patch_prompt"):
+        st.session_state.activation_patch_prompt = prompt
+    return recipe
 
 
 def chat_history_for_send(prompt: str) -> list[dict[str, str]]:
@@ -921,43 +1004,26 @@ def chat_history_for_send(prompt: str) -> list[dict[str, str]]:
     return history
 
 
-def parse_layer_list(raw: str, max_layer: int) -> list[int]:
-    raw = raw.strip().lower()
-    if not raw or raw == "all":
-        return list(range(max_layer + 1))
-    layers: set[int] = set()
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            start_s, end_s = part.split("-", 1)
-            start, end = int(start_s), int(end_s)
-            if end < start:
-                start, end = end, start
-            layers.update(layer for layer in range(start, end + 1) if 0 <= layer <= max_layer)
+def _uploaded_prompt_items(uploaded_files: list[Any]) -> list[Any]:
+    items = []
+    for uploaded in uploaded_files or []:
+        data = uploaded.getvalue().decode("utf-8", errors="replace")
+        name = str(getattr(uploaded, "name", ""))
+        if name.endswith(".jsonl"):
+            items.extend(load_jsonl(data))
         else:
-            layer = int(part)
-            if 0 <= layer <= max_layer:
-                layers.add(layer)
-    return sorted(layers)
+            items.extend(load_txt(data))
+    return items
 
 
-def render_direct_activation_steering_panel(glass_info: dict | None, steer_tooltips: dict | None = None) -> None:
-    ui.section_header("Direct Activation Steering", "Steer toward or away from Activation Map node IDs.")
+def render_direct_activation_steering_panel(glass_info: dict | None, model_meta: dict | None, steer_tooltips: dict | None = None) -> None:
+    ui.title_anchor("steer", "Steer")
+    ui.section_header("Steer", "Configure hook-level activation deltas for the next local run.")
     selected_target = st.session_state.get("map_steering_selected_target")
     if isinstance(selected_target, dict) and not st.session_state.get("direct_steering_targets"):
         st.session_state.direct_steering_targets = str(selected_target.get("node_id") or "")
 
-    status = direct_activation_steering_status(glass_info)
-    st.subheader("Backend Capability Status")
-    status_text = f"{status['label']}: {status['message']}"
-    if status["status"] == "supported":
-        st.success(status_text)
-    elif status["status"] == "partial":
-        st.warning(status_text)
-    else:
-        st.error(status_text)
+    st.session_state.direct_steering_enabled = _state_float("direct_steering_strength", 0.0) > 0
 
     if isinstance(selected_target, dict) and selected_target.get("node_id"):
         st.caption(
@@ -966,11 +1032,29 @@ def render_direct_activation_steering_panel(glass_info: dict | None, steer_toolt
             f"node {selected_target.get('node')} | activation {float(selected_target.get('activation_value') or 0.0):.3f}"
         )
 
-    st.session_state.direct_steering_enabled = st.toggle(
-        "Enable Direct Steering",
-        value=bool(st.session_state.get("direct_steering_enabled", False)),
-        help=steer_help("direct_steering_enabled", steer_tooltips),
-    )
+    tag_rows = list_tags_for_model(model_meta)
+    tag_options = [row["tag"] for row in tag_rows]
+    if tag_options:
+        selected_tags = st.multiselect("Tagged steering targets", tag_options, key="selected_tag_filter")
+        tagged_nodes = resolve_tagged_nodes(model_meta, selected_tags)
+        if tagged_nodes:
+            tagged_count = len(tagged_nodes)
+            st.dataframe(pd.DataFrame(tagged_nodes), width="stretch", hide_index=True)
+            if tagged_count > MAX_DIRECT_ACTIVATION_STEERING_TARGETS:
+                st.warning(
+                    f"Tagged selection resolves to {tagged_count} nodes. "
+                    f"Use at most {MAX_DIRECT_ACTIVATION_STEERING_TARGETS} direct steering targets."
+                )
+            if st.button(
+                "Use tagged nodes",
+                width="stretch",
+                disabled=tagged_count > MAX_DIRECT_ACTIVATION_STEERING_TARGETS,
+            ):
+                st.session_state.direct_steering_targets = "\n".join(node["node_id"] for node in tagged_nodes)
+                st.rerun()
+    else:
+        st.caption("Tagged steering targets: no saved tags for this model.")
+
     st.session_state.direct_steering_targets = st.text_area(
         "Target Node IDs",
         value=str(st.session_state.get("direct_steering_targets") or ""),
@@ -978,6 +1062,7 @@ def render_direct_activation_steering_panel(glass_info: dict | None, steer_toolt
         placeholder="L36-N175\nL40-N18",
         help=steer_help("direct_steering_targets", steer_tooltips),
     )
+    st.caption(f"Target limit: {MAX_DIRECT_ACTIVATION_STEERING_TARGETS} nodes per request.")
 
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -990,14 +1075,22 @@ def render_direct_activation_steering_panel(glass_info: dict | None, steer_toolt
             help=steer_help("direct_steering_direction", steer_tooltips),
         )
     with c2:
+        previous_strength = _state_float("direct_steering_strength", DEFAULT_DIRECT_STEERING_STRENGTH)
         st.session_state.direct_steering_strength = st.slider(
-            "Strength",
+            "Direct steering strength",
             0.0,
             2.0,
-            float(st.session_state.get("direct_steering_strength", 0.4)),
+            previous_strength,
             0.05,
             help=steer_help("direct_steering_strength", steer_tooltips),
         )
+        if st.session_state.direct_steering_strength > 0:
+            st.session_state.direct_steering_previous_strength = st.session_state.direct_steering_strength
+            st.session_state.direct_steering_enabled = True
+        else:
+            if previous_strength > 0:
+                st.session_state.direct_steering_previous_strength = previous_strength
+            st.session_state.direct_steering_enabled = False
     with c3:
         scope_options = ["all", "prompt", "generated"]
         scope_labels = {"all": "All tokens", "prompt": "Prompt tokens", "generated": "Generated tokens"}
@@ -1022,7 +1115,7 @@ def render_direct_activation_steering_panel(glass_info: dict | None, steer_toolt
     if resolved_targets:
         st.dataframe(pd.DataFrame(resolved_targets), width="stretch", hide_index=True)
     else:
-        ui.empty_state("No target nodes", "Paste one or more Activation Map node IDs.")
+        ui.empty_state("No target nodes", "Select a node in Map and click Use For Steering, or paste IDs like L36-N175, one per line.")
 
     st.subheader("Validation Errors")
     if validation_errors:
@@ -1031,632 +1124,1057 @@ def render_direct_activation_steering_panel(glass_info: dict | None, steer_toolt
     else:
         st.caption("No validation errors.")
 
-    if st.session_state.direct_steering_enabled and status["status"] == "partial":
-        st.warning("Direct payload support is present, but this backend is not advertising surgical hook-level activation steering.")
-    elif st.session_state.direct_steering_enabled and status["status"] != "supported":
-        st.warning("Direct steering is configured, but the selected backend does not advertise direct activation steering support.")
-
-
-def render_activation_patch_panel(chat_backend: str, max_new_tokens: int, temperature: float, steer_tooltips: dict | None = None) -> None:
-    ui.section_header("Activation Patch", "Capture local trace activations, save recipes, and compare patched llama.cpp runs.")
-    artifact_options = saved_behavior_artifact_options()
-    if not artifact_options:
-        ui.empty_state("No source runs", "Run a traced prompt or batch before creating an activation patch.")
-        return
-
-    option_labels = [
-        f"{row.get('run_id') or row.get('name')} | {row.get('mode')} | {Path(str(row.get('artifact_path'))).parent.name}"
-        for row in artifact_options
-    ]
-    c1, c2 = st.columns(2)
-    with c1:
-        source_label = st.selectbox("Source run", option_labels, key="patch_source_run", help=steer_help("patch_source_run", steer_tooltips))
-    with c2:
-        target_label = st.selectbox("Target/current run", option_labels, index=0, key="patch_target_run", help=steer_help("patch_target_run", steer_tooltips))
-
-    source_row = artifact_options[option_labels.index(source_label)]
-    target_row = artifact_options[option_labels.index(target_label)]
-    source_artifact = artifact_from_option(source_row)
-    target_artifact = artifact_from_option(target_row)
-
-    available = activation_path_df(source_artifact)
-    available = available[available["trace_available"] != False] if not available.empty else pd.DataFrame()
-    layer_values = sorted(pd.to_numeric(available.get("layer", pd.Series(dtype=int)), errors="coerce").dropna().astype(int).unique().tolist())
-    if not layer_values:
-        ui.empty_state("No captured activation rows", "The selected source run has no activation summaries.")
-        return
-
-    p1, p2, p3, p4 = st.columns(4)
-    with p1:
-        layer = st.selectbox("Layer", layer_values, key="patch_layer", help=steer_help("patch_layer", steer_tooltips))
-    with p2:
-        token_start = st.number_input("Token start", min_value=0, value=0, step=1, key="patch_token_start", help=steer_help("patch_token_start", steer_tooltips))
-    with p3:
-        token_end = st.number_input("Token end", min_value=0, value=max(int(token_start), 0), step=1, key="patch_token_end", help=steer_help("patch_token_end", steer_tooltips))
-    with p4:
-        mode = st.selectbox("Patch mode", ["replace", "add_delta", "scale", "zero", "blend"], index=4, key="patch_mode", help=steer_help("patch_mode", steer_tooltips))
-
-    n1, n2, n3 = st.columns(3)
-    with n1:
-        node_start_raw = st.text_input("Node/channel start", value="", key="patch_node_start", help=steer_help("patch_node_start", steer_tooltips))
-    with n2:
-        node_end_raw = st.text_input("Node/channel end", value="", key="patch_node_end", help=steer_help("patch_node_end", steer_tooltips))
-    with n3:
-        strength = st.slider("Strength", 0.0, 2.0, 0.35, 0.05, key="patch_strength", help=steer_help("patch_strength", steer_tooltips))
-
-    prompt_default = ""
-    for prompt_run in target_artifact.get("prompts", []):
-        if prompt_run.get("prompt"):
-            prompt_default = str(prompt_run["prompt"])
-            break
-    target_prompt = st.text_area("Target prompt", value=prompt_default or DEFAULT_CHAT_INPUT, height=90, help=steer_help("patch_target_prompt", steer_tooltips))
-    recipe_name = st.text_input("Recipe name", value=f"patch-{source_artifact.get('run_id', 'source')}-layer-{layer}", help=steer_help("patch_recipe_name", steer_tooltips))
-
-    def optional_int(raw: str) -> int | None:
-        raw = raw.strip()
-        return int(raw) if raw else None
-
+    st.subheader("Effective request preview")
     try:
-        recipe = build_activation_patch_recipe(
-            name=recipe_name,
-            backend="llama.cpp",
-            model=active_model_label(),
-            source_run_id=str(source_artifact.get("run_id") or ""),
-            target_run_id=str(target_artifact.get("run_id") or ""),
-            layer=int(layer),
-            token_start=int(token_start),
-            token_end=int(token_end),
-            node_start=optional_int(node_start_raw),
-            node_end=optional_int(node_end_raw),
-            mode=str(mode),
-            strength=float(strength),
+        preview_payload = build_direct_activation_steering_payload(
+            enabled=True,
+            targets=str(st.session_state.get("direct_steering_targets") or ""),
+            direction=str(st.session_state.get("direct_steering_direction") or "Toward"),
+            strength=float(st.session_state.get("direct_steering_strength", DEFAULT_DIRECT_STEERING_STRENGTH)),
+            token_scope=str(st.session_state.get("direct_steering_token_scope") or "all"),
         )
-        recipe = validate_activation_patch_recipe(recipe)
-        validation_errors = []
+        st.json(
+            {
+                "enabled_for_next_run": True,
+                "target_count": len(preview_payload.get("targets", [])) if preview_payload else 0,
+                "target_limit": MAX_DIRECT_ACTIVATION_STEERING_TARGETS,
+                "direction": preview_payload.get("direction") if preview_payload else "",
+                "effective_signed_strength": preview_payload.get("strength") if preview_payload else 0,
+                "token_scope": preview_payload.get("token_scope") if preview_payload else "",
+            },
+            expanded=False,
+        )
     except Exception as exc:
-        recipe = {}
-        validation_errors = [str(exc)]
+        st.warning(f"Could not build request preview: {exc}")
 
-    if validation_errors:
-        for issue in validation_errors:
-            st.warning(issue)
-    else:
-        st.json(recipe, expanded=False)
+    render_activation_patch_panel(glass_info)
 
-    recipe_cols = st.columns(3)
-    with recipe_cols[0]:
-        if st.button("Save patch recipe", width="stretch", disabled=bool(validation_errors), help=steer_help("save_patch_recipe", steer_tooltips)):
-            path = save_activation_patch_recipe(recipe, recipe_name)
-            st.success(f"Saved {path.name}")
-    with recipe_cols[1]:
-        recipes = list_activation_patch_recipes()
-        recipe_labels = [str(item.get("name")) for item in recipes]
-        selected_recipe = st.selectbox("Load recipe", [""] + recipe_labels, key="patch_recipe_load", help=steer_help("patch_recipe_load", steer_tooltips))
-        if selected_recipe:
-            recipe_row = recipes[recipe_labels.index(selected_recipe)]
-            st.session_state.loaded_activation_patch_recipe = load_activation_patch_recipe(str(recipe_row["path"]))
-    with recipe_cols[2]:
-        if st.session_state.get("loaded_activation_patch_recipe"):
-            st.json(st.session_state.loaded_activation_patch_recipe, expanded=False)
 
-    active_recipe = recipe
-    loaded_recipe = st.session_state.get("loaded_activation_patch_recipe")
-    if isinstance(loaded_recipe, dict):
-        try:
-            active_recipe = validate_activation_patch_recipe(loaded_recipe)
-            st.caption(f"Loaded recipe active: {active_recipe.get('name', 'activation patch')}")
-        except Exception as exc:
-            st.warning(f"Loaded recipe is invalid: {exc}")
-            active_recipe = recipe
-
-    trace_url = st.session_state.llama_glass_url if chat_backend == "llama.cpp glass" else st.session_state.llama_url
-    server_info = {}
-    try:
-        server_info = get_glass_info(trace_url, model_alias=st.session_state.llama_model_alias)
-    except Exception:
-        server_info = {}
-    patch_supported = activation_patch_supported(server_info)
-    st.caption(activation_patch_diagnostic(server_info))
-
-    action_cols = st.columns(2)
-    with action_cols[0]:
-        run_patched = st.button("Run patched generation", type="primary", width="stretch", disabled=bool(validation_errors), help=steer_help("run_patched_generation", steer_tooltips))
-    with action_cols[1]:
-        run_compare = st.button("Compare patched vs baseline", width="stretch", disabled=bool(validation_errors), help=steer_help("compare_patched_vs_baseline", steer_tooltips))
-
-    if run_patched or run_compare:
-        baseline = ""
-        patched = ""
-        comparison_error = None
-        try:
-            if run_compare:
-                baseline = chat_completion(
-                    trace_url,
-                    target_prompt,
-                    max_new_tokens=max_new_tokens,
-                    temperature=temperature,
-                    model_alias=st.session_state.llama_model_alias,
-                )
-            backend_patch = build_activation_patch_backend_payload(active_recipe, source_artifact)
-            patched = chat_completion(
-                trace_url,
-                target_prompt,
-                max_new_tokens=max_new_tokens,
-                temperature=temperature,
-                model_alias=st.session_state.llama_model_alias,
-                activation_patch=backend_patch,
-                activation_patch_supported=patch_supported,
-            )
-        except Exception as exc:
-            comparison_error = str(exc)
-        comparison = compare_patch_outputs(
-            baseline_run_id=str(target_artifact.get("run_id") or ""),
-            patched_run_id=f"{target_artifact.get('run_id') or 'target'}-patched",
-            baseline_output=baseline,
-            patched_output=patched,
+def render_activation_patch_panel(glass_info: dict | None) -> None:
+    st.subheader("Activation Patch")
+    st.caption(activation_patch_diagnostic(glass_info))
+    source_artifact = latest_behavior_artifact()
+    selected_target = st.session_state.get("map_steering_selected_target")
+    if isinstance(selected_target, dict) and selected_target.get("node_id"):
+        st.caption(
+            "Selected node: "
+            f"{selected_target.get('node_id')} | layer {selected_target.get('layer')} | "
+            f"node range {selected_target.get('node_range')}"
         )
-        comparison["error"] = comparison_error
-        comparison["recipe"] = active_recipe
-        comparison["action"] = "compare" if run_compare else "patched"
-        st.session_state.last_activation_patch_comparison = comparison
+
+    prompt_default, baseline_output = _first_artifact_prompt_and_output(source_artifact)
+    if prompt_default and not st.session_state.get("activation_patch_prompt"):
+        st.session_state.activation_patch_prompt = prompt_default
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        mode = st.selectbox(
+            "Patch mode",
+            ["zero", "scale", "add_delta", "replace", "blend"],
+            index=["zero", "scale", "add_delta", "replace", "blend"].index(str(st.session_state.get("activation_patch_mode") or "zero")),
+            key="activation_patch_mode",
+        )
+    with c2:
+        st.number_input("Layer", min_value=0, step=1, key="activation_patch_layer")
+    with c3:
+        st.number_input("Strength", min_value=-4.0, max_value=4.0, step=0.05, key="activation_patch_strength")
+
+    r1, r2, r3, r4 = st.columns(4)
+    with r1:
+        st.number_input("Token start", min_value=0, step=1, key="activation_patch_token_start")
+    with r2:
+        st.number_input("Token end", min_value=0, step=1, key="activation_patch_token_end")
+    with r3:
+        st.number_input("Node start", min_value=0, step=1, key="activation_patch_node_start")
+    with r4:
+        st.number_input("Node end", min_value=0, step=1, key="activation_patch_node_end")
+
+    patch_prompt = st.text_area("Patched prompt", key="activation_patch_prompt", height=88)
+    recipe = build_activation_patch_recipe(
+        name=f"patch-{mode}-L{int(st.session_state.activation_patch_layer)}-N{int(st.session_state.activation_patch_node_start)}",
+        source_run_id=str(source_artifact.get("run_id") or ""),
+        target_run_id="",
+        layer=int(st.session_state.activation_patch_layer),
+        token_start=int(st.session_state.activation_patch_token_start),
+        token_end=int(st.session_state.activation_patch_token_end),
+        mode=str(mode),
+        strength=float(st.session_state.activation_patch_strength),
+        node_start=int(st.session_state.activation_patch_node_start),
+        node_end=int(st.session_state.activation_patch_node_end),
+        model=active_model_label(),
+    )
+    st.session_state.loaded_activation_patch_recipe = recipe
+    source_for_payload = source_artifact if mode in {"replace", "blend"} else None
+
+    try:
+        validate_activation_patch_recipe(recipe)
+        preview_payload = build_activation_patch_backend_payload(recipe, source_for_payload)
+        st.json(preview_payload["glass_skull"]["activation_patch"], expanded=False)
+    except Exception as exc:
+        st.warning(f"Patch preview unavailable: {exc}")
+        preview_payload = None
+
+    p1, p2 = st.columns(2)
+    with p1:
+        if st.button("Save patch recipe", width="stretch"):
+            try:
+                path = save_activation_patch_recipe(recipe)
+                st.success(f"Saved recipe: {path}")
+            except Exception as exc:
+                st.error(f"Could not save patch recipe: {exc}")
+    with p2:
+        run_patch = st.button("Run patched generation", type="primary", width="stretch", disabled=not bool(patch_prompt.strip()))
+
+    if run_patch:
+        try:
+            backend_url = st.session_state.llama_url
+            current_info = get_glass_info(backend_url, model_alias=st.session_state.llama_model_alias)
+            if not activation_patch_supported(current_info):
+                raise RuntimeError(activation_patch_diagnostic(current_info))
+            patch_payload = build_activation_patch_backend_payload(recipe, source_for_payload)
+            patched_run_id = new_run_id("patched")
+            patched_output = chat_completion(
+                backend_url,
+                patch_prompt,
+                max_new_tokens=80,
+                temperature=0.8,
+                messages=[{"role": "user", "content": patch_prompt}],
+                model_alias=st.session_state.llama_model_alias,
+                activation_patch=patch_payload,
+                activation_patch_supported=True,
+                request_observer=lambda snapshot: record_last_sent_payload(snapshot, run_id=patched_run_id, prompt=patch_prompt, backend=CHAT_BACKEND_LOCAL),
+            )
+            comparison = compare_patch_outputs(
+                baseline_run_id=str(source_artifact.get("run_id") or ""),
+                patched_run_id=patched_run_id,
+                baseline_output=baseline_output,
+                patched_output=patched_output,
+            )
+            st.session_state.last_activation_patch_comparison = {
+                **comparison,
+                "recipe": recipe,
+            }
+            st.success(f"Patched generation complete: {patched_run_id}")
+        except Exception as exc:
+            st.error(f"Patched generation failed: {exc}")
 
     comparison = st.session_state.get("last_activation_patch_comparison")
     if isinstance(comparison, dict) and comparison:
-        st.caption(f"changed {comparison.get('changed')} | length delta {comparison.get('length_delta')}")
-        if comparison.get("error"):
-            st.warning(comparison["error"])
-        c1, c2 = st.columns(2)
-        with c1:
-            st.text_area("Baseline output", value=str(comparison.get("baseline_output") or ""), height=140)
-        with c2:
-            st.text_area("Patched output", value=str(comparison.get("patched_output") or ""), height=140)
+        st.subheader("Compare patched vs baseline")
+        st.caption(f"changed: {'yes' if comparison.get('changed') else 'no'} | length delta {comparison.get('length_delta', 0)}")
+        out_cols = st.columns(2)
+        with out_cols[0]:
+            st.text_area("Baseline output", value=str(comparison.get("baseline_output") or ""), height=140, disabled=True)
+        with out_cols[1]:
+            st.text_area("Patched output", value=str(comparison.get("patched_output") or ""), height=140, disabled=True)
 
 
-def run_app() -> None:
-    init_state()
-    invalidate_model_dependent_state(
-        st.session_state,
-        st.session_state.get("llama_model_path", ""),
-        st.session_state.get("llama_model_alias", ""),
+def _active_backend_url(chat_backend: str) -> str:
+    return st.session_state.llama_url
+
+
+def reset_map_selection_for_new_run() -> None:
+    st.session_state.map_selected_prompt = None
+    st.session_state.map_selected_batch = None
+    st.session_state.map_selected_token = None
+    st.session_state.map_token_selection_mode = "final_prompt_token"
+    st.session_state.map_annotation_selected_group = ""
+
+
+def _request_rerender_log(run_id: str, prompt_count: int, backend_url: str) -> None:
+    st.session_state.send_rerender_pending = {
+        "run_id": run_id,
+        "prompt_count": prompt_count,
+        "backend_url": backend_url,
+    }
+    log_send_event(
+        "ui_rerender_requested",
+        run_id=run_id,
+        prompt_count=prompt_count,
+        backend_url=backend_url,
+        success=True,
     )
-    active_backend = normalize_chat_backend(st.session_state.get("chat_backend_label", CHAT_BACKEND_NORMAL))
-    st.session_state.chat_backend_label = chat_backend_display(active_backend)
-    local_context = local_gguf_context(
-        st.session_state.get("llama_model_path", ""),
-        st.session_state.get("llama_model_alias", ""),
-        active_backend,
+
+
+def log_completed_rerender_if_pending() -> None:
+    pending = st.session_state.get("send_rerender_pending")
+    if not isinstance(pending, dict) or not pending:
+        return
+    try:
+        del st.session_state["send_rerender_pending"]
+    except Exception:
+        st.session_state.send_rerender_pending = {}
+    log_send_event(
+        "ui_rerender_complete",
+        run_id=pending.get("run_id"),
+        prompt_count=pending.get("prompt_count"),
+        backend_url=pending.get("backend_url"),
+        success=True,
     )
-    summary = local_summary(local_context)
-    steer_tooltips = ensure_tooltips("steer", STEER_CONTROL_METADATA)
 
-    trace_active = st.session_state.get("local_dashboard_trace") is not None
-    ui.hud(
-        title="Operation Glass Skull",
-        subtitle="Local-only llama.cpp cockpit for GGUF chat, direct activation steering, and activation-path visualization.",
-        stats=local_context["hud_stats"],
-        pills_html="".join([
-            ui.pill(f"Model: {active_model_label()}", ui.GREEN),
-            ui.pill(f"Backend: {active_backend}", ui.TEAL),
-            ui.pill("Tracing active" if trace_active else "Trace idle", ui.AMBER if trace_active else ui.SLATE, pulse=trace_active),
-            ui.pill("Normal server", ui.server_status_color(st.session_state.llama_status)),
-            ui.pill("Glass server", ui.server_status_color(st.session_state.llama_glass_status)),
-        ]),
-    )
-    tabs = dict(zip(LOCAL_TABS, st.tabs(LOCAL_TABS)))
 
-    with tabs["Run"]:
-        ui.section_header("Run", "Chat with local llama.cpp and capture Glass Skull trace payloads when the server supports them.")
-        render_tab_workspace_controls("Run")
-        apply_known_tab_state("Run", consume_loaded_tab_state("Run"))
-        mode = st.segmented_control("Mode", ["Single message", "Batch run"], default=st.session_state.active_run_mode)
-        st.session_state.active_run_mode = mode
-        _tab_state("Run")["active_run_mode"] = mode
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            backend_label = st.selectbox("Backend", CHAT_BACKENDS, key="chat_backend_label")
-            chat_backend = normalize_chat_backend(backend_label)
-        with c2:
-            max_new_tokens = st.slider("Max new tokens", 8, 512, 80, 8)
-        with c3:
-            temperature = st.slider("Temperature", 0.01, 1.5, 0.8, 0.05)
+def batch_chat_messages(result: dict[str, Any], prompt_count: int) -> tuple[str, str, int]:
+    records = result.get("records") if isinstance(result.get("records"), list) else []
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    error_count = sum(1 for record in records if isinstance(record, dict) and record.get("error"))
+    if not error_count:
+        try:
+            error_count = int(summary.get("error_count") or 0)
+        except (TypeError, ValueError):
+            error_count = 0
 
-        auto_trace = st.toggle("Trace prompt", value=True, help="Calls the patched /glass-skull/trace endpoint before generation.")
-        local_glass_info = (
-            st.session_state.llama_status.glass_info if chat_backend == "llama.cpp normal" and st.session_state.llama_status else
-            st.session_state.llama_glass_status.glass_info if st.session_state.llama_glass_status else {}
-        )
-        steering_capability = direct_activation_steering_status(local_glass_info)
-        local_steering_supported = direct_activation_steering_supported(local_glass_info)
-        include_trace_vectors = trace_vectors_supported(local_glass_info)
-        steering_payload, steering_error = selected_direct_activation_steering_payload()
-        if st.session_state.get("direct_steering_enabled") and not local_steering_supported:
-            st.warning(f"Direct activation steering {steering_capability['label'].lower()}: {steering_capability['message']}")
-        if st.session_state.get("direct_steering_enabled") and steering_error:
-            st.warning(steering_error)
-
-        if mode == "Batch run":
-            sync_batch_prompt_widget_state()
-            st.text_area("Pasted prompts", height=120, key="batch_pasted_prompts_widget", on_change=update_batch_prompts_from_widget)
-            pasted = st.session_state.batch_pasted_prompts
-            run_batch = st.button("Run batch", type="primary", width="stretch")
-            _tab_state("Run")["batch_pasted_prompts"] = st.session_state.batch_pasted_prompts
+    user_message = f"Batch run: {prompt_count} prompt{'s' if prompt_count != 1 else ''}"
+    lines = [
+        f"Batch complete: {prompt_count - error_count}/{prompt_count} prompt{'s' if prompt_count != 1 else ''} succeeded."
+    ]
+    for index, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            continue
+        prompt = " ".join(str(record.get("prompt") or "").split())
+        output = " ".join(str(record.get("output") or "").split())
+        error = str(record.get("error") or "").strip()
+        prompt_excerpt = prompt[:90] + ("..." if len(prompt) > 90 else "")
+        if error:
+            lines.append(f"{index}. {prompt_excerpt} -> ERROR: {error}")
         else:
-            pasted = ""
-            run_batch = False
+            output_excerpt = output[:220] + ("..." if len(output) > 220 else "")
+            lines.append(f"{index}. {prompt_excerpt} -> {output_excerpt or '(empty response)'}")
+    return user_message, "\n".join(lines), error_count
 
-        chat_box = st.container(height=420, border=True)
-        with chat_box:
-            if not st.session_state.chat_messages:
-                ui.empty_state("No messages yet", "Send a prompt to start a local run.")
-            for msg in st.session_state.chat_messages[-12:]:
-                with st.chat_message(msg["role"]):
-                    st.write(msg["content"])
-                    if msg.get("ts"):
-                        st.caption(msg["ts"])
 
-        prompt = seeded_chat_input() if mode == "Single message" else None
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if st.button("New chat", width="stretch"):
-                save_chat(st.session_state.chat_messages)
-                st.session_state.chat_messages = []
+def render_run_section(active_backend: str, summary: dict, local_glass_info: dict | None, local_steering_supported: bool, include_trace_vectors: bool) -> None:
+    ui.section_header("Run", "Run one prompt or a batch through the configured local llama.cpp backend.")
+    log_completed_rerender_if_pending()
+    run_mode_col, steering_col = st.columns([2.2, 1])
+    with run_mode_col:
+        mode = st.segmented_control("Mode", ["Single message", "Batch run"], default=st.session_state.active_run_mode)
+    with steering_col:
+        sync_direct_steering_quick_toggle()
+        st.toggle(
+            "Direct steering",
+            key="direct_steering_quick_toggle",
+            on_change=handle_direct_steering_quick_toggle,
+            help="Off sets direct steering strength to 0. On restores the previous nonzero strength.",
+        )
+    st.session_state.active_run_mode = mode
+    chat_backend = normalize_chat_backend(active_backend)
+    c1, c2 = st.columns(2)
+    with c1:
+        max_new_tokens = st.slider("Max new tokens", 8, 512, 80, 8)
+    with c2:
+        temperature = st.slider("Temperature", 0.01, 1.5, 0.8, 0.05)
+    st.caption(f"Active server URL: {_active_backend_url(chat_backend)}")
+
+    auto_trace = st.toggle("Trace prompt", value=True, help="Calls the patched /glass-skull/trace endpoint after generation.")
+    steering_payload, steering_error = selected_direct_activation_steering_payload()
+    if st.session_state.get("direct_steering_enabled") and steering_error:
+        st.warning(steering_error)
+
+    if mode == "Batch run":
+        sync_batch_prompt_widget_state()
+        ui.scroll_anchor("gs-prompts-anchor")
+        pasted = st.text_area("Prompts, one per line", height=120, key="batch_pasted_prompts_widget", on_change=update_batch_prompts_from_widget)
+        if pasted != st.session_state.get("batch_pasted_prompts"):
+            st.session_state.batch_pasted_prompts = pasted
+            st.session_state.batch_pasted_prompts_user_set = True
+            st.session_state.batch_pasted_prompts_source = "user"
+        uploaded_files = st.file_uploader("Batch prompt file", type=["txt", "jsonl"], accept_multiple_files=True)
+        try:
+            uploaded_items = _uploaded_prompt_items(uploaded_files)
+        except Exception as exc:
+            uploaded_items = []
+            st.error(f"Could not parse uploaded prompt file: {exc}")
+        prompt_items = batch_items_from_inputs(pasted_payload=pasted, repeat_prompt="", repeat_count=1, uploaded_items=uploaded_items)
+        batch_prompt_count = len(prompt_items)
+        st.caption(f"{batch_prompt_count} prompt{'s' if batch_prompt_count != 1 else ''} ready.")
+        run_batch = st.button(f"Run {batch_prompt_count} prompts", type="primary", width="stretch", disabled=batch_prompt_count == 0)
+    else:
+        prompt_items = []
+        run_batch = False
+
+    if run_batch and mode == "Batch run":
+        _run_batch(prompt_items, chat_backend, summary, auto_trace, max_new_tokens, temperature, include_trace_vectors, local_glass_info, local_steering_supported, steering_payload, steering_error)
+
+    ui.scroll_anchor("gs-chat-anchor")
+    chat_box = st.container(height=300, border=True)
+    with chat_box:
+        if not st.session_state.chat_messages:
+            ui.empty_state("No messages yet", "Send a prompt to start a local run.")
+        for msg in st.session_state.chat_messages[-8:]:
+            with st.chat_message(msg["role"]):
+                st.write(msg["content"])
+                if msg.get("ts"):
+                    st.caption(msg["ts"])
+
+    if mode == "Single message":
+        ui.scroll_anchor("gs-prompts-anchor")
+        prompt = seeded_chat_input()
+    else:
+        prompt = None
+    c_new, c_load = st.columns(2)
+    with c_new:
+        if st.button("New chat", width="stretch"):
+            save_chat(st.session_state.chat_messages)
+            st.session_state.chat_messages = []
+            st.rerun()
+    with c_load:
+        if st.button("Load latest chat", width="stretch"):
+            loaded = load_chat()
+            if loaded:
+                st.session_state.chat_messages = loaded
                 st.rerun()
-        with col_b:
-            if st.button("Load latest chat", width="stretch"):
-                loaded = load_chat()
-                if loaded:
-                    st.session_state.chat_messages = loaded
-                    st.rerun()
-                st.warning("No saved chats found.")
+            st.warning("No saved chats found.")
 
-        if prompt and mode == "Single message":
-            prompt = prompt.strip()
-            run_id = new_run_id("single")
-            st.session_state.active_run_id = run_id
-            st.session_state.chat_messages.append({"role": "user", "content": prompt, "ts": datetime.now().strftime("%H:%M:%S")})
-            output = ""
-            error = None
-            trace_error = None
-            trace_payload = None
-            trace_plan = None
-            trace_url = st.session_state.llama_glass_url if chat_backend == "llama.cpp glass" else st.session_state.llama_url
-            if auto_trace:
-                try:
-                    trace_plan = resolve_trace_plan(
-                        trace_url,
-                        st.session_state.llama_model_alias,
-                        summary,
-                        ui_model_path=st.session_state.llama_model_path,
-                        backend_process_model_path=managed_backend_process_model_path(),
-                    )
-                    if trace_plan.get("modelIdentityMismatch"):
-                        raise RuntimeError(
-                            "UI selected model does not match the running llama.cpp backend. "
-                            f"{trace_plan.get('mismatchSummary')}. Restart llama.cpp with the selected GGUF before tracing."
-                        )
-                    trace_layers = trace_plan["layers"]
-                    trace_payload = trace_glass_prompt(
-                        trace_url,
-                        prompt,
-                        model_alias=st.session_state.llama_model_alias,
-                        layers=trace_layers,
-                        streams=["resid_pre"],
-                        max_new_tokens=max_new_tokens,
-                        top_k=32,
-                        with_pieces=True,
-                        include_vectors=include_trace_vectors,
-                    )
-                    set_local_dashboard_trace(trace_payload, prompt, chat_backend, active_model_label())
-                except Exception as exc:
-                    trace_error = str(exc)
-                    st.warning(f"Local trace unavailable: {exc}")
+    render_run_status()
+
+    if mode == "Single message" and prompt is not None:
+        _run_single_prompt(prompt, chat_backend, summary, auto_trace, max_new_tokens, temperature, include_trace_vectors, local_glass_info, local_steering_supported, steering_payload, steering_error)
+
+    context = dashboard_context(str(mode), st.session_state.get("active_run_id"))
+    st.caption(f"mode {context['mode']} | run {context['run_id']}")
+
+
+def _run_single_prompt(
+    prompt: str,
+    chat_backend: str,
+    summary: dict,
+    auto_trace: bool,
+    max_new_tokens: int,
+    temperature: float,
+    include_trace_vectors: bool,
+    local_glass_info: dict | None,
+    local_steering_supported: bool,
+    steering_payload: dict | None,
+    steering_error: str | None,
+) -> None:
+    prompt = prompt.strip()
+    if not prompt:
+        st.warning("Prompt is required.")
+        return
+    run_id = new_run_id("single")
+    backend_url = _active_backend_url(chat_backend)
+    started = time.perf_counter()
+    st.session_state.active_run_id = run_id
+    st.session_state.send_busy = True
+    log_send_event("send_button_clicked", run_id=run_id, prompt_count=1, backend_url=backend_url, mode="Single message")
+    log_send_event("single_prompt_detected", run_id=run_id, prompt_count=1, backend_url=backend_url, success=True)
+    log_send_event("backend_selected", run_id=run_id, prompt_count=1, backend_url=backend_url, backend=chat_backend)
+    st.session_state.chat_messages.append({"role": "user", "content": prompt, "ts": datetime.now().strftime("%H:%M:%S")})
+    output = ""
+    error = None
+    trace_error = None
+    trace_payload = None
+    trace_plan = None
+    map_error = None
+    try:
+        with st.status("Run status", expanded=True) as run_status:
+            run_status.write("Generating response...")
+            log_send_event("request_started", run_id=run_id, prompt_count=1, backend_url=backend_url, success=True)
             try:
+                generation_glass_info = {}
+                try:
+                    generation_glass_info = get_glass_info(backend_url, model_alias=st.session_state.llama_model_alias)
+                except Exception:
+                    generation_glass_info = local_glass_info or {}
+                steering_supported_for_run = direct_activation_steering_supported(generation_glass_info)
+                if steering_payload is not None and not steering_payload.get("targets"):
+                    steering_supported_for_run = True
                 if st.session_state.get("direct_steering_enabled") and steering_payload is None:
                     raise ValueError(steering_error or "No steering payload is available.")
                 output = chat_completion(
-                    st.session_state.llama_glass_url if chat_backend == "llama.cpp glass" else st.session_state.llama_url,
+                    backend_url,
                     prompt,
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
                     messages=chat_history_for_send(prompt),
                     model_alias=st.session_state.llama_model_alias,
                     direct_activation_steering=steering_payload,
-                    direct_activation_steering_supported=local_steering_supported,
+                    direct_activation_steering_supported=steering_supported_for_run,
+                    request_observer=lambda snapshot: record_last_sent_payload(snapshot, run_id=run_id, prompt=prompt, backend=chat_backend),
                 )
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                log_send_event("request_completed", run_id=run_id, prompt_count=1, backend_url=backend_url, elapsed_ms=elapsed_ms, success=True)
+                log_send_event("response_received", run_id=run_id, prompt_count=1, backend_url=backend_url, elapsed_ms=elapsed_ms, success=True)
+                st.session_state.chat_messages.append({"role": "assistant", "content": output, "ts": datetime.now().strftime("%H:%M:%S")})
+                try:
+                    save_chat(st.session_state.chat_messages)
+                except Exception as exc:
+                    map_error = str(exc)
+                    log_send_event("artifact_saved", run_id=run_id, prompt_count=1, backend_url=backend_url, success=False, exception=str(exc), traceback=traceback.format_exc())
+                run_status.write("Response received.")
+                run_status.update(label="Run status", state="complete")
             except Exception as exc:
                 error = str(exc)
-                output = f"Generation error: {error}"
-            st.session_state.chat_messages.append({"role": "assistant", "content": output, "ts": datetime.now().strftime("%H:%M:%S")})
-            save_chat(st.session_state.chat_messages)
-            dash_meta = st.session_state.get("local_dashboard_trace_meta", {}) or {"prompt": prompt, "backend": chat_backend, "trace_model": active_model_label(), "run_id": run_id}
-            if isinstance(trace_plan, dict):
-                dash_meta["trace_layers"] = trace_plan.get("layers")
-                dash_meta["trace_plan"] = trace_plan
-                dash_meta["backend_info"] = trace_plan.get("backend_info") if isinstance(trace_plan.get("backend_info"), dict) else local_glass_info
-            else:
-                dash_meta["backend_info"] = local_glass_info
-            artifact = single_trace_artifact_from_llama(trace_payload or {}, dash_meta, output=output, error=error, trace_error=trace_error)
-            store_behavior_artifact(artifact)
-            persist_single_run_artifact(artifact)
-            log_run(active_model_label(), "chat_generate", prompt, output=output, metadata={"backend": chat_backend, "run_id": run_id, "error": error})
-            st.rerun()
+                log_send_event(
+                    "request_completed",
+                    run_id=run_id,
+                    prompt_count=1,
+                    backend_url=backend_url,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                    success=False,
+                    exception=error,
+                    traceback=traceback.format_exc(),
+                )
+                run_status.write(f"Generation failed: {error}")
+                run_status.update(label="Run status", state="error")
 
-        if run_batch and mode == "Batch run":
-            prompt_items = batch_items_from_inputs(
-                pasted_payload=pasted,
-                repeat_prompt="",
-                repeat_count=1,
-                uploaded_items=[],
-            )
-            if not prompt_items:
-                st.warning("Batch run needs at least one prompt.")
-            else:
-                run_id = new_run_id("batch")
-                st.session_state.active_run_id = run_id
-                progress = st.progress(0)
-                status = st.empty()
-
-                def cb(i: int, total: int, current_prompt: str) -> None:
-                    progress.progress(i / max(total, 1))
-                    status.info(f"{i}/{total}: {current_prompt[:120]}")
-
+            if error is None and auto_trace:
+                run_status.write("Tracing prompt...")
+                trace_started = time.perf_counter()
+                log_send_event("trace_capture_started", run_id=run_id, prompt_count=1, backend_url=backend_url, success=True)
                 try:
-                    trace_url = st.session_state.llama_glass_url if chat_backend == "llama.cpp glass" else st.session_state.llama_url
                     trace_plan = resolve_trace_plan(
-                        trace_url,
+                        backend_url,
                         st.session_state.llama_model_alias,
                         summary,
                         ui_model_path=st.session_state.llama_model_path,
-                        backend_process_model_path=managed_backend_process_model_path(),
-                    ) if auto_trace else {"layers": [0], "backend_info": local_glass_info}
-                    if auto_trace and trace_plan.get("modelIdentityMismatch"):
+                        backend_process_model_path=managed_backend_process_model_path(st.session_state.llama_server_bin),
+                    )
+                    if trace_plan.get("modelIdentityMismatch"):
                         raise RuntimeError(
                             "UI selected model does not match the running llama.cpp backend. "
                             f"{trace_plan.get('mismatchSummary')}. Restart llama.cpp with the selected GGUF before tracing."
                         )
-                    trace_layers = trace_plan["layers"]
-                    result = run_fuzz_experiment(
-                        name=run_id,
-                        prompts=prompt_items,
-                        chat_backend="llama.cpp",
-                        trace_enabled=bool(auto_trace),
-                        llama_url=trace_url,
-                        llama_model_alias=st.session_state.llama_model_alias,
-                        max_new_tokens=max_new_tokens,
-                        temperature=temperature,
-                        layers=trace_layers,
+                    trace_payload = trace_glass_prompt(
+                        backend_url,
+                        prompt,
+                        model_alias=st.session_state.llama_model_alias,
+                        layers=trace_plan["layers"],
                         streams=["resid_pre"],
+                        max_new_tokens=max_new_tokens,
                         top_k=32,
-                        include_vectors=include_trace_vectors,
-                        backend_info=trace_plan.get("backend_info") if isinstance(trace_plan.get("backend_info"), dict) else local_glass_info,
-                        run_id=run_id,
-                        mode="Batch run",
-                        progress_callback=cb,
+                        with_pieces=True,
+                        include_vectors=trace_vectors_supported(trace_plan.get("backend_info")) if isinstance(trace_plan.get("backend_info"), dict) else include_trace_vectors,
                     )
-                    st.session_state.last_batch_result = result
-                    st.session_state.last_fuzz_result = result
-                    store_behavior_artifact(result["artifact"])
-                    st.success(f"Batch complete: {len(prompt_items)} prompts")
-                    st.rerun()
+                    set_local_dashboard_trace(trace_payload, prompt, chat_backend, active_model_label())
+                    log_send_event(
+                        "trace_capture_completed",
+                        run_id=run_id,
+                        prompt_count=1,
+                        backend_url=backend_url,
+                        elapsed_ms=(time.perf_counter() - trace_started) * 1000,
+                        success=True,
+                    )
+                    run_status.write("Trace captured.")
                 except Exception as exc:
-                    st.error(str(exc))
+                    trace_error = str(exc)
+                    log_send_event(
+                        "trace_capture_completed",
+                        run_id=run_id,
+                        prompt_count=1,
+                        backend_url=backend_url,
+                        elapsed_ms=(time.perf_counter() - trace_started) * 1000,
+                        success=False,
+                        exception=trace_error,
+                        traceback=traceback.format_exc(),
+                    )
+                    run_status.write(f"Trace unavailable: {exc}")
 
-        context = dashboard_context(str(mode), st.session_state.get("active_run_id"))
-        st.caption(f"mode {context['mode']} | run {context['run_id']}")
-
-    with tabs["Map"]:
-        ui.section_header("Map", "Visual representation of the latest local run artifact.")
-        render_tab_workspace_controls("Map")
-        apply_known_tab_state("Map", consume_loaded_tab_state("Map"))
-        st.session_state.behavior_profile = st.selectbox("Behavior profile", list_behavior_profiles(), index=list_behavior_profiles().index(st.session_state.behavior_profile))
-        artifact = latest_behavior_artifact()
-        if not artifact:
-            ui.empty_state("No run artifact yet", "Run a single message or batch to populate the map.")
+        dash_meta = st.session_state.get("local_dashboard_trace_meta", {}) or {"prompt": prompt, "backend": chat_backend, "trace_model": active_model_label(), "run_id": run_id}
+        if isinstance(trace_plan, dict):
+            dash_meta["trace_layers"] = trace_plan.get("layers")
+            dash_meta["trace_plan"] = trace_plan
+            dash_meta["backend_info"] = trace_plan.get("backend_info") if isinstance(trace_plan.get("backend_info"), dict) else local_glass_info
         else:
-            prompt_options = [
-                prompt.get("prompt_id")
-                for prompt in artifact.get("prompts", [])
-                if prompt.get("prompt_id") is not None
-            ]
-            batch_options = [
-                str(prompt.get("batch_id") or f"batch-{prompt.get('prompt_id', index)}")
-                for index, prompt in enumerate(artifact.get("prompts", []))
-            ]
-            token_options = sorted({
-                row.get("token_index", row.get("token_id"))
-                for prompt in artifact.get("prompts", [])
-                for row in prompt.get("trace_rows", [])
-                if row.get("token_index", row.get("token_id")) is not None
-            })
-            map_cols = st.columns([1.2, 1, 1, 1, 1])
-            with map_cols[0]:
-                mode_options = ["auto", "single_prompt", "batch_overlay", "aggregate_heatmap", "compare_prompts"]
-                current_mode = st.session_state.get("map_visualization_mode") or "auto"
-                st.session_state.map_visualization_mode = st.selectbox(
-                    "Map mode",
-                    mode_options,
-                    index=mode_options.index(current_mode) if current_mode in mode_options else 0,
+            dash_meta["backend_info"] = local_glass_info
+        try:
+            artifact = single_trace_artifact_from_llama(trace_payload or {}, dash_meta, output=output, error=error, trace_error=trace_error)
+            store_behavior_artifact(artifact)
+            if error is None:
+                reset_map_selection_for_new_run()
+                append_map_batch_history(st.session_state, artifact)
+            persist_single_run_artifact(artifact, steering_payload)
+            log_send_event("artifact_saved", run_id=run_id, prompt_count=1, backend_url=backend_url, success=True)
+        except Exception as exc:
+            map_error = str(exc)
+            log_send_event("artifact_saved", run_id=run_id, prompt_count=1, backend_url=backend_url, success=False, exception=map_error, traceback=traceback.format_exc())
+            st.warning(f"Map artifact unavailable: {map_error}")
+
+        try:
+            log_run(active_model_label(), "chat_generate", prompt, output=output, metadata={"backend": chat_backend, "run_id": run_id, "error": error, "trace_error": trace_error, "map_error": map_error})
+        except Exception as exc:
+            map_error = f"{map_error}; log: {exc}" if map_error else str(exc)
+            log_send_event("artifact_saved", run_id=run_id, prompt_count=1, backend_url=backend_url, success=False, exception=str(exc), traceback=traceback.format_exc())
+    finally:
+        st.session_state.send_busy = False
+        st.session_state.last_run_status = {
+            "run_id": run_id,
+            "mode": "Single message",
+            "backend": chat_backend,
+            "trace_enabled": bool(auto_trace),
+            "trace_error": trace_error,
+            "generation_error": error,
+            "map_error": map_error,
+        }
+        log_send_event("session_state_updated", run_id=run_id, prompt_count=1, backend_url=backend_url, success=error is None, elapsed_ms=(time.perf_counter() - started) * 1000)
+        _request_rerender_log(run_id, 1, backend_url)
+        st.rerun()
+
+
+def _run_batch(
+    prompt_items: list[Any],
+    chat_backend: str,
+    summary: dict,
+    auto_trace: bool,
+    max_new_tokens: int,
+    temperature: float,
+    include_trace_vectors: bool,
+    local_glass_info: dict | None,
+    local_steering_supported: bool,
+    steering_payload: dict | None,
+    steering_error: str | None,
+) -> None:
+    if not prompt_items:
+        st.warning("Batch run needs at least one prompt.")
+        return
+    run_id = new_run_id("batch")
+    backend_url = _active_backend_url(chat_backend)
+    prompt_count = len(prompt_items)
+    started = time.perf_counter()
+    st.session_state.active_run_id = run_id
+    st.session_state.send_busy = True
+    log_send_event("send_button_clicked", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, mode="Batch run")
+    log_send_event("batch_detected", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=True)
+    log_send_event("prompts_parsed", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=True)
+    log_send_event("backend_selected", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, backend=chat_backend)
+    progress = st.progress(0)
+    status = st.empty()
+    trace_error = None
+    generation_error = None
+    map_error = None
+
+    def cb(i: int, total: int, current_prompt: str) -> None:
+        progress.progress(i / max(total, 1))
+        status.info(f"{i}/{total}: {current_prompt[:120]}")
+
+    try:
+        if steering_payload is None:
+            raise ValueError(steering_error or "No steering payload is available.")
+        trace_plan = resolve_trace_plan(
+            backend_url,
+            st.session_state.llama_model_alias,
+            summary,
+            ui_model_path=st.session_state.llama_model_path,
+            backend_process_model_path=managed_backend_process_model_path(st.session_state.llama_server_bin),
+        ) if auto_trace else {"layers": [0], "backend_info": local_glass_info}
+        if auto_trace and trace_plan.get("modelIdentityMismatch"):
+            raise RuntimeError(
+                "UI selected model does not match the running llama.cpp backend. "
+                f"{trace_plan.get('mismatchSummary')}. Restart llama.cpp with the selected GGUF before tracing."
+            )
+        batch_glass_info = trace_plan.get("backend_info") if isinstance(trace_plan.get("backend_info"), dict) else local_glass_info
+        steering_supported_for_run = direct_activation_steering_supported(batch_glass_info)
+        if steering_payload is not None and not steering_payload.get("targets"):
+            steering_supported_for_run = True
+        log_send_event("request_started", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=True)
+        if auto_trace:
+            log_send_event("trace_capture_started", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=True)
+        result = run_fuzz_experiment(
+            name=run_id,
+            prompts=prompt_items,
+            chat_backend="llama.cpp",
+            trace_enabled=bool(auto_trace),
+            llama_url=backend_url,
+            llama_model_alias=st.session_state.llama_model_alias,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            layers=trace_plan["layers"],
+            streams=["resid_pre"],
+            top_k=32,
+            include_vectors=trace_vectors_supported(trace_plan.get("backend_info")) if isinstance(trace_plan.get("backend_info"), dict) else include_trace_vectors,
+            backend_info=trace_plan.get("backend_info") if isinstance(trace_plan.get("backend_info"), dict) else local_glass_info,
+            run_id=run_id,
+            mode="Batch run",
+            direct_activation_steering=steering_payload,
+            direct_activation_steering_supported=steering_supported_for_run,
+            progress_callback=cb,
+            request_observer=lambda snapshot: record_last_sent_payload(
+                snapshot,
+                run_id=run_id,
+                prompt=str(snapshot.get("prompt") or ""),
+                backend=chat_backend,
+            ),
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        log_send_event("request_completed", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, elapsed_ms=elapsed_ms, success=True)
+        if auto_trace:
+            trace_success = bool(result["summary"].get("trace_supported"))
+            log_send_event(
+                "trace_capture_completed",
+                run_id=run_id,
+                prompt_count=prompt_count,
+                backend_url=backend_url,
+                elapsed_ms=elapsed_ms,
+                success=trace_success,
+                exception=None if trace_success else "No trace rows captured.",
+            )
+        log_send_event("response_received", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, elapsed_ms=elapsed_ms, success=True)
+
+        user_message, assistant_message, error_count = batch_chat_messages(result, prompt_count)
+        st.session_state.chat_messages.append({"role": "user", "content": user_message, "ts": datetime.now().strftime("%H:%M:%S")})
+        st.session_state.chat_messages.append({"role": "assistant", "content": assistant_message, "ts": datetime.now().strftime("%H:%M:%S")})
+        try:
+            save_chat(st.session_state.chat_messages)
+        except Exception as exc:
+            map_error = str(exc)
+            log_send_event("artifact_saved", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=False, exception=str(exc), traceback=traceback.format_exc())
+
+        st.session_state.last_batch_result = result
+        st.session_state.last_fuzz_result = result
+        try:
+            store_behavior_artifact(result["artifact"])
+            if error_count < prompt_count:
+                reset_map_selection_for_new_run()
+                append_map_batch_history(st.session_state, result["artifact"])
+            log_send_event("artifact_saved", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=True)
+        except Exception as exc:
+            map_error = str(exc)
+            log_send_event("artifact_saved", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=False, exception=map_error, traceback=traceback.format_exc())
+            st.warning(f"Map artifact unavailable: {map_error}")
+
+        st.session_state.last_report_path = str(result["summary"].get("report_path") or "")
+        st.session_state.last_artifact_path = str(result["summary"].get("artifact_path") or "")
+        if error_count:
+            generation_error = f"{error_count}/{prompt_count} prompts failed. See batch chat details."
+        trace_error = None if (not auto_trace or result["summary"].get("trace_supported")) else "No trace rows captured."
+    except Exception as exc:
+        generation_error = str(exc)
+        log_send_event(
+            "request_completed",
+            run_id=run_id,
+            prompt_count=prompt_count,
+            backend_url=backend_url,
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            success=False,
+            exception=generation_error,
+            traceback=traceback.format_exc(),
+        )
+        st.error(generation_error)
+    finally:
+        try:
+            progress.empty()
+        except Exception:
+            pass
+        try:
+            status.empty()
+        except Exception:
+            pass
+        st.session_state.send_busy = False
+        st.session_state.last_run_status = {
+            "run_id": run_id,
+            "mode": "Batch run",
+            "backend": chat_backend,
+            "trace_enabled": bool(auto_trace),
+            "trace_error": trace_error,
+            "generation_error": generation_error,
+            "map_error": map_error,
+        }
+        log_send_event("session_state_updated", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=generation_error is None, elapsed_ms=(time.perf_counter() - started) * 1000)
+        _request_rerender_log(run_id, prompt_count, backend_url)
+        st.rerun()
+
+
+def render_map_section(summary: dict, local_context: dict, local_glass_info: dict | None) -> None:
+    ui.section_header("Map", "Visual representation of the latest local run artifact.")
+    artifact = latest_behavior_artifact()
+    if not artifact:
+        ui.empty_state("No run artifact yet", "Run a single message or batch to populate the map.")
+        return
+    seed_map_batch_history(st.session_state, artifact)
+    nav = map_batch_navigation_state(st.session_state)
+    selected_map_artifact = nav["artifact"] or artifact
+    artifact = selected_map_artifact
+
+    prompt_options = [prompt.get("prompt_id") for prompt in artifact.get("prompts", []) if prompt.get("prompt_id") is not None]
+    batch_options = [str(prompt.get("batch_id") or f"batch-{prompt.get('prompt_id', index)}") for index, prompt in enumerate(artifact.get("prompts", []))]
+    token_options = sorted({
+        row.get("token_index", row.get("token_id"))
+        for prompt in artifact.get("prompts", [])
+        for row in prompt.get("trace_rows", [])
+        if row.get("token_index", row.get("token_id")) is not None
+    })
+    map_cols = st.columns([1.2, 1, 1, 1, 1])
+    with map_cols[0]:
+        mode_options = ["auto", "single_prompt", "batch_overlay", "aggregate_heatmap", "compare_prompts"]
+        current_mode = st.session_state.get("map_visualization_mode") or "auto"
+        st.session_state.map_visualization_mode = st.selectbox(
+            "Map mode",
+            mode_options,
+            index=mode_options.index(current_mode) if current_mode in mode_options else 0,
+            format_func=format_mode_label,
+        )
+    with map_cols[1]:
+        prompt_choices = ["auto"] + [str(item) for item in prompt_options]
+        current_prompt = "auto" if st.session_state.get("map_selected_prompt") is None else str(st.session_state.map_selected_prompt)
+        selected_prompt_text = st.selectbox("Prompt", prompt_choices, index=prompt_choices.index(current_prompt) if current_prompt in prompt_choices else 0, key="map_selected_prompt_choice")
+        st.session_state.map_selected_prompt = None if selected_prompt_text == "auto" else selected_prompt_text
+    with map_cols[2]:
+        batch_choices = ["auto"] + batch_options
+        current_batch = st.session_state.get("map_selected_batch") or "auto"
+        st.session_state.map_selected_batch = st.selectbox("Batch", batch_choices, index=batch_choices.index(current_batch) if current_batch in batch_choices else 0)
+        if st.session_state.map_selected_batch == "auto":
+            st.session_state.map_selected_batch = None
+    with map_cols[3]:
+        token_labels = {
+            "final_prompt_token": "Final token per prompt",
+            "all_prompt_tokens": "All prompt tokens",
+        }
+        token_choices = list(token_labels) + [f"token:{item}" for item in token_options]
+        current_token = (
+            f"token:{st.session_state.map_selected_token}"
+            if st.session_state.get("map_selected_token") is not None
+            else str(st.session_state.get("map_token_selection_mode") or "final_prompt_token")
+        )
+        selected_token_text = st.selectbox(
+            "Token",
+            token_choices,
+            index=token_choices.index(current_token) if current_token in token_choices else 0,
+            format_func=lambda value: token_labels.get(value, value.removeprefix("token:")),
+        )
+        if selected_token_text.startswith("token:"):
+            st.session_state.map_selected_token = int(selected_token_text.removeprefix("token:"))
+            st.session_state.map_token_selection_mode = "specific_token"
+        else:
+            st.session_state.map_selected_token = None
+            st.session_state.map_token_selection_mode = selected_token_text
+    with map_cols[4]:
+        st.session_state.map_top_k = st.slider("Top K", 1, 32, int(st.session_state.get("map_top_k") or 8), 1)
+
+    settings_cols = st.columns([1, 1, 1, 1])
+    with settings_cols[0]:
+        st.session_state.map_background_opacity = st.slider("Background", 0.0, 1.0, float(st.session_state.map_background_opacity), 0.05)
+    with settings_cols[1]:
+        st.session_state.map_edge_threshold = st.slider("Edge threshold", 0.0, 1.0, float(st.session_state.map_edge_threshold), 0.05)
+    with settings_cols[2]:
+        st.session_state.map_show_aggregate_heatmap = st.toggle("Aggregate heatmap", value=bool(st.session_state.map_show_aggregate_heatmap))
+    with settings_cols[3]:
+        st.session_state.map_show_secondary_branches = st.toggle("Secondary branches", value=bool(st.session_state.map_show_secondary_branches))
+
+    ui.title_anchor("map_data_status", "Map Data Status")
+    st.subheader("Map Data")
+    nav_cols = st.columns([1, 2.2, 1])
+    with nav_cols[0]:
+        if st.button("← Previous Batch", type="primary", width="stretch", disabled=not bool(nav["can_previous"])):
+            move_map_batch_history(st.session_state, -1)
+            st.rerun()
+    with nav_cols[1]:
+        batch_label = f"Batch {nav['index'] + 1} / {nav['total']}" if nav["total"] else "Batch 0 / 0"
+        st.markdown(
+            f"**{batch_label}**  \n"
+            f"`{nav['timestamp']}` | run `{nav['short_run_id']}` | {nav['prompt_count_label']}  \n"
+            f"{nav['first_prompt_excerpt']}"
+        )
+    with nav_cols[2]:
+        if st.button("Next Batch →", type="primary", width="stretch", disabled=not bool(nav["can_next"])):
+            move_map_batch_history(st.session_state, 1)
+            st.rerun()
+
+    artifact_summary = artifact.get("summary", {}) if isinstance(artifact.get("summary"), dict) else {}
+    st.caption(
+        " | ".join([
+            f"run {artifact.get('run_id', 'latest')}",
+            f"trace rows: {artifact_summary.get('trace_row_count', 0)}",
+            f"unavailable: {artifact_summary.get('trace_unavailable_count', 0)}",
+            f"trace supported: {'yes' if artifact_summary.get('trace_supported', False) else 'no'}",
+        ])
+    )
+    map_payload_kwargs = {
+        "local_model_context": local_context,
+        "backend_info": local_glass_info,
+        "ui_selected_model_path": st.session_state.llama_model_path,
+        "ui_selected_model_name": active_model_label(),
+        "backend_process_model_path": managed_backend_process_model_path(st.session_state.llama_server_bin),
+        "active_model_fingerprint": st.session_state.get("activeModelFingerprint", ""),
+        "visualization_mode": None if st.session_state.map_visualization_mode == "auto" else st.session_state.map_visualization_mode,
+        "selected_prompt": st.session_state.map_selected_prompt,
+        "selected_token": int(st.session_state.map_selected_token) if st.session_state.map_selected_token is not None else None,
+        "token_selection_mode": st.session_state.map_token_selection_mode,
+        "selected_batch": st.session_state.map_selected_batch,
+        "selected_group": st.session_state.get("map_annotation_selected_group") or None,
+        "top_k": int(st.session_state.map_top_k),
+        "background_opacity": float(st.session_state.map_background_opacity),
+        "edge_threshold": float(st.session_state.map_edge_threshold),
+        "show_aggregate_heatmap": bool(st.session_state.map_show_aggregate_heatmap),
+        "show_secondary_branches": bool(st.session_state.map_show_secondary_branches),
+    }
+    payload = build_activation_map_payload(selected_map_artifact, summary, **map_payload_kwargs)
+    diagnostics = payload.get("diagnostics", {}) if isinstance(payload.get("diagnostics"), dict) else {}
+    data_mode = str(payload.get("dataMode") or "unknown")
+    st.caption(
+        " | ".join([
+            f"mode {format_mode_label(str(payload.get('visualizationMode') or 'auto'))}",
+            f"data {data_mode}",
+            f"layers {diagnostics.get('renderLayerCount', 0)}",
+            f"vectors {'yes' if diagnostics.get('vectorsPresent') else 'no'}",
+        ])
+    )
+    if int(artifact_summary.get("trace_row_count", 0) or 0) == 0 or int(artifact_summary.get("trace_unavailable_count", 0) or 0) > 0:
+        st.warning("Activation map unavailable or partial: no activation summaries were captured for at least part of this run.")
+    for warning in diagnostics.get("warnings", []) or []:
+        st.warning(str(warning))
+    if diagnostics.get("layerMismatchWarning"):
+        st.warning(str(diagnostics["layerMismatchWarning"]))
+    map_tab, comparer_tab = st.tabs(["Map", "Comparer"])
+    with map_tab:
+        map_selection = render_activation_map(payload, key=f"activation_map_{artifact.get('run_id', 'latest')}", height=1920)
+        handle_map_component_selection(map_selection, payload.get("nodeGroups") if isinstance(payload.get("nodeGroups"), list) else [])
+        render_node_annotation_inspector(payload, artifact)
+
+        path_df = activation_path_df(artifact)
+        with st.expander("Tables and diagnostics", expanded=False):
+            available = path_df[path_df["trace_available"] != False] if not path_df.empty else pd.DataFrame()
+            if available.empty:
+                ui.empty_state("Activation map unavailable", "No activation summaries were captured for this run.")
+            else:
+                group = st.segmented_control("Aggregate", ["prompt", "label", "all"], default="label")
+                heat_df = batch_heatmap_df(artifact, group_by=group)
+                plot_if_present(label_activation_heatmap(heat_df) if group == "label" else batch_activation_heatmap(heat_df), key_hint="map_heat")
+                plot_if_present(dim_frequency_fig(dimension_frequency_df(artifact)), key_hint="dims")
+    with comparer_tab:
+        if len(prompt_options) < 2:
+            ui.empty_state("Comparer unavailable", "Run a batch with at least two prompts to compare prompt activations.")
+        else:
+            compare_choices = [str(item) for item in prompt_options]
+            compare_a_default = st.session_state.get("map_compare_prompt_a") if st.session_state.get("map_compare_prompt_a") in compare_choices else compare_choices[0]
+            compare_cols = st.columns([1, 1, 1, 1])
+            with compare_cols[0]:
+                compare_prompt_a = st.selectbox(
+                    "Prompt A",
+                    compare_choices,
+                    index=compare_choices.index(compare_a_default),
+                    key="map_compare_prompt_a_widget",
                 )
-            with map_cols[1]:
-                prompt_choices = ["auto"] + [str(item) for item in prompt_options]
-                current_prompt = "auto" if st.session_state.get("map_selected_prompt") is None else str(st.session_state.map_selected_prompt)
-                selected_prompt_text = st.selectbox(
-                    "Prompt",
-                    prompt_choices,
-                    index=prompt_choices.index(current_prompt) if current_prompt in prompt_choices else 0,
-                    key="map_selected_prompt_choice",
+            st.session_state.map_compare_prompt_a = compare_prompt_a
+            compare_b_choices = [item for item in compare_choices if item != compare_prompt_a]
+            compare_b_default = st.session_state.get("map_compare_prompt_b") if st.session_state.get("map_compare_prompt_b") in compare_b_choices else compare_b_choices[0]
+            if compare_b_default not in compare_b_choices:
+                compare_b_default = compare_b_choices[0]
+            with compare_cols[1]:
+                compare_prompt_b = st.selectbox(
+                    "Prompt B",
+                    compare_b_choices,
+                    index=compare_b_choices.index(compare_b_default),
+                    key="map_compare_prompt_b_widget",
                 )
-                st.session_state.map_selected_prompt = None if selected_prompt_text == "auto" else selected_prompt_text
-            with map_cols[2]:
-                batch_choices = ["auto"] + batch_options
-                current_batch = st.session_state.get("map_selected_batch") or "auto"
-                st.session_state.map_selected_batch = st.selectbox(
-                    "Batch",
-                    batch_choices,
-                    index=batch_choices.index(current_batch) if current_batch in batch_choices else 0,
+            st.session_state.map_compare_prompt_b = compare_prompt_b
+            with compare_cols[2]:
+                st.caption("Same batch artifact only. Cross-batch comparison is intentionally out of scope for this view.")
+            with compare_cols[3]:
+                compare_activation_threshold = st.slider(
+                    "Neuron threshold",
+                    0.0,
+                    1.0,
+                    float(st.session_state.get("map_compare_activation_threshold", 0.20)),
+                    0.01,
+                    key="map_compare_activation_threshold",
+                    help="Normalized activation threshold for red and purple unique-neuron markers. Common neurons are hidden unless they are on the main path or meet this threshold.",
                 )
-                if st.session_state.map_selected_batch == "auto":
-                    st.session_state.map_selected_batch = None
-            with map_cols[3]:
-                token_choices = ["auto"] + [str(item) for item in token_options]
-                current_token = "auto" if st.session_state.get("map_selected_token") is None else str(st.session_state.map_selected_token)
-                selected_token_text = st.selectbox(
-                    "Token",
-                    token_choices,
-                    index=token_choices.index(current_token) if current_token in token_choices else 0,
-                )
-                st.session_state.map_selected_token = None if selected_token_text == "auto" else int(selected_token_text)
-            with map_cols[4]:
-                st.session_state.map_top_k = st.slider("Top K", 1, 32, int(st.session_state.get("map_top_k") or 8), 1)
-            settings_cols = st.columns([1, 1, 1, 1])
-            with settings_cols[0]:
-                st.session_state.map_background_opacity = st.slider("Background", 0.0, 1.0, float(st.session_state.map_background_opacity), 0.05)
-            with settings_cols[1]:
-                st.session_state.map_edge_threshold = st.slider("Edge threshold", 0.0, 1.0, float(st.session_state.map_edge_threshold), 0.05)
-            with settings_cols[2]:
-                st.session_state.map_show_aggregate_heatmap = st.toggle("Aggregate heatmap", value=bool(st.session_state.map_show_aggregate_heatmap))
-            with settings_cols[3]:
-                st.session_state.map_show_secondary_branches = st.toggle("Secondary branches", value=bool(st.session_state.map_show_secondary_branches))
-            _tab_state("Map").update({
-                "visualization_mode": st.session_state.map_visualization_mode,
-                "selected_prompt": st.session_state.map_selected_prompt,
-                "selected_batch": st.session_state.map_selected_batch,
-                "selected_token": st.session_state.map_selected_token,
-                "top_k": st.session_state.map_top_k,
-                "background_opacity": st.session_state.map_background_opacity,
-                "edge_threshold": st.session_state.map_edge_threshold,
-                "show_aggregate_heatmap": st.session_state.map_show_aggregate_heatmap,
-                "show_secondary_branches": st.session_state.map_show_secondary_branches,
-                "annotation_selected_group": st.session_state.map_annotation_selected_group,
-                "steering_selected_target": st.session_state.get("map_steering_selected_target"),
-            })
-            artifact_summary = artifact.get("summary", {}) if isinstance(artifact.get("summary"), dict) else {}
+            compare_payload_kwargs = {
+                **map_payload_kwargs,
+                "visualization_mode": "compare_prompts",
+                "selected_prompt": compare_prompt_a,
+                "compare_prompt": compare_prompt_b,
+                "compare_activation_threshold": compare_activation_threshold,
+                "selected_batch": None,
+                "selected_group": None,
+                "show_aggregate_heatmap": False,
+            }
+            compare_payload = build_activation_map_payload(selected_map_artifact, summary, **compare_payload_kwargs)
+            compare_data = compare_payload.get("comparePrompts") if isinstance(compare_payload.get("comparePrompts"), dict) else {}
+            if compare_data.get("unavailableReason"):
+                st.warning(str(compare_data["unavailableReason"]))
+            counts = compare_data.get("counts") if isinstance(compare_data.get("counts"), dict) else {}
             st.caption(
                 " | ".join([
-                    f"run {artifact.get('run_id', 'latest')}",
-                    f"trace rows {artifact_summary.get('trace_row_count', 0)}",
-                    f"unavailable {artifact_summary.get('trace_unavailable_count', 0)}",
-                    f"trace supported {artifact_summary.get('trace_supported', False)}",
+                    f"Prompt A {compare_prompt_a}",
+                    f"Prompt B {compare_prompt_b}",
+                    f"A-only {counts.get('uniqueToA', 0)}",
+                    f"B-only {counts.get('uniqueToB', 0)}",
+                    f"minor A {counts.get('minorUniqueToA', 0)}",
+                    f"minor B {counts.get('minorUniqueToB', 0)}",
+                    f"overlap {counts.get('overlap', 0)}",
                 ])
             )
-            payload = build_activation_map_payload(
-                artifact,
-                summary,
-                local_model_context=local_context,
-                backend_info=local_glass_info,
-                ui_selected_model_path=st.session_state.llama_model_path,
-                ui_selected_model_name=active_model_label(),
-                backend_process_model_path=managed_backend_process_model_path(),
-                active_model_fingerprint=st.session_state.get("activeModelFingerprint", ""),
-                visualization_mode=None if st.session_state.map_visualization_mode == "auto" else st.session_state.map_visualization_mode,
-                selected_prompt=st.session_state.map_selected_prompt,
-                selected_token=int(st.session_state.map_selected_token) if st.session_state.map_selected_token is not None else None,
-                selected_batch=st.session_state.map_selected_batch,
-                top_k=int(st.session_state.map_top_k),
-                background_opacity=float(st.session_state.map_background_opacity),
-                edge_threshold=float(st.session_state.map_edge_threshold),
-                show_aggregate_heatmap=bool(st.session_state.map_show_aggregate_heatmap),
-                show_secondary_branches=bool(st.session_state.map_show_secondary_branches),
-            )
-            patch_comparison = st.session_state.get("last_activation_patch_comparison")
-            if isinstance(patch_comparison, dict) and patch_comparison.get("recipe"):
-                payload["activationPatch"] = patch_comparison["recipe"]
-                payload["patchComparison"] = {
-                    "baselineRunId": patch_comparison.get("baseline_run_id"),
-                    "patchedRunId": patch_comparison.get("patched_run_id"),
-                    "changed": patch_comparison.get("changed"),
-                    "lengthDelta": patch_comparison.get("length_delta"),
-                    "error": patch_comparison.get("error"),
-                }
-            render_activation_map(payload, key=f"activation_map_{artifact.get('run_id', 'latest')}", height=1840)
-            render_node_annotation_inspector(payload)
-            _tab_state("Map")["annotation_selected_group"] = st.session_state.map_annotation_selected_group
-            scores_df = score_run_artifact(artifact, profile=get_behavior_profile(st.session_state.behavior_profile))
-            path_df = activation_path_df(artifact)
-            with st.expander("Tables and diagnostics", expanded=False):
-                if not scores_df.empty:
-                    st.dataframe(scores_df, width="stretch", height=180)
-                available = path_df[path_df["trace_available"] != False] if not path_df.empty else pd.DataFrame()
-                if available.empty:
-                    ui.empty_state("Activation map unavailable", "No activation summaries were captured for this run.")
-                else:
-                    group = st.segmented_control("Aggregate", ["prompt", "label", "all"], default="label")
-                    heat_df = batch_heatmap_df(artifact, group_by=group)
-                    plot_if_present(label_activation_heatmap(heat_df) if group == "label" else batch_activation_heatmap(heat_df), key_hint="map_heat")
-                    labels = sorted(available["label"].dropna().astype(str).unique().tolist())
-                    if len(labels) >= 2:
-                        c1, c2 = st.columns(2)
-                        with c1:
-                            pos_label = st.selectbox("Positive label", labels)
-                        with c2:
-                            neg_label = st.selectbox("Negative label", labels, index=1 if len(labels) > 1 else 0)
-                        if pos_label != neg_label:
-                            ranked = rank_activation_paths(available, positive_label=pos_label, negative_label=neg_label)
-                            plot_if_present(path_rank_bar_fig(ranked), key_hint="ranked_paths")
-                            targets = recommended_steering_targets(ranked, limit=5)
-                            if targets:
-                                st.dataframe(pd.DataFrame(targets), width="stretch", hide_index=True)
-                    plot_if_present(dim_frequency_fig(dimension_frequency_df(artifact)), key_hint="dims")
+            compare_selection = render_activation_map(compare_payload, key=f"activation_compare_{artifact.get('run_id', 'latest')}_{compare_prompt_a}_{compare_prompt_b}", height=1920)
+            handle_map_component_selection(compare_selection, compare_payload.get("nodeGroups") if isinstance(compare_payload.get("nodeGroups"), list) else [])
 
-    with tabs["Steer"]:
-        render_tab_workspace_controls("Steer")
-        render_direct_activation_steering_panel(local_glass_info, steer_tooltips)
-        st.markdown("---")
-        render_activation_patch_panel(chat_backend, max_new_tokens, temperature, steer_tooltips)
 
-    with tabs["Timeline"]:
-        ui.section_header("Timeline", "Behavior scores and saved local run history.")
-        render_tab_workspace_controls("Timeline")
-        history = list(st.session_state.get("behavior_run_history", []))
-        score_runs = [item["scores"].assign(run_id=str(item.get("run_id") or "")) for item in history if isinstance(item.get("scores"), pd.DataFrame) and not item["scores"].empty]
-        timeline = behavior_timeline_df(score_runs)
-        if timeline.empty:
-            ui.empty_state("No behavior timeline yet", "Complete local runs to score behavior over time.")
+def render_reports_section() -> None:
+    ui.section_header("Reports", "Automatic local Markdown reports for recent runs.")
+    report_rows = latest_reports(limit=25)
+    latest_path = st.session_state.get("last_report_path") or (report_rows[0]["path"] if report_rows else "")
+    st.subheader("Latest automatic report")
+    if latest_path and Path(latest_path).exists():
+        st.markdown(Path(latest_path).read_text(encoding="utf-8"))
+        artifact_path = Path(latest_path).parent / "artifact.json"
+        st.caption(f"Report path: {report_path_for_artifact(artifact_path)}")
+    else:
+        ui.empty_state("No reports yet", "Run a prompt or batch to create the first automatic report.")
+    st.subheader("Recent local reports")
+    if report_rows:
+        st.dataframe(pd.DataFrame(report_rows), width="stretch", hide_index=True)
+    else:
+        st.caption("No report files under data/experiments.")
+
+
+def _router_model_items(status) -> list[dict[str, Any]]:
+    if status is None:
+        return []
+    items = getattr(status, "model_items", None) or []
+    if items:
+        return _usable_router_model_items(items)
+    return _usable_router_model_items([{"id": model} for model in getattr(status, "models", []) or [] if model])
+
+
+def _router_model_id(item: dict[str, Any]) -> str:
+    return str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+
+
+def _router_model_is_placeholder(model_id: str) -> bool:
+    return model_id.strip().lower() in {"default", "local"}
+
+
+def _usable_router_model_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    usable = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        model_id = _router_model_id(item)
+        if model_id and not _router_model_is_placeholder(model_id):
+            usable.append(item)
+    return usable
+
+
+def cache_router_model_items(state, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    usable = _usable_router_model_items(items)
+    if usable:
+        state["router_model_items"] = usable
+    return usable
+
+
+def cached_router_model_items(state) -> list[dict[str, Any]]:
+    return _usable_router_model_items(state.get("router_model_items") or [])
+
+
+def _router_model_status(item: dict[str, Any]) -> str:
+    status = item.get("status")
+    if isinstance(status, dict):
+        return str(status.get("value") or "").strip()
+    return str(status or "").strip()
+
+
+def _router_model_label(item: dict[str, Any]) -> str:
+    model_id = _router_model_id(item)
+    status = _router_model_status(item)
+    return f"{model_id} ({status})" if status else model_id
+
+
+def _backend_info_model_path(info: dict | None) -> str:
+    if not isinstance(info, dict):
+        return ""
+    model = info.get("model") if isinstance(info.get("model"), dict) else {}
+    for source in (model, info):
+        for key in ("path", "model_path", "modelPath"):
+            value = source.get(key)
+            if value:
+                return str(value)
+    return ""
+
+
+def render_settings_expander(local_context: dict) -> None:
+    with st.expander("Settings", expanded=False):
+        ui.section_header("Settings", "Local model, server, and default view configuration.")
+        if st.session_state.get("settings_status"):
+            st.info(st.session_state.settings_status)
+        st.session_state.llama_url = st.text_input("Server URL", value=st.session_state.llama_url)
+        status_model_items = _router_model_items(st.session_state.llama_status)
+        if status_model_items:
+            cache_router_model_items(st.session_state, status_model_items)
+        model_items = status_model_items or cached_router_model_items(st.session_state)
+        if model_items:
+            labels = {_router_model_id(item): _router_model_label(item) for item in model_items}
+            option_ids = list(labels)
+            current_alias = str(st.session_state.get("llama_model_alias") or "").strip()
+            current_index = option_ids.index(current_alias) if current_alias in option_ids else 0
+            selected_model_alias = st.selectbox("Model", option_ids, index=current_index, format_func=lambda value: labels.get(value, value))
+            if selected_model_alias != current_alias:
+                try:
+                    with st.spinner("Loading model metadata..."):
+                        selected_info = get_glass_info(st.session_state.llama_url, model_alias=selected_model_alias, timeout=300.0)
+                        next_model_path = _backend_info_model_path(selected_info)
+                        st.session_state.llama_model_alias = selected_model_alias
+                        st.session_state.llama_model_path = next_model_path
+                        st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=selected_model_alias, timeout=10.0)
+                        cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
+                        invalidate_model_dependent_state(st.session_state, next_model_path, selected_model_alias)
+                    st.session_state.settings_status = "Model changed. Cached backend info and trace artifacts were cleared."
+                    st.rerun()
+                except Exception as exc:
+                    st.session_state.settings_status = f"Model selection failed: {exc}"
+                    st.rerun()
+            if st.session_state.get("llama_model_path"):
+                st.caption(f"GGUF path: {st.session_state.llama_model_path}")
         else:
-            plot_if_present(behavior_score_timeline_fig(timeline), key_hint="behavior_timeline")
-            run_ids = timeline.sort_values("run_order")["run_id"].dropna().astype(str).unique().tolist()
-            if len(run_ids) >= 2:
-                c1, c2 = st.columns(2)
-                with c1:
-                    baseline = st.selectbox("Baseline run", run_ids)
-                with c2:
-                    comparison = st.selectbox("Comparison run", run_ids, index=len(run_ids) - 1)
-                if baseline != comparison:
-                    plot_if_present(behavior_delta_bar_fig(timeline, baseline_run_id=baseline, comparison_run_id=comparison), key_hint="behavior_delta")
-            st.dataframe(timeline, width="stretch", height=180, hide_index=True)
-        st.markdown("---")
-        st.dataframe(pd.DataFrame(list_experiments()), width="stretch", height=220)
-        st.dataframe(pd.DataFrame(recent_runs()), width="stretch", height=220)
-
-    with tabs["Model"]:
-        ui.section_header("Model", "Local GGUF metadata and server capability checks.")
-        render_tab_workspace_controls("Model")
-        if st.button("Check servers", type="primary"):
-            st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=st.session_state.llama_model_alias)
-            st.session_state.llama_glass_status = check_server(st.session_state.llama_glass_url, model_alias=st.session_state.llama_model_alias)
-        ui.property_list(local_context["property_rows"])
+            st.caption("Refresh models to load router model choices.")
+        st.session_state.llama_server_bin = st.text_input(
+            "Saved llama-server binary path",
+            value=st.session_state.llama_server_bin,
+            help="Saved for launcher configuration. Changing this field does not restart the currently running backend.",
+        )
+        if st.button("Refresh models", key="settings_check_server", width="stretch"):
+            check_configured_server()
+            st.rerun()
+        render_server_status_panel()
+        ui.property_list(display_property_rows(local_context["property_rows"]))
         for err in local_context["errors"]:
-            st.warning(err)
+            st.warning(f"{err}. Update the GGUF model path in Settings.")
         tensors = local_context.get("tensors_df", pd.DataFrame())
+        st.subheader(f"Tensor index: {len(tensors)} GGUF tensor entries" if not tensors.empty else "Tensor index")
         plot_if_present(gguf_tensor_shape_scatter_fig(tensors), key_hint="tensor_shape")
         if not tensors.empty:
-            st.dataframe(tensors, width="stretch", height=260)
+            st.dataframe(tensors, width="stretch", height=220)
+        else:
+            ui.empty_state("No tensor index", "Update the GGUF model path in Settings or choose a readable GGUF file.")
 
-    with tabs["Settings"]:
-        ui.section_header("Settings", "Local llama.cpp paths and URLs.")
-        render_tab_workspace_controls("Settings")
-        render_global_workspace_controls()
-        next_model_alias = st.text_input("Model alias", value=st.session_state.llama_model_alias).strip()
-        next_model_path = st.text_input("GGUF model path", value=st.session_state.llama_model_path)
-        if next_model_alias != st.session_state.llama_model_alias or next_model_path != st.session_state.llama_model_path:
-            st.session_state.llama_model_alias = next_model_alias
-            st.session_state.llama_model_path = next_model_path
-            invalidate_model_dependent_state(st.session_state, next_model_path, next_model_alias)
-            st.warning("Model selection changed. Cached backend info and trace artifacts were cleared; restart llama.cpp with this GGUF before tracing.")
-            st.rerun()
-        st.session_state.llama_url = st.text_input("Normal server URL", value=st.session_state.llama_url)
-        st.session_state.llama_glass_url = st.text_input("Glass server URL", value=st.session_state.llama_glass_url)
-        st.session_state.llama_server_bin = st.text_input("llama-server binary", value=st.session_state.llama_server_bin)
+
+def run_app() -> None:
+    init_state()
+    invalidate_model_dependent_state(st.session_state, st.session_state.get("llama_model_path", ""), st.session_state.get("llama_model_alias", ""))
+    active_backend = normalize_chat_backend(CHAT_BACKEND_LOCAL)
+    local_context = local_gguf_context(st.session_state.get("llama_model_path", ""), st.session_state.get("llama_model_alias", ""), active_backend)
+    summary = local_summary(local_context)
+    steer_tooltips = ensure_tooltips("steer", STEER_CONTROL_METADATA)
+
+    local_glass_info = st.session_state.llama_status.glass_info if st.session_state.llama_status else {}
+    local_steering_supported = direct_activation_steering_supported(local_glass_info)
+    include_trace_vectors = trace_vectors_supported(local_glass_info)
+    trace_active = st.session_state.get("local_dashboard_trace") is not None
+
+    ui.hud(
+        title="Operation Glass Skull",
+        subtitle="Command Deck for local llama.cpp runs, activation maps, direct steering, and reports.",
+        stats=local_context["hud_stats"],
+        pills_html="".join([
+            ui.pill(f"Model: {active_model_label()}", ui.GREEN),
+            ui.pill(f"Server: {st.session_state.llama_url}", ui.TEAL),
+            ui.pill("Tracing active" if trace_active else "Trace idle", ui.AMBER if trace_active else ui.SLATE, pulse=trace_active),
+            ui.pill(server_status_label("Server", st.session_state.llama_status), ui.server_status_color(st.session_state.llama_status)),
+        ]),
+    )
+    ui.render_scroll_nav()
+    ui.title_anchor("command_deck", "Command Deck")
+    st.markdown('<div class="gs-command-deck">Command Deck</div>', unsafe_allow_html=True)
+    render_run_section(active_backend, summary, local_glass_info, local_steering_supported, include_trace_vectors)
+    render_tokenization_panel(active_backend)
+    try:
+        render_map_section(summary, local_context, local_glass_info)
+    except Exception as exc:
+        st.warning(f"Activation map failed to render: {exc}")
+        log_send_event("map_render_failed", run_id=st.session_state.get("active_run_id"), prompt_count=0, backend_url=st.session_state.get("llama_url"), success=False, exception=str(exc), traceback=traceback.format_exc())
+    model_meta = build_model_meta(summary, local_context, active_backend)
+    render_direct_activation_steering_panel(local_glass_info, model_meta, steer_tooltips)
+    render_reports_section()
+    render_settings_expander(local_context)
 
 
 run_app()

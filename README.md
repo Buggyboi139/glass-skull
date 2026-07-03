@@ -7,7 +7,7 @@ The app is intentionally local-only:
 - chat goes to a local llama.cpp server
 - model metadata comes from the configured GGUF file
 - trace data comes from `/glass-skull/trace` when the managed llama.cpp patch is present
-- direct activation steering targets Activation Map node IDs when the connected server advertises support
+- direct activation steering is always attached to local requests; an empty target set is a no-op
 - run artifacts, chats, logs, and workspace data stay under `data/`
 
 ## Quick Start
@@ -70,14 +70,14 @@ The app settings default to this managed server path. External local builds can 
 
 ## App Workflow
 
-1. Configure the GGUF path, model alias, and llama.cpp URLs in `Settings`.
-2. Use `Model` to inspect GGUF metadata and check the normal and Glass servers.
+1. Configure the GGUF path, model alias, and llama.cpp server URL in `Settings`.
+2. Use `Settings` to inspect GGUF metadata and check the local server.
 3. Send a prompt in `Run`.
 4. If the local server exposes `/glass-skull/trace`, Glass Skull stores prompt tokens and layer input summaries.
 5. The app generates a run artifact containing prompt, output, trace rows, behavior scores, and diagnostics.
 6. `Map` renders the activation canvas and supporting tables.
-7. `Steer` validates direct activation node targets such as `L36-N175` and shows backend support status.
-8. `Timeline` compares behavior scores across local runs.
+7. `Steer` validates optional direct activation node targets such as `L36-N175`; no selected nodes means no steering delta.
+8. `Reports` lists saved run reports.
 
 ## Data Layout
 

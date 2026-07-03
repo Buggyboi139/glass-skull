@@ -15,5 +15,8 @@ MANAGED_LLAMA_BUILD_DIR = Path(
 ).expanduser()
 
 DEFAULT_LLAMA_SERVER = Path(
-    os.environ.get("GLASS_SKULL_LLAMA_SERVER", MANAGED_LLAMA_BUILD_DIR / "bin" / "llama-server")
+    os.environ.get(
+        "GLASS_SKULL_LLAMA_SERVER",
+        os.environ.get("LLAMA_SERVER_BIN", MANAGED_LLAMA_BUILD_DIR / "bin" / "llama-server"),
+    )
 ).expanduser()

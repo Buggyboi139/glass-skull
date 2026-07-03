@@ -11,6 +11,7 @@ from .config import ACTIVATION_PATCH_RECIPE_DIR, DATA_DIR
 
 
 EXPERIMENT_DIR = DATA_DIR / "experiments"
+METADATA_FALLBACK_MAX_BYTES = 5 * 1024 * 1024
 
 
 def safe_slug(name: str) -> str:
@@ -121,18 +122,28 @@ def latest_run_artifacts(limit: int = 25) -> list[dict[str, Any]]:
         artifact_path = path / "artifact.json"
         if not artifact_path.exists():
             continue
+        summary_path = path / "summary.json"
         try:
-            artifact = load_run_artifact(artifact_path)
+            summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
+            if not summary and artifact_path.stat().st_size <= METADATA_FALLBACK_MAX_BYTES:
+                artifact = load_run_artifact(artifact_path)
+                summary = {
+                    "run_id": artifact.get("run_id", ""),
+                    "mode": artifact.get("mode", ""),
+                    "backend": artifact.get("backend", ""),
+                    "model": artifact.get("model", ""),
+                    "created_at": artifact.get("created_at", ""),
+                }
             rows.append({
                 "name": path.name,
                 "path": str(path),
-                "artifact_path": str(artifact_path),
-                "run_id": artifact.get("run_id"),
-                "mode": artifact.get("mode"),
-                "backend": artifact.get("backend"),
-                "model": artifact.get("model"),
-                "created_at": artifact.get("created_at"),
-                "summary": artifact.get("summary", {}),
+                "artifact_path": str(summary.get("artifact_path") or artifact_path),
+                "run_id": summary.get("run_id", ""),
+                "mode": summary.get("mode", ""),
+                "backend": summary.get("backend") or summary.get("chat_backend") or "",
+                "model": summary.get("model", ""),
+                "created_at": summary.get("created_at", ""),
+                "summary": summary,
             })
         except Exception as exc:
             rows.append({"name": path.name, "path": str(path), "error": str(exc)})

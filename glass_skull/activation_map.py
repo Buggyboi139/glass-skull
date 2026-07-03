@@ -32,6 +32,31 @@ PROMPT_PATH_PALETTE = (
 PROMPT_LEGEND_LIMIT = 10
 PROMPT_REUSE_OPACITIES = (1.0, 0.82, 0.68, 0.56)
 PROMPT_REUSE_DASHES = ([], [12, 6], [4, 5], [14, 4, 4, 4])
+COMPARE_UNIQUE_A_COLOR = "#FF4D5E"
+COMPARE_UNIQUE_A_RGB = [255, 77, 94]
+COMPARE_UNIQUE_B_COLOR = "#A855F7"
+COMPARE_UNIQUE_B_RGB = [168, 85, 247]
+COMPARE_OVERLAP_COLOR = "#72F2B6"
+COMPARE_OVERLAP_RGB = [114, 242, 182]
+COMPARE_MINOR_NORMALIZED_THRESHOLD = 0.10
+COMPARE_DEFAULT_NORMALIZED_THRESHOLD = 0.20
+BOX2_ARRANGEMENT_MODES = (
+    "position_order",
+    "activation_desc",
+    "activation_asc",
+    "cluster_id",
+    "node_range",
+    "annotated_first",
+)
+BOX2_ARRANGEMENT_LABELS = {
+    "position_order": "Position order",
+    "activation_desc": "Activation desc",
+    "activation_asc": "Activation asc",
+    "cluster_id": "Cluster ID",
+    "node_range": "Node range",
+    "annotated_first": "Annotated first",
+}
+PROMPT_LEVEL_HITS_AGGREGATED_REASON = "Prompt-level hits unavailable because this trace is aggregated."
 
 
 @dataclass
@@ -58,6 +83,7 @@ class ActivationNode:
     source_row_index: int | None = None
     vector: list[float] | None = None
     real: bool = True
+    trace_source: str = ""
 
 
 @dataclass
@@ -100,6 +126,7 @@ class ActivationMap:
     selected_prompt_id: Any
     selected_batch_id: str | None
     selected_token_id: int | None
+    token_selection_mode: str
     paths: list[ActivationPath]
     heatmap: list[dict[str, Any]]
     diagnostics: dict[str, Any]
@@ -805,6 +832,34 @@ def _data_mode(rows: list[dict[str, Any]]) -> str:
     return "scalar_layer_summary"
 
 
+def _confidence_label(mode: str, confidence: float) -> str:
+    if mode == "real_vectors" or confidence >= 0.85:
+        return "high"
+    if mode == "top_dims_approx":
+        return "approximate"
+    if confidence > 0:
+        return "low"
+    return "unavailable"
+
+
+def _ordered_source_fields(fields: list[str]) -> list[str]:
+    priority = ["vector", "top_dims", "nodes", "activation_norm", "member_count"]
+    unique = []
+    for field_name in [*priority, *fields]:
+        if field_name in fields and field_name not in unique:
+            unique.append(field_name)
+    return unique
+
+
+def _trace_sources(rows: list[dict[str, Any]]) -> list[str]:
+    sources: list[str] = []
+    for row in rows:
+        source = str(row.get("trace_source") or "").strip()
+        if source and source not in sources:
+            sources.append(source)
+    return sources
+
+
 def _normalise_nodes(nodes: list[ActivationNode]) -> None:
     peak = max((node.activation for node in nodes), default=0.0)
     for node in nodes:
@@ -858,6 +913,7 @@ def _node_from_dimension(
         source_row_index=_int_or_none(row.get("_source_row_index")),
         vector=vector,
         real=mode == "real_vectors",
+        trace_source=str(row.get("trace_source") or ""),
     )
 
 
@@ -927,7 +983,7 @@ def _aggregate_nodes(rows: list[dict[str, Any]], data_mode: str, hidden_size: in
     for node in nodes:
         key = (node.layer, node.node_id)
         observation_rows = sorted(observations.get(key, []), key=lambda item: item.activation, reverse=True)
-        node.source_fields = sorted(set(node.source_fields + ["member_count"]))
+        node.source_fields = _ordered_source_fields([*node.source_fields, "member_count"])
         node.prompt_label = f"{len(members.get(key, set()))} observations"
         node.prompt_preview_list = [_prompt_preview(text) for text in prompts.get(key, {}).values() if _prompt_preview(text)]
         if len(node.prompt_preview_list) == 1:
@@ -947,6 +1003,9 @@ def _aggregate_nodes(rows: list[dict[str, Any]], data_mode: str, hidden_size: in
                 "layerId": f"L{item.layer}",
                 "nodeId": item.node_id,
                 "clusterId": item.cluster_id,
+                "traceSource": item.trace_source,
+                "dataMode": item.mode,
+                "confidenceLabel": _confidence_label(item.mode, item.confidence),
             }
             for item in observation_rows
         ]
@@ -1176,6 +1235,43 @@ def _filter_rows_for_renderer(
     return filtered
 
 
+def _normalise_token_selection_mode(value: str | None, selected_token: int | None) -> str:
+    if selected_token is not None:
+        return "specific_token"
+    if value == "all_prompt_tokens":
+        return "all_prompt_tokens"
+    return "final_prompt_token"
+
+
+def _path_identity_key(path: ActivationPath) -> tuple[str, str, str]:
+    return (_string_id(path.batch_id), _string_id(path.prompt_id), _string_id(path.token_id))
+
+
+def _row_identity_key(row: dict[str, Any]) -> tuple[str, str, str]:
+    token_id = _int_or_none(row.get("token_index", row.get("token_id")))
+    return (_string_id(row.get("batch_id")), _string_id(row.get("prompt_id")), _string_id(token_id))
+
+
+def _final_token_paths_by_prompt(paths: list[ActivationPath]) -> list[ActivationPath]:
+    selected: dict[tuple[str, str], ActivationPath] = {}
+    for path in paths:
+        key = (_string_id(path.batch_id), _string_id(path.prompt_id))
+        current = selected.get(key)
+        if current is None:
+            selected[key] = path
+            continue
+        current_token = current.token_id if current.token_id is not None else -1
+        path_token = path.token_id if path.token_id is not None else -1
+        if path_token > current_token:
+            selected[key] = path
+    return [selected[key] for key in sorted(selected)]
+
+
+def _filter_rows_for_paths(rows: list[dict[str, Any]], paths: list[ActivationPath]) -> list[dict[str, Any]]:
+    wanted = {_path_identity_key(path) for path in paths}
+    return [row for row in rows if _row_identity_key(row) in wanted]
+
+
 def _path_completeness_warnings(paths: list[ActivationPath], last_layer: int) -> list[str]:
     warnings: list[str] = []
     incomplete: list[str] = []
@@ -1220,6 +1316,7 @@ def inspect_trace_artifact(artifact: dict, summary: dict | None = None, local_mo
         "rows": len(available),
         "rows_per_layer": _rows_per_layer(available),
         "fields_present": _fields_present(all_rows),
+        "trace_source": ", ".join(_trace_sources(available)),
         "vectors_present": any(_vector(row) for row in available),
         "include_vectors_response": any(row.get("include_vectors_response") is True for row in available) or any(_vector(row) for row in available),
         "vector_availability": "available" if any(_vector(row) for row in available) else "unavailable",
@@ -1261,6 +1358,7 @@ def build_activation_map(
     visualization_mode: str | None = None,
     selected_prompt: Any = None,
     selected_token: int | None = None,
+    token_selection_mode: str = "final_prompt_token",
     compare_prompt: Any = None,
     top_k: int = DEFAULT_TOP_K,
 ) -> ActivationMap:
@@ -1279,6 +1377,7 @@ def build_activation_map(
     prompt_count = _prompt_count(artifact, rows)
     batch_count = _batch_count(rows)
     mode = _default_visualization_mode(data_mode, prompt_count, visualization_mode)
+    resolved_token_selection_mode = _normalise_token_selection_mode(token_selection_mode, selected_token)
 
     warnings: list[str] = []
     if data_mode == "aggregated":
@@ -1296,20 +1395,14 @@ def build_activation_map(
     paths = _build_paths(rows, data_mode, hidden_size, top_k, render_bounds.layer_ids)
     if selected_prompt is not None and mode == "single_prompt":
         paths = [path for path in paths if _string_id(path.prompt_id) == _string_id(selected_prompt)]
-    if selected_token is not None and mode in {"single_prompt", "batch_overlay"}:
-        paths = [path for path in paths if path.token_id == selected_token]
-    elif mode == "batch_overlay" and paths:
-        token_ids = sorted({path.token_id for path in paths if path.token_id is not None})
-        if token_ids:
-            selected_token = token_ids[0]
-            paths = [path for path in paths if path.token_id == selected_token]
     if mode == "single_prompt" and paths:
         if selected_prompt is None:
             first_prompt = paths[0].prompt_id
             paths = [path for path in paths if _string_id(path.prompt_id) == _string_id(first_prompt)]
-        if selected_token is None:
-            first_token = paths[0].token_id
-            paths = [path for path in paths if path.token_id == first_token]
+    if selected_token is not None and mode in {"single_prompt", "batch_overlay"}:
+        paths = [path for path in paths if path.token_id == selected_token]
+    elif mode in {"single_prompt", "batch_overlay"} and paths and resolved_token_selection_mode == "final_prompt_token":
+        paths = _final_token_paths_by_prompt(paths)
     if mode in {"aggregate_heatmap", "compare_prompts"}:
         paths = []
 
@@ -1317,14 +1410,17 @@ def build_activation_map(
     warnings.extend(path_incomplete_warnings)
 
     selected_prompt_id = selected_prompt if selected_prompt is not None else (paths[0].prompt_id if paths else None)
-    selected_token_id = selected_token if selected_token is not None else (paths[0].token_id if paths else None)
+    selected_token_id = selected_token if resolved_token_selection_mode == "specific_token" else None
     selected_batch_id = paths[0].batch_id if paths else None
-    renderer_rows = _filter_rows_for_renderer(
-        rows,
-        mode=mode,
-        selected_prompt=selected_prompt_id,
-        selected_token=selected_token_id,
-    )
+    if mode in {"single_prompt", "batch_overlay"} and resolved_token_selection_mode == "final_prompt_token":
+        renderer_rows = _filter_rows_for_paths(rows, paths)
+    else:
+        renderer_rows = _filter_rows_for_renderer(
+            rows,
+            mode=mode,
+            selected_prompt=selected_prompt_id,
+            selected_token=selected_token_id,
+        )
     aggregate_nodes = _aggregate_nodes(renderer_rows, data_mode, hidden_size, top_k) if data_mode in {"real_vectors", "top_dims_approx"} else []
     heatmap_rows = rows if mode == "aggregate_heatmap" else renderer_rows
     heatmap = _build_heatmap(heatmap_rows, hidden_size)
@@ -1357,6 +1453,7 @@ def build_activation_map(
         "topK": top_k,
         "selectedPromptId": selected_prompt_id,
         "selectedTokenId": selected_token_id,
+        "tokenSelectionMode": resolved_token_selection_mode,
         "comparePromptId": compare_prompt,
         "modelMeta": model_meta,
         "renderLayerSource": render_bounds.source,
@@ -1390,6 +1487,7 @@ def build_activation_map(
         selected_prompt_id=selected_prompt_id,
         selected_batch_id=selected_batch_id,
         selected_token_id=selected_token_id,
+        token_selection_mode=resolved_token_selection_mode,
         paths=paths,
         heatmap=heatmap,
         diagnostics=diagnostics,
@@ -1495,7 +1593,10 @@ def _node_group_rows(nodes: list[ActivationNode], prompt_styles: dict[str, dict[
             "box2Radius": 2.8 + sqrt(max(0.0, min(1.0, node.normalized_activation))) * 7.4,
             "box2Opacity": 0.16 + max(0.0, min(1.0, node.normalized_activation)) * 0.72,
             "confidence": node.confidence,
+            "confidenceLabel": _confidence_label(node.mode, node.confidence),
             "sourceFields": node.source_fields,
+            "traceSource": node.trace_source,
+            "dataMode": node.mode,
             "approximationReason": "" if node.real else "top-k dimension node approximates a cluster because full vectors were unavailable",
             "visualizationMode": node.mode,
             "yPosition": node.y,
@@ -1512,6 +1613,291 @@ def _node_group_rows(nodes: list[ActivationNode], prompt_styles: dict[str, dict[
             **_style_for_prompt(prompt_styles, node.prompt_id),
         })
     return rows
+
+
+def _activation_sort_value(group: dict[str, Any]) -> float:
+    value = group.get("activationValue", group.get("activation"))
+    return _float_or_zero(value)
+
+
+def _node_id_sort_key(value: Any) -> tuple[int, int | str]:
+    text = _string_id(value)
+    if "-N" in text:
+        suffix = text.rsplit("-N", 1)[-1]
+        if suffix.lstrip("-").isdigit():
+            return (0, int(suffix))
+    if text.lstrip("-").isdigit():
+        return (0, int(text))
+    return (1, text)
+
+
+def _group_cluster_sort_key(group: dict[str, Any]) -> tuple[tuple[int, int | str], tuple[int, int | str]]:
+    cluster = group.get("clusterId")
+    return (_node_id_sort_key(cluster), _node_id_sort_key(group.get("nodeId") or group.get("groupId")))
+
+
+def _node_range_start(group: dict[str, Any]) -> int | None:
+    node_range = group.get("nodeRange") or group.get("node_range")
+    if isinstance(node_range, list) and node_range:
+        return _int_or_none(node_range[0])
+    if isinstance(node_range, tuple) and node_range:
+        return _int_or_none(node_range[0])
+    return None
+
+
+def _has_annotation(group: dict[str, Any]) -> bool:
+    tags = group.get("annotationTags")
+    note = str(group.get("annotationNote") or "").strip()
+    return bool((isinstance(tags, list) and tags) or note)
+
+
+def order_box2_groups(
+    node_groups: list[dict[str, Any]],
+    layer_id: str | None,
+    mode: str = "position_order",
+) -> list[dict[str, Any]]:
+    """Return Box 2 groups in the requested visual order without mutating payload order."""
+
+    selected_mode = mode if mode in BOX2_ARRANGEMENT_MODES else "position_order"
+    groups = [
+        group
+        for group in list(node_groups or [])
+        if layer_id is None or group.get("layerId") == layer_id
+    ]
+
+    def stable_key(group: dict[str, Any]) -> tuple[tuple[int, int | str], str]:
+        return (_node_id_sort_key(group.get("nodeId") or group.get("groupId")), _string_id(group.get("groupId")))
+
+    if selected_mode == "activation_desc":
+        return sorted(groups, key=lambda group: (-_activation_sort_value(group), *stable_key(group)))
+    if selected_mode == "activation_asc":
+        return sorted(groups, key=lambda group: (_activation_sort_value(group), *stable_key(group)))
+    if selected_mode == "cluster_id":
+        return sorted(groups, key=lambda group: (*_group_cluster_sort_key(group), *stable_key(group)))
+    if selected_mode == "node_range":
+        return sorted(
+            groups,
+            key=lambda group: (
+                _node_range_start(group) is None,
+                _node_range_start(group) if _node_range_start(group) is not None else 0,
+                *stable_key(group),
+            ),
+        )
+    if selected_mode == "annotated_first":
+        return sorted(groups, key=lambda group: (not _has_annotation(group), -_activation_sort_value(group), *stable_key(group)))
+    return sorted(
+        groups,
+        key=lambda group: (
+            _float_or_zero(group.get("yPosition", group.get("y", 0.5))),
+            *stable_key(group),
+        ),
+    )
+
+
+def build_box2_ordering(node_groups: list[dict[str, Any]]) -> dict[str, Any]:
+    layer_ids = sorted(
+        {str(group.get("layerId")) for group in node_groups if group.get("layerId")},
+        key=lambda value: _node_id_sort_key(value.replace("L", "")),
+    )
+    return {
+        "defaultMode": "position_order",
+        "modes": [
+            {"id": mode, "label": BOX2_ARRANGEMENT_LABELS[mode]}
+            for mode in BOX2_ARRANGEMENT_MODES
+        ],
+        "ordersByLayer": {
+            layer_id: {
+                mode: [group.get("groupId") for group in order_box2_groups(node_groups, layer_id, mode)]
+                for mode in BOX2_ARRANGEMENT_MODES
+            }
+            for layer_id in layer_ids
+        },
+    }
+
+
+def _batch_lookup(map_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        str(batch.get("batchId")): batch
+        for batch in map_data.get("batches", [])
+        if isinstance(batch, dict) and batch.get("batchId") is not None
+    }
+
+
+def _entry_token_id(entry: dict[str, Any]) -> int | None:
+    return _int_or_none(entry.get("tokenIndex", entry.get("tokenId", entry.get("token_id"))))
+
+
+def _matching_path(
+    map_data: dict[str, Any],
+    *,
+    group_id: Any,
+    prompt_id: Any,
+    batch_id: Any,
+    token_id: int | None,
+) -> dict[str, Any] | None:
+    for path in map_data.get("activationPaths", []):
+        if not isinstance(path, dict):
+            continue
+        if prompt_id is not None and _string_id(path.get("promptId")) != _string_id(prompt_id):
+            continue
+        if batch_id is not None and _string_id(path.get("batchId")) != _string_id(batch_id):
+            continue
+        if token_id is not None and _int_or_none(path.get("tokenIndex", path.get("tokenId"))) != token_id:
+            continue
+        points = path.get("points") if isinstance(path.get("points"), list) else []
+        if group_id and not any(_string_id(point.get("groupId") or point.get("nodeId")) == _string_id(group_id) for point in points if isinstance(point, dict)):
+            continue
+        return path
+    return None
+
+
+def get_prompt_hits_for_node(map_data: dict[str, Any], selected_node: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(selected_node, dict):
+        return []
+    diagnostics = map_data.get("diagnostics") if isinstance(map_data.get("diagnostics"), dict) else {}
+    run_id = diagnostics.get("runId") or map_data.get("runId") or ""
+    group_id = selected_node.get("groupId") or selected_node.get("nodeId")
+    node_id = selected_node.get("nodeId") or selected_node.get("groupId")
+    entries = selected_node.get("promptActivations") if isinstance(selected_node.get("promptActivations"), list) else []
+    if not entries:
+        has_identity = any(
+            selected_node.get(key) is not None
+            for key in ("promptId", "batchId", "tokenIndex", "tokenId", "promptText", "promptPreview")
+        )
+        entries = [selected_node] if has_identity else []
+    batches = _batch_lookup(map_data)
+    hits: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        prompt_id = entry.get("promptId", entry.get("prompt_id"))
+        batch_id = entry.get("batchId", entry.get("batch_id"))
+        token_id = _entry_token_id(entry)
+        prompt_text = str(entry.get("promptText") or entry.get("prompt_text") or selected_node.get("promptText") or "")
+        if prompt_id is None and batch_id is None and token_id is None and not prompt_text:
+            continue
+        path = _matching_path(map_data, group_id=group_id, prompt_id=prompt_id, batch_id=batch_id, token_id=token_id)
+        batch = batches.get(str(batch_id)) if batch_id is not None else None
+        activation = _float_or_zero(entry.get("activationValue", entry.get("activation", selected_node.get("activationValue", 0.0))))
+        normalized = _float_or_zero(entry.get("normalizedActivation", selected_node.get("normalizedActivation", 0.0)))
+        prompt_excerpt = _prompt_preview(entry.get("promptPreview") or prompt_text)
+        hits.append({
+            "run_id": run_id,
+            "prompt_id": prompt_id,
+            "batch_id": batch_id,
+            "token_id": token_id,
+            "token_text": str(entry.get("tokenText") or entry.get("token") or selected_node.get("token") or ""),
+            "prompt_text": prompt_text,
+            "prompt_excerpt": prompt_excerpt,
+            "output_token": str((path or {}).get("outputToken") or (batch or {}).get("outputToken") or ""),
+            "activation": activation,
+            "normalized_activation": normalized,
+            "layer": entry.get("layerId") or selected_node.get("layerId"),
+            "cluster_id": entry.get("clusterId", selected_node.get("clusterId")),
+            "node_id": entry.get("nodeId") or node_id,
+            "node_range": selected_node.get("nodeRange"),
+            "path_id": (path or {}).get("pathId"),
+        })
+    return sorted(
+        hits,
+        key=lambda hit: (
+            -_float_or_zero(hit.get("activation")),
+            _prompt_sort_key(hit.get("prompt_id")),
+            _entry_token_id({"tokenIndex": hit.get("token_id")}) if hit.get("token_id") is not None else -1,
+        ),
+    )
+
+
+def _activation_percentile(layer_groups: list[dict[str, Any]], activation: float) -> float | None:
+    values = sorted(_activation_sort_value(group) for group in layer_groups)
+    if not values:
+        return None
+    below_or_equal = sum(1 for value in values if value <= activation)
+    return round((below_or_equal / len(values)) * 100.0, 2)
+
+
+def _median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    midpoint = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[midpoint]
+    return (ordered[midpoint - 1] + ordered[midpoint]) / 2
+
+
+def build_selected_node_details(map_data: dict[str, Any], selected_node: dict[str, Any] | None = None) -> dict[str, Any]:
+    diagnostics = map_data.get("diagnostics") if isinstance(map_data.get("diagnostics"), dict) else {}
+    model_meta = map_data.get("modelMeta") if isinstance(map_data.get("modelMeta"), dict) else {}
+    selected = selected_node if isinstance(selected_node, dict) else diagnostics.get("selectedGroup")
+    if not isinstance(selected, dict):
+        selected = {}
+    layer_id = selected.get("layerId") or (diagnostics.get("selectedLayer") or {}).get("layerId")
+    node_groups = [group for group in map_data.get("nodeGroups", []) if isinstance(group, dict)]
+    layer_groups = [group for group in node_groups if group.get("layerId") == layer_id]
+    ordered_by_activation = order_box2_groups(layer_groups, layer_id, "activation_desc")
+    group_id = selected.get("groupId")
+    rank = next((index + 1 for index, group in enumerate(ordered_by_activation) if group.get("groupId") == group_id), None)
+    activation = _activation_sort_value(selected)
+    hits = get_prompt_hits_for_node(map_data, selected)
+    hit_activations = [_float_or_zero(hit.get("activation")) for hit in hits]
+    summary_values = hit_activations or ([activation] if selected else [])
+    data_mode = map_data.get("dataMode") or diagnostics.get("dataMode") or diagnostics.get("data_mode")
+    data_granularity = diagnostics.get("data_granularity")
+    is_aggregated = data_mode == "aggregated" or data_granularity == "aggregated"
+    unavailable_reason = ""
+    if not hits:
+        if is_aggregated:
+            unavailable_reason = PROMPT_LEVEL_HITS_AGGREGATED_REASON
+        elif not selected:
+            unavailable_reason = "Prompt-level hits unavailable because no node or cluster is selected."
+        else:
+            unavailable_reason = "Prompt-level hits unavailable for this node."
+    annotation_tags = selected.get("annotationTags") if isinstance(selected.get("annotationTags"), list) else []
+    annotation_note = str(selected.get("annotationNote") or "")
+    annotation_match = selected.get("annotationMatchType") or "none"
+    confidence = selected.get("confidence", diagnostics.get("confidence"))
+    data_mode = selected.get("dataMode") or selected.get("visualizationMode") or data_mode
+    trace_source = selected.get("traceSource") or diagnostics.get("traceSource") or diagnostics.get("trace_source") or ""
+    confidence_label = selected.get("confidenceLabel") or _confidence_label(str(data_mode or ""), _float_or_zero(confidence))
+    return {
+        "selected": {
+            "model": model_meta.get("modelName") or diagnostics.get("model") or "",
+            "backend": model_meta.get("backend") or diagnostics.get("backend") or "",
+            "run_id": diagnostics.get("runId") or "",
+            "layer": layer_id,
+            "cluster_id": selected.get("clusterId"),
+            "node_id": selected.get("nodeId") or selected.get("groupId"),
+            "node_range": selected.get("nodeRange"),
+            "group_label": selected.get("label") or selected.get("name") or "",
+            "match": annotation_match,
+            "confidence": confidence,
+            "confidence_label": confidence_label,
+            "data_mode": data_mode,
+            "trace_source": trace_source,
+            "visualization_mode": selected.get("visualizationMode") or diagnostics.get("visualizationMode") or map_data.get("visualizationMode") or "",
+            "annotation_tags": annotation_tags,
+            "annotation_note": annotation_note,
+        },
+        "activationSummary": {
+            "activation": activation if selected else None,
+            "normalized_activation": _float_or_zero(selected.get("normalizedActivation")) if selected else None,
+            "activation_rank_within_selected_layer": rank,
+            "activation_percentile": _activation_percentile(layer_groups, activation) if selected else None,
+            "prompt_hit_count": len(hits),
+            "max_activation": max(summary_values) if summary_values else None,
+            "mean_activation": (sum(summary_values) / len(summary_values)) if summary_values else None,
+            "median_activation": _median(summary_values),
+        },
+        "promptLevelHitsAvailable": bool(hits),
+        "promptHitsUnavailableReason": unavailable_reason,
+        "promptHits": hits,
+        "annotation": {
+            "tags": annotation_tags,
+            "note": annotation_note,
+            "match_type": annotation_match,
+        },
+    }
 
 
 def _box2_diagnostics(
@@ -1742,12 +2128,16 @@ def _path_rows(
     return path_rows
 
 
-def _compare_prompts(rows: list[dict[str, Any]], selected_prompt: Any, compare_prompt: Any) -> dict[str, Any]:
+def _resolve_compare_prompt_ids(rows: list[dict[str, Any]], selected_prompt: Any, compare_prompt: Any) -> tuple[Any, Any]:
     if selected_prompt is None or compare_prompt is None:
         prompt_ids = sorted({row.get("prompt_id") for row in rows if row.get("prompt_id") is not None}, key=lambda value: str(value))
         if len(prompt_ids) >= 2:
             selected_prompt = prompt_ids[0]
             compare_prompt = prompt_ids[1]
+    return selected_prompt, compare_prompt
+
+
+def _compare_prompt_layer_deltas(rows: list[dict[str, Any]], selected_prompt: Any, compare_prompt: Any) -> list[dict[str, Any]]:
     left: dict[tuple[int, int | None], float] = {}
     right: dict[tuple[int, int | None], float] = {}
     for row in rows:
@@ -1768,7 +2158,320 @@ def _compare_prompts(rows: list[dict[str, Any]], selected_prompt: Any, compare_p
         }
         for layer, token_id in sorted(set(left) | set(right))
     ]
-    return {"selectedPromptId": selected_prompt, "comparePromptId": compare_prompt, "deltas": deltas}
+    return deltas
+
+
+def _prompt_activation_set(
+    rows: list[dict[str, Any]],
+    prompt_id: Any,
+    *,
+    data_mode: str,
+    hidden_size: int,
+    top_k: int,
+) -> dict[tuple[int, str], ActivationNode]:
+    nodes: dict[tuple[int, str], ActivationNode] = {}
+    if prompt_id is None:
+        return nodes
+    for row in rows:
+        if _string_id(row.get("prompt_id")) != _string_id(prompt_id):
+            continue
+        for node in _row_nodes(row, data_mode, hidden_size, top_k):
+            key = (node.layer, node.node_id)
+            if key not in nodes or node.activation > nodes[key].activation:
+                nodes[key] = node
+    return nodes
+
+
+def _compare_marker(
+    node: ActivationNode,
+    *,
+    relation: str,
+    prompt_role: str,
+    normalized: float,
+    is_minor: bool,
+    annotations: dict[str, Any],
+    model_meta: dict[str, Any],
+) -> dict[str, Any]:
+    is_a = prompt_role == "A"
+    color = COMPARE_UNIQUE_A_COLOR if is_a else COMPARE_UNIQUE_B_COLOR
+    rgb = COMPARE_UNIQUE_A_RGB if is_a else COMPARE_UNIQUE_B_RGB
+    match = get_annotations_for_node(
+        model_meta,
+        node.layer,
+        node.cluster_id,
+        node.node_id,
+        node.node_range,
+        annotations=annotations,
+    )
+    compact = compact_annotation_match(match) if match.get("annotations") else _empty_annotation_fields()
+    tags = compact.get("annotationTags") if isinstance(compact.get("annotationTags"), list) else []
+    note = str(compact.get("annotationNote") or "")
+    return {
+        "markerId": f"{prompt_role}:{node.node_id}:{node.prompt_id}:{node.token_id}",
+        "relation": relation,
+        "promptRole": prompt_role,
+        "promptId": node.prompt_id,
+        "promptName": f"prompt {node.prompt_id}",
+        "promptLabel": node.prompt_label,
+        "promptText": node.prompt_text,
+        "promptPreview": _prompt_preview(node.prompt_text),
+        "batchId": node.batch_id,
+        "tokenId": node.token_id,
+        "tokenIndex": node.token_id,
+        "layer": node.layer,
+        "layerId": f"L{node.layer}",
+        "nodeId": node.node_id,
+        "groupId": node.node_id,
+        "clusterId": node.cluster_id,
+        "nodeRange": node.node_range,
+        "activation": node.activation,
+        "activationValue": node.activation,
+        "normalizedActivation": normalized,
+        "normalizationScope": "selected_prompt_pair_peak",
+        "tags": tags,
+        "notes": note,
+        "annotationTags": tags,
+        "annotationNote": note,
+        "markerColor": color,
+        "markerRgb": rgb,
+        "markerShape": "circle" if is_a else "diamond",
+        "markerSize": 4.2 if is_minor else 7.2,
+        "markerOpacity": 0.48 if is_minor else 0.92,
+        "isMinor": is_minor,
+        "isDelta": True,
+        "isProjected": True,
+        "confidence": node.confidence,
+        "confidenceLabel": _confidence_label(node.mode, node.confidence),
+        "dataMode": node.mode,
+        "traceSource": node.trace_source,
+        "approximationReason": "" if node.real else "top-k dimension node approximates a cluster because full vectors were unavailable",
+        "y": node.y,
+    }
+
+
+def _compare_node_row(node: ActivationNode, normalized: float) -> dict[str, Any]:
+    return {
+        "promptId": node.prompt_id,
+        "batchId": node.batch_id,
+        "tokenId": node.token_id,
+        "tokenIndex": node.token_id,
+        "layer": node.layer,
+        "layerId": f"L{node.layer}",
+        "nodeId": node.node_id,
+        "clusterId": node.cluster_id,
+        "nodeRange": node.node_range,
+        "activation": node.activation,
+        "activationValue": node.activation,
+        "normalizedActivation": normalized,
+        "promptName": f"prompt {node.prompt_id}",
+        "promptPreview": _prompt_preview(node.prompt_text),
+        "dataMode": node.mode,
+        "traceSource": node.trace_source,
+        "confidence": node.confidence,
+        "confidenceLabel": _confidence_label(node.mode, node.confidence),
+    }
+
+
+def _main_path_node_ids(nodes: dict[tuple[int, str], ActivationNode]) -> set[str]:
+    best_by_layer: dict[int, ActivationNode] = {}
+    for node in nodes.values():
+        if node.layer not in best_by_layer or node.activation > best_by_layer[node.layer].activation:
+            best_by_layer[node.layer] = node
+    return {node.node_id for node in best_by_layer.values()}
+
+
+def _compare_prompts(
+    rows: list[dict[str, Any]],
+    selected_prompt: Any,
+    compare_prompt: Any,
+    *,
+    data_mode: str = "unavailable",
+    hidden_size: int = 0,
+    top_k: int = DEFAULT_TOP_K,
+    compare_activation_threshold: float = COMPARE_DEFAULT_NORMALIZED_THRESHOLD,
+    annotations: dict[str, Any] | None = None,
+    model_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    selected_prompt, compare_prompt = _resolve_compare_prompt_ids(rows, selected_prompt, compare_prompt)
+    deltas = _compare_prompt_layer_deltas(rows, selected_prompt, compare_prompt)
+    annotations = annotations or {}
+    model_meta = model_meta or {}
+    threshold = _float_or_zero(compare_activation_threshold)
+    if threshold <= 0.0 and compare_activation_threshold is None:
+        threshold = COMPARE_DEFAULT_NORMALIZED_THRESHOLD
+    threshold = max(0.0, min(1.0, threshold))
+    base = {
+        "mode": "same_batch_prompt_compare",
+        "selectedPromptId": selected_prompt,
+        "comparePromptId": compare_prompt,
+        "deltas": deltas,
+        "legend": [
+            {"label": "Unique to Prompt A", "color": COMPARE_UNIQUE_A_COLOR, "relation": "unique_to_a"},
+            {"label": "Unique to Prompt B", "color": COMPARE_UNIQUE_B_COLOR, "relation": "unique_to_b"},
+            {"label": "Overlap", "color": COMPARE_OVERLAP_COLOR, "relation": "overlap"},
+        ],
+        "thresholdsUsed": {
+            "normalizedActivation": threshold,
+            "minorNormalizedActivation": COMPARE_MINOR_NORMALIZED_THRESHOLD,
+            "overlap": "exact_node_id",
+            "topK": top_k,
+        },
+        "overlapNodes": [],
+        "visibleCommonNodeIds": [],
+        "hiddenCommonBelowThreshold": [],
+        "uniqueToA": [],
+        "uniqueToB": [],
+        "minorUniqueToA": [],
+        "minorUniqueToB": [],
+        "hiddenUniqueToA": [],
+        "hiddenUniqueToB": [],
+        "comparisonMarkers": [],
+        "counts": {
+            "overlap": 0,
+            "uniqueToA": 0,
+            "uniqueToB": 0,
+            "minorUniqueToA": 0,
+            "minorUniqueToB": 0,
+            "hiddenUniqueToA": 0,
+            "hiddenUniqueToB": 0,
+            "hiddenCommonBelowThreshold": 0,
+        },
+    }
+    if selected_prompt is None or compare_prompt is None:
+        return {
+            **base,
+            "supported": False,
+            "unavailableReason": "Prompt comparison requires two prompts in the selected batch artifact.",
+        }
+    if data_mode not in {"real_vectors", "top_dims_approx"}:
+        return {
+            **base,
+            "supported": False,
+            "unavailableReason": "Node-level prompt comparison requires prompt-level vector or top-dimension trace rows.",
+        }
+
+    left = _prompt_activation_set(rows, selected_prompt, data_mode=data_mode, hidden_size=hidden_size, top_k=top_k)
+    right = _prompt_activation_set(rows, compare_prompt, data_mode=data_mode, hidden_size=hidden_size, top_k=top_k)
+    peak = max(
+        [node.activation for node in left.values()]
+        + [node.activation for node in right.values()]
+        + [0.0]
+    )
+
+    def normalized(node: ActivationNode) -> float:
+        return node.activation / peak if peak > 0 else 0.0
+
+    overlap_keys = sorted(set(left) & set(right), key=lambda item: (item[0], item[1]))
+    unique_a_keys = sorted(set(left) - set(right), key=lambda item: (item[0], item[1]))
+    unique_b_keys = sorted(set(right) - set(left), key=lambda item: (item[0], item[1]))
+    main_path_node_ids = _main_path_node_ids(left) | _main_path_node_ids(right)
+    overlap_nodes = []
+    hidden_common_below_threshold = []
+    visible_common_node_ids: set[str] = set()
+    for key in overlap_keys:
+        left_node = left[key]
+        right_node = right[key]
+        norm = max(normalized(left_node), normalized(right_node))
+        row = _compare_node_row(left_node, norm)
+        row["mainPath"] = left_node.node_id in main_path_node_ids
+        overlap_nodes.append(row)
+        if row["mainPath"] or norm >= threshold:
+            visible_common_node_ids.add(left_node.node_id)
+        else:
+            hidden_common_below_threshold.append(row)
+    unique_to_a = []
+    unique_to_b = []
+    minor_unique_to_a = []
+    minor_unique_to_b = []
+    hidden_unique_to_a = []
+    hidden_unique_to_b = []
+    markers = []
+    for key in unique_a_keys:
+        node = left[key]
+        norm = normalized(node)
+        is_minor = norm <= COMPARE_MINOR_NORMALIZED_THRESHOLD
+        relation = "minor_unique_to_a" if is_minor else "unique_to_a"
+        row = _compare_node_row(node, norm)
+        if is_minor:
+            minor_unique_to_a.append(row)
+        else:
+            unique_to_a.append(row)
+        if norm >= threshold:
+            markers.append(_compare_marker(
+                node,
+                relation=relation,
+                prompt_role="A",
+                normalized=norm,
+                is_minor=is_minor,
+                annotations=annotations,
+                model_meta=model_meta,
+            ))
+        else:
+            hidden_unique_to_a.append(row)
+    for key in unique_b_keys:
+        node = right[key]
+        norm = normalized(node)
+        is_minor = norm <= COMPARE_MINOR_NORMALIZED_THRESHOLD
+        relation = "minor_unique_to_b" if is_minor else "unique_to_b"
+        row = _compare_node_row(node, norm)
+        if is_minor:
+            minor_unique_to_b.append(row)
+        else:
+            unique_to_b.append(row)
+        if norm >= threshold:
+            markers.append(_compare_marker(
+                node,
+                relation=relation,
+                prompt_role="B",
+                normalized=norm,
+                is_minor=is_minor,
+                annotations=annotations,
+                model_meta=model_meta,
+            ))
+        else:
+            hidden_unique_to_b.append(row)
+
+    layer_deltas: dict[int, dict[str, Any]] = {}
+    for marker in markers:
+        layer = int(marker["layer"])
+        entry = layer_deltas.setdefault(layer, {"layer": layer, "uniqueToA": 0, "uniqueToB": 0, "minorUniqueToA": 0, "minorUniqueToB": 0})
+        if marker["relation"] == "unique_to_a":
+            entry["uniqueToA"] += 1
+        elif marker["relation"] == "unique_to_b":
+            entry["uniqueToB"] += 1
+        elif marker["relation"] == "minor_unique_to_a":
+            entry["minorUniqueToA"] += 1
+        elif marker["relation"] == "minor_unique_to_b":
+            entry["minorUniqueToB"] += 1
+
+    return {
+        **base,
+        "supported": True,
+        "unavailableReason": "",
+        "dataMode": data_mode,
+        "overlapNodes": overlap_nodes,
+        "visibleCommonNodeIds": sorted(visible_common_node_ids, key=_node_id_sort_key),
+        "hiddenCommonBelowThreshold": hidden_common_below_threshold,
+        "uniqueToA": unique_to_a,
+        "uniqueToB": unique_to_b,
+        "minorUniqueToA": minor_unique_to_a,
+        "minorUniqueToB": minor_unique_to_b,
+        "hiddenUniqueToA": hidden_unique_to_a,
+        "hiddenUniqueToB": hidden_unique_to_b,
+        "mainPathNodeIds": sorted(main_path_node_ids, key=_node_id_sort_key),
+        "layerDeltas": [layer_deltas[layer] for layer in sorted(layer_deltas)],
+        "comparisonMarkers": sorted(markers, key=lambda marker: (int(marker["layer"]), str(marker["nodeId"]), str(marker["promptRole"]))),
+        "counts": {
+            "overlap": len(overlap_nodes),
+            "uniqueToA": len([marker for marker in markers if marker.get("relation") == "unique_to_a"]),
+            "uniqueToB": len([marker for marker in markers if marker.get("relation") == "unique_to_b"]),
+            "minorUniqueToA": len(minor_unique_to_a),
+            "minorUniqueToB": len(minor_unique_to_b),
+            "hiddenUniqueToA": len(hidden_unique_to_a),
+            "hiddenUniqueToB": len(hidden_unique_to_b),
+            "hiddenCommonBelowThreshold": len(hidden_common_below_threshold),
+        },
+    }
 
 
 def build_activation_map_payload(
@@ -1787,8 +2490,10 @@ def build_activation_map_payload(
     visualization_mode: str | None = None,
     selected_prompt: Any = None,
     selected_token: int | None = None,
+    token_selection_mode: str = "final_prompt_token",
     compare_prompt: Any = None,
     top_k: int = DEFAULT_TOP_K,
+    compare_activation_threshold: float = COMPARE_DEFAULT_NORMALIZED_THRESHOLD,
     background_opacity: float = 0.24,
     edge_threshold: float = 0.0,
     show_aggregate_heatmap: bool = False,
@@ -1810,6 +2515,7 @@ def build_activation_map_payload(
         visualization_mode=visualization_mode,
         selected_prompt=selected_prompt,
         selected_token=selected_token,
+        token_selection_mode=token_selection_mode,
         compare_prompt=compare_prompt,
         top_k=top_k,
     )
@@ -1817,6 +2523,8 @@ def build_activation_map_payload(
     render_bounds = activation_map.render_bounds or resolve_render_layers(artifact, backend_info, model_meta)
     model_meta["visualizationMode"] = activation_map.mode
     model_meta["dataMode"] = data_mode
+    available_trace_rows = _available_rows(_artifact_trace_rows(artifact))
+    hidden_size = _hidden_size(available_trace_rows, model_meta)
 
     batches = _batch_rows(artifact)
     layers = _layer_rows(render_bounds, activation_map.nodes, data_mode)
@@ -1834,6 +2542,13 @@ def build_activation_map_payload(
 
     selected_layer_row = next((layer for layer in layers if layer.get("selected")), layers[0] if layers else None)
     selected_group_row = next((group for group in node_groups if group["groupId"] == selected_group), None)
+    if selected_group_row is not None:
+        selected_group_layer = selected_group_row.get("layerId")
+        selected_group_layer_row = next((layer for layer in layers if layer.get("layerId") == selected_group_layer), None)
+        if selected_group_layer_row is not None:
+            selected_layer_row = selected_group_layer_row
+            for layer in layers:
+                layer["selected"] = layer.get("layerId") == selected_group_layer
     if selected_group_row is None and selected_layer_row:
         selected_group_row = next((group for group in node_groups if group["layerId"] == selected_layer_row["layerId"]), None)
     if selected_group_row is None and node_groups:
@@ -1847,6 +2562,7 @@ def build_activation_map_payload(
         mode=activation_map.mode,
         prompt_color_mode=prompt_color_plan["mode"],
     )
+    box2_ordering = build_box2_ordering(node_groups)
 
     heatmap_stats = {
         "layers": [
@@ -1874,7 +2590,17 @@ def build_activation_map_payload(
         ],
     }
 
-    compare_data = _compare_prompts(_available_rows(_artifact_trace_rows(artifact)), selected_prompt, compare_prompt) if activation_map.mode == "compare_prompts" else {"deltas": []}
+    compare_data = _compare_prompts(
+        available_trace_rows,
+        selected_prompt,
+        compare_prompt,
+        data_mode=data_mode,
+        hidden_size=hidden_size,
+        top_k=top_k,
+        compare_activation_threshold=compare_activation_threshold,
+        annotations=annotations,
+        model_meta=model_meta,
+    ) if activation_map.mode == "compare_prompts" else {"deltas": [], "comparisonMarkers": []}
     if activation_map.mode == "compare_prompts":
         compare_prompt_ids = [
             compare_data.get("selectedPromptId"),
@@ -1933,6 +2659,7 @@ def build_activation_map_payload(
         "fieldsPresent": diagnostics.get("fields_present", []),
         "vectorsPresent": diagnostics.get("vectors_present", False),
         "includeVectorsResponse": diagnostics.get("include_vectors_response", False),
+        "traceSource": diagnostics.get("trace_source", ""),
         "tokenRangesPresent": diagnostics.get("token_ranges_present", False),
         "nodeRangesPresent": diagnostics.get("node_ranges_present", False),
         "activationMagnitudesPresent": diagnostics.get("activation_magnitudes_present", False),
@@ -1957,6 +2684,7 @@ def build_activation_map_payload(
         "comparePrompts": compare_data,
         "promptColorLegend": legend_entries,
         "promptColorLegendMoreCount": legend_more_count,
+        "box2Ordering": box2_ordering,
         "promptLegendPanel": {
             "title": "Prompt paths",
             "placement": "external_below_graph",
@@ -1973,16 +2701,22 @@ def build_activation_map_payload(
             "selectedPromptId": activation_map.selected_prompt_id,
             "selectedBatchId": activation_map.selected_batch_id,
             "selectedTokenId": activation_map.selected_token_id,
+            "tokenSelectionMode": activation_map.token_selection_mode,
             "topK": top_k,
+            "compareActivationThreshold": compare_activation_threshold,
             "backgroundOpacity": background_opacity,
             "edgeThreshold": edge_threshold,
             "showAggregateHeatmap": show_aggregate_heatmap,
             "showSecondaryBranches": show_secondary_branches,
             "developerDiagnostics": developer_diagnostics,
+            "box2ArrangementMode": box2_ordering["defaultMode"],
         },
         "visualizationMode": activation_map.mode,
         "unavailableReason": diagnostics.get("unavailableReason", ""),
     }
+    selected_details = build_selected_node_details(payload, selected_group_row)
+    payload["selectedNodeDetails"] = selected_details
+    payload["diagnostics"]["selectedNodeDetails"] = selected_details
     if isinstance(patch_meta, dict):
         payload["activationPatch"] = patch_meta
     return payload

@@ -28,7 +28,7 @@ index 3e0fe66af..6bf24873b 100644
      }
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 220240ea9..3ffa5312f 100644
+index 220240ea9..17b7e3245 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -12,6 +12,7 @@
@@ -39,7 +39,7 @@ index 220240ea9..3ffa5312f 100644
  #include <cinttypes>
  #include <cmath>
  #include <cstring>
-@@ -1156,6 +1157,41 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
+@@ -1156,6 +1157,71 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
      sched_need_reserve = true;
  }
  
@@ -58,7 +58,31 @@ index 220240ea9..3ffa5312f 100644
 +    } else {
 +        activation_delta.targets.clear();
 +    }
++    activation_delta.patch_targets.clear();
 +    activation_delta.hits.clear();
++    activation_delta.patch_hits.clear();
++    activation_delta.version++;
++    sched_need_reserve = true;
++}
++
++void llama_context::set_activation_patch(
++        int32_t task_id,
++        const llama_activation_patch_target * targets,
++        size_t n_targets,
++        int32_t prompt_tokens,
++        llama_activation_delta_token_scope token_scope) {
++    activation_delta.enabled = n_targets > 0;
++    activation_delta.task_id = task_id;
++    activation_delta.prompt_tokens = std::max<int32_t>(0, prompt_tokens);
++    activation_delta.token_scope = token_scope;
++    activation_delta.targets.clear();
++    if (targets && n_targets > 0) {
++        activation_delta.patch_targets.assign(targets, targets + n_targets);
++    } else {
++        activation_delta.patch_targets.clear();
++    }
++    activation_delta.hits.clear();
++    activation_delta.patch_hits.clear();
 +    activation_delta.version++;
 +    sched_need_reserve = true;
 +}
@@ -69,7 +93,9 @@ index 220240ea9..3ffa5312f 100644
 +    activation_delta.prompt_tokens = 0;
 +    activation_delta.token_scope = LLAMA_ACTIVATION_DELTA_SCOPE_ALL;
 +    activation_delta.targets.clear();
++    activation_delta.patch_targets.clear();
 +    activation_delta.hits.clear();
++    activation_delta.patch_hits.clear();
 +    activation_delta.version++;
 +    sched_need_reserve = true;
 +}
@@ -78,14 +104,18 @@ index 220240ea9..3ffa5312f 100644
 +    return activation_delta.hits;
 +}
 +
++const std::vector<llama_activation_patch_hit> & llama_context::get_activation_patch_hits() const {
++    return activation_delta.patch_hits;
++}
++
  void llama_context::set_nextn_layer_offset(int32_t offset) {
      cparams.nextn_layer_offset = offset;
  }
-@@ -2321,10 +2357,11 @@ void llama_context::output_reorder() {
+@@ -2321,10 +2387,11 @@ void llama_context::output_reorder() {
  //
  
  uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
-+    const uint32_t glass_activation_delta_nodes = 4u * model.hparams.n_layer();
++    const uint32_t glass_activation_delta_nodes = 6u * model.hparams.n_layer();
      if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) {
 -        return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
 +        return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors()) + glass_activation_delta_nodes;
@@ -95,7 +125,7 @@ index 220240ea9..3ffa5312f 100644
      for (const auto & lora : model.loras) {
          res += lora->get_n_nodes();
      }
-@@ -2408,6 +2445,8 @@ llm_graph_params llama_context::graph_params(
+@@ -2408,6 +2475,8 @@ llm_graph_params llama_context::graph_params(
          /*.sched       =*/ sched.get(),
          /*.backend_cpu =*/ backend_cpu,
          /*.cvec        =*/ cvec.get(),
@@ -104,7 +134,7 @@ index 220240ea9..3ffa5312f 100644
          /*.loras       =*/ loras.get(),
          /*.mctx        =*/ mctx,
          /*.cross       =*/ &cross,
-@@ -3707,6 +3746,28 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
+@@ -3707,6 +3776,46 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
      ctx->set_nextn_layer_offset(offset);
  }
  
@@ -116,6 +146,16 @@ index 220240ea9..3ffa5312f 100644
 +        int32_t prompt_tokens,
 +        llama_activation_delta_token_scope token_scope) {
 +    ctx->set_activation_delta(task_id, targets, n_targets, prompt_tokens, token_scope);
++}
++
++void llama_set_activation_patch(
++        llama_context * ctx,
++        int32_t task_id,
++        const llama_activation_patch_target * targets,
++        size_t n_targets,
++        int32_t prompt_tokens,
++        llama_activation_delta_token_scope token_scope) {
++    ctx->set_activation_patch(task_id, targets, n_targets, prompt_tokens, token_scope);
 +}
 +
 +void llama_clear_activation_delta(llama_context * ctx) {
@@ -130,14 +170,22 @@ index 220240ea9..3ffa5312f 100644
 +    return hits.empty() ? nullptr : hits.data();
 +}
 +
++const llama_activation_patch_hit * llama_get_activation_patch_hits(llama_context * ctx, size_t * n_hits) {
++    const auto & hits = ctx->get_activation_patch_hits();
++    if (n_hits) {
++        *n_hits = hits.size();
++    }
++    return hits.empty() ? nullptr : hits.data();
++}
++
  llama_memory_t llama_get_memory(const struct llama_context * ctx) {
      if (!ctx) {
          return nullptr;
 diff --git a/src/llama-context.h b/src/llama-context.h
-index f8b780587..b3a275ade 100644
+index f8b780587..9219a92fe 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -116,6 +116,14 @@ struct llama_context {
+@@ -116,6 +116,21 @@ struct llama_context {
      void set_embeddings_nextn(bool value, bool masked);
      void set_embeddings_layer_inp(uint32_t lid, bool enable);
      void set_nextn_layer_offset(int32_t offset);
@@ -147,12 +195,19 @@ index f8b780587..b3a275ade 100644
 +            size_t n_targets,
 +            int32_t prompt_tokens,
 +            llama_activation_delta_token_scope token_scope);
++    void set_activation_patch(
++            int32_t task_id,
++            const llama_activation_patch_target * targets,
++            size_t n_targets,
++            int32_t prompt_tokens,
++            llama_activation_delta_token_scope token_scope);
 +    void clear_activation_delta();
 +    const std::vector<llama_activation_delta_hit> & get_activation_delta_hits() const;
++    const std::vector<llama_activation_patch_hit> & get_activation_patch_hits() const;
      void set_causal_attn(bool value);
      void set_warmup(bool value);
  
-@@ -300,6 +308,8 @@ private:
+@@ -300,6 +315,8 @@ private:
      // populated when cparams.output_layer_inp[il] is true
      std::vector<buffer_view<float>> embd_layer_inp;
  
@@ -162,18 +217,21 @@ index f8b780587..b3a275ade 100644
          // !samplers.empty() to check if any samplers are active
          std::map<llama_seq_id, llama_sampler *> samplers;
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 348bbae95..62707be61 100644
+index 348bbae95..76ada18e7 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -6,6 +6,7 @@
+@@ -6,8 +6,10 @@
  
  #include "llama.h"
  
 +#include <cstddef>
  #include <cstdint>
  #include <map>
++#include <vector>
  
-@@ -114,6 +115,44 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
+ // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
+ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
+@@ -114,6 +116,91 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
  // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
  LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
  
@@ -201,6 +259,41 @@ index 348bbae95..62707be61 100644
 +    int32_t hit_count;
 +};
 +
++enum llama_activation_patch_mode : int32_t {
++    LLAMA_ACTIVATION_PATCH_MODE_ADD_DELTA = 0,
++    LLAMA_ACTIVATION_PATCH_MODE_ZERO      = 1,
++    LLAMA_ACTIVATION_PATCH_MODE_SCALE     = 2,
++    LLAMA_ACTIVATION_PATCH_MODE_REPLACE   = 3,
++    LLAMA_ACTIVATION_PATCH_MODE_BLEND     = 4,
++};
++
++struct llama_activation_patch_target {
++    int32_t layer;
++    int32_t token_start;
++    int32_t token_end;
++    int32_t source_token_start;
++    int32_t source_token_end;
++    int32_t node_start;
++    int32_t node_end;
++    float   strength;
++    enum llama_activation_patch_mode mode;
++    std::vector<float> source_values;
++};
++
++struct llama_activation_patch_hit {
++    int32_t task_id;
++    int32_t layer;
++    int32_t token_start;
++    int32_t token_end;
++    int32_t node_start;
++    int32_t node_end;
++    int32_t token_index;
++    int32_t token_phase;
++    float   strength;
++    enum llama_activation_patch_mode mode;
++    int32_t hit_count;
++};
++
 +LLAMA_API void llama_set_activation_delta(
 +        struct llama_context * ctx,
 +        int32_t task_id,
@@ -215,11 +308,23 @@ index 348bbae95..62707be61 100644
 +        struct llama_context * ctx,
 +        size_t * n_hits);
 +
++LLAMA_API void llama_set_activation_patch(
++        struct llama_context * ctx,
++        int32_t task_id,
++        const struct llama_activation_patch_target * targets,
++        size_t n_targets,
++        int32_t prompt_tokens,
++        enum llama_activation_delta_token_scope token_scope);
++
++LLAMA_API const struct llama_activation_patch_hit * llama_get_activation_patch_hits(
++        struct llama_context * ctx,
++        size_t * n_hits);
++
  LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
  
  //
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 68c9e606c..f37ebb14d 100644
+index 68c9e606c..28eef11bc 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -12,6 +12,7 @@
@@ -230,7 +335,7 @@ index 68c9e606c..f37ebb14d 100644
  #include <cassert>
  #include <cmath>
  #include <cstring>
-@@ -883,6 +884,75 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
+@@ -883,6 +884,146 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
      return true;
  }
  
@@ -244,11 +349,13 @@ index 68c9e606c..f37ebb14d 100644
 +    n_embd(n_embd),
 +    n_tokens(n_tokens),
 +    version(state ? state->version : 0) {
-+    values.resize((size_t) n_embd * (size_t) n_tokens, 0.0f);
++    multiplier_values.resize((size_t) n_embd * (size_t) n_tokens, 1.0f);
++    bias_values.resize((size_t) n_embd * (size_t) n_tokens, 0.0f);
 +}
 +
 +void llm_graph_input_activation_delta::set_input(const llama_ubatch * ubatch) {
-+    std::fill(values.begin(), values.end(), 0.0f);
++    std::fill(multiplier_values.begin(), multiplier_values.end(), 1.0f);
++    std::fill(bias_values.begin(), bias_values.end(), 0.0f);
 +
 +    if (state && state->enabled && ubatch) {
 +        for (const auto & target : state->targets) {
@@ -274,7 +381,7 @@ index 68c9e606c..f37ebb14d 100644
 +                }
 +
 +                for (int32_t node = node_start; node <= node_end; ++node) {
-+                    values[(size_t) i * (size_t) n_embd + (size_t) node] += target.delta;
++                    bias_values[(size_t) i * (size_t) n_embd + (size_t) node] += target.delta;
 +                }
 +
 +                state->hits.push_back({
@@ -289,9 +396,78 @@ index 68c9e606c..f37ebb14d 100644
 +                });
 +            }
 +        }
++
++        for (const auto & target : state->patch_targets) {
++            if (target.layer != layer) {
++                continue;
++            }
++
++            const int32_t node_start = std::max<int32_t>(0, target.node_start);
++            const int32_t node_end = std::min<int32_t>((int32_t) n_embd - 1, target.node_end);
++            if (node_start > node_end) {
++                continue;
++            }
++
++            for (int64_t i = 0; i < n_tokens && i < ubatch->n_tokens; ++i) {
++                const int32_t token_index = ubatch->pos ? ubatch->pos[i] : (int32_t) i;
++                if (token_index < target.token_start || token_index > target.token_end) {
++                    continue;
++                }
++
++                const bool is_prompt = token_index < state->prompt_tokens;
++                const bool applies =
++                    state->token_scope == LLAMA_ACTIVATION_DELTA_SCOPE_ALL ||
++                    (state->token_scope == LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT && is_prompt) ||
++                    (state->token_scope == LLAMA_ACTIVATION_DELTA_SCOPE_GENERATED && !is_prompt);
++                if (!applies) {
++                    continue;
++                }
++
++                for (int32_t node = node_start; node <= node_end; ++node) {
++                    const size_t offset = (size_t) i * (size_t) n_embd + (size_t) node;
++                    const float source_value = (node >= 0 && (size_t) node < target.source_values.size()) ? target.source_values[(size_t) node] : 0.0f;
++                    switch (target.mode) {
++                        case LLAMA_ACTIVATION_PATCH_MODE_ZERO:
++                            multiplier_values[offset] = 0.0f;
++                            bias_values[offset] = 0.0f;
++                            break;
++                        case LLAMA_ACTIVATION_PATCH_MODE_SCALE:
++                            multiplier_values[offset] *= target.strength;
++                            break;
++                        case LLAMA_ACTIVATION_PATCH_MODE_REPLACE:
++                            multiplier_values[offset] = 0.0f;
++                            bias_values[offset] = source_value;
++                            break;
++                        case LLAMA_ACTIVATION_PATCH_MODE_BLEND:
++                            multiplier_values[offset] *= (1.0f - target.strength);
++                            bias_values[offset] += source_value * target.strength;
++                            break;
++                        case LLAMA_ACTIVATION_PATCH_MODE_ADD_DELTA:
++                        default:
++                            bias_values[offset] += target.strength;
++                            break;
++                    }
++                }
++
++                state->patch_hits.push_back({
++                    state->task_id,
++                    layer,
++                    target.token_start,
++                    target.token_end,
++                    node_start,
++                    node_end,
++                    token_index,
++                    is_prompt ? LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT : LLAMA_ACTIVATION_DELTA_SCOPE_GENERATED,
++                    target.strength,
++                    target.mode,
++                    node_end - node_start + 1,
++                });
++            }
++        }
 +    }
 +
-+    ggml_backend_tensor_set(delta, values.data(), 0, values.size()*sizeof(float));
++    ggml_backend_tensor_set(multiplier, multiplier_values.data(), 0, multiplier_values.size()*sizeof(float));
++    ggml_backend_tensor_set(bias, bias_values.data(), 0, bias_values.size()*sizeof(float));
 +}
 +
 +bool llm_graph_input_activation_delta::can_reuse(const llm_graph_params & params) {
@@ -306,7 +482,7 @@ index 68c9e606c..f37ebb14d 100644
  //
  // llm_graph_result
  //
-@@ -1059,6 +1129,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1059,6 +1200,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      sched            (params.sched),
      backend_cpu      (params.backend_cpu),
      cvec             (params.cvec),
@@ -315,7 +491,7 @@ index 68c9e606c..f37ebb14d 100644
      loras            (params.loras),
      mctx             (params.mctx),
      cross            (params.cross),
-@@ -1082,6 +1154,26 @@ ggml_tensor * llm_graph_context::build_cvec(
+@@ -1082,6 +1225,30 @@ ggml_tensor * llm_graph_context::build_cvec(
      return cvec->apply_to(ctx0, cur, il);
  }
  
@@ -327,15 +503,19 @@ index 68c9e606c..f37ebb14d 100644
 +    }
 +
 +    auto inp = std::make_unique<llm_graph_input_activation_delta>(activation_delta, il, cur->ne[0], cur->ne[1]);
-+    inp->delta = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
-+    ggml_set_input(inp->delta);
-+    ggml_format_name(inp->delta, "glass_skull_activation_delta_l%d", il);
++    inp->multiplier = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
++    inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
++    ggml_set_input(inp->multiplier);
++    ggml_set_input(inp->bias);
++    ggml_format_name(inp->multiplier, "glass_skull_activation_patch_multiplier_l%d", il);
++    ggml_format_name(inp->bias, "glass_skull_activation_patch_bias_l%d", il);
 +
-+    ggml_tensor * delta = inp->delta;
++    ggml_tensor * multiplier = inp->multiplier;
++    ggml_tensor * bias = inp->bias;
 +    res->add_input(std::move(inp));
 +
-+    cur = ggml_add(ctx0, cur, delta);
-+    cb(cur, "glass_skull_activation_delta", il);
++    cur = ggml_add(ctx0, ggml_mul(ctx0, cur, multiplier), bias); // cur = cur * multiplier + bias
++    cb(cur, "glass_skull_activation_patch", il);
 +    return cur;
 +}
 +
@@ -343,7 +523,7 @@ index 68c9e606c..f37ebb14d 100644
            ggml_tensor * w,
            ggml_tensor * cur,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index a6e8c3985..5199095bf 100644
+index a6e8c3985..7abe5cc26 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -4,6 +4,7 @@
@@ -354,7 +534,7 @@ index a6e8c3985..5199095bf 100644
  
  #include <cstdint>
  #include <vector>
-@@ -108,6 +109,28 @@ protected:
+@@ -108,6 +109,35 @@ protected:
  
  using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
  
@@ -366,12 +546,19 @@ index a6e8c3985..5199095bf 100644
 +    llama_activation_delta_token_scope token_scope = LLAMA_ACTIVATION_DELTA_SCOPE_ALL;
 +    std::vector<llama_activation_delta_target> targets;
 +    std::vector<llama_activation_delta_hit> hits;
++    std::vector<llama_activation_patch_target> patch_targets;
++    std::vector<llama_activation_patch_hit> patch_hits;
 +
 +    bool applies_to_layer(int32_t layer) const {
 +        if (!enabled) {
 +            return false;
 +        }
 +        for (const auto & target : targets) {
++            if (target.layer == layer) {
++                return true;
++            }
++        }
++        for (const auto & target : patch_targets) {
 +            if (target.layer == layer) {
 +                return true;
 +            }
@@ -383,7 +570,7 @@ index a6e8c3985..5199095bf 100644
  class llm_graph_input_embd : public llm_graph_input_i {
  public:
      llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
-@@ -570,6 +593,27 @@ public:
+@@ -570,6 +600,29 @@ public:
      std::map<llama_seq_id, llama_sampler *> samplers;
  };
  
@@ -404,14 +591,16 @@ index a6e8c3985..5199095bf 100644
 +    int64_t n_embd;
 +    int64_t n_tokens;
 +    uint32_t version;
-+    ggml_tensor * delta = nullptr;
-+    std::vector<float> values;
++    ggml_tensor * multiplier = nullptr;
++    ggml_tensor * bias = nullptr;
++    std::vector<float> multiplier_values;
++    std::vector<float> bias_values;
 +};
 +
  //
  // llm_graph_result
  //
-@@ -599,6 +643,8 @@ struct llm_graph_params {
+@@ -599,6 +652,8 @@ struct llm_graph_params {
      ggml_backend_t backend_cpu;
  
      const llama_adapter_cvec     * cvec;
@@ -420,7 +609,7 @@ index a6e8c3985..5199095bf 100644
      const llama_adapter_loras    * loras;
      const llama_memory_context_i * mctx;
      const llama_cross            * cross;
-@@ -695,6 +741,7 @@ struct llm_graph_params {
+@@ -695,6 +750,7 @@ struct llm_graph_params {
              arch  == other.arch  &&
              gtype == other.gtype &&
              cvec  == other.cvec  &&
@@ -428,7 +617,7 @@ index a6e8c3985..5199095bf 100644
              loras == other.loras &&
              cross == other.cross;
      }
-@@ -828,6 +875,8 @@ struct llm_graph_context {
+@@ -828,6 +884,8 @@ struct llm_graph_context {
      ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
  
      const llama_adapter_cvec     * cvec;
@@ -437,7 +626,7 @@ index a6e8c3985..5199095bf 100644
      const llama_adapter_loras    * loras;
      const llama_memory_context_i * mctx;
      const llama_cross            * cross;
-@@ -854,6 +903,10 @@ struct llm_graph_context {
+@@ -854,6 +912,10 @@ struct llm_graph_context {
               ggml_tensor * cur,
                       int   il) const;
  
@@ -533,7 +722,7 @@ index 6f6df5390..824e23362 100644
  
          ggml_tensor * inpSA = inpL;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index ca91449d2..9b0fa1754 100644
+index ca91449d2..fe593d9ec 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -16,7 +16,10 @@
@@ -632,7 +821,7 @@ index ca91449d2..9b0fa1754 100644
          }
      }
  
-@@ -920,6 +960,22 @@ private:
+@@ -920,6 +960,23 @@ private:
  
      server_metrics metrics;
  
@@ -647,6 +836,7 @@ index ca91449d2..9b0fa1754 100644
 +    bool global_cvec_enabled = false;
 +    bool active_request_steering = false;
 +    bool active_request_direct_activation_steering = false;
++    bool active_request_activation_patch = false;
 +    int active_request_steering_task = -1;
 +    bool active_glass_trace = false;
 +    int active_glass_trace_task = -1;
@@ -655,7 +845,7 @@ index ca91449d2..9b0fa1754 100644
      json json_ui_settings = json::object();
  
      // Necessary similarity of prompt for slot selection
-@@ -934,6 +990,21 @@ private:
+@@ -934,6 +991,23 @@ private:
      int64_t t_last_load_progress_ms = 0;
  
      void destroy() {
@@ -669,6 +859,8 @@ index ca91449d2..9b0fa1754 100644
 +        global_cvec_layer_end = -1;
 +        global_cvec_enabled = false;
 +        active_request_steering = false;
++        active_request_direct_activation_steering = false;
++        active_request_activation_patch = false;
 +        active_request_steering_task = -1;
 +        active_glass_trace = false;
 +        active_glass_trace_task = -1;
@@ -677,7 +869,7 @@ index ca91449d2..9b0fa1754 100644
          spec.reset();
          ctx_dft.reset();
          model_dft.reset();
-@@ -947,6 +1018,403 @@ private:
+@@ -947,6 +1021,533 @@ private:
          mctx = nullptr;
      }
  
@@ -761,6 +953,50 @@ index ca91449d2..9b0fa1754 100644
 +        return false;
 +    }
 +
++    static llama_activation_patch_mode activation_patch_mode_from_string(const std::string & mode) {
++        if (mode == "zero") {
++            return LLAMA_ACTIVATION_PATCH_MODE_ZERO;
++        }
++        if (mode == "scale") {
++            return LLAMA_ACTIVATION_PATCH_MODE_SCALE;
++        }
++        if (mode == "replace") {
++            return LLAMA_ACTIVATION_PATCH_MODE_REPLACE;
++        }
++        if (mode == "blend") {
++            return LLAMA_ACTIVATION_PATCH_MODE_BLEND;
++        }
++        return LLAMA_ACTIVATION_PATCH_MODE_ADD_DELTA;
++    }
++
++    static const char * activation_patch_mode_to_string(llama_activation_patch_mode mode) {
++        switch (mode) {
++            case LLAMA_ACTIVATION_PATCH_MODE_ZERO:
++                return "zero";
++            case LLAMA_ACTIVATION_PATCH_MODE_SCALE:
++                return "scale";
++            case LLAMA_ACTIVATION_PATCH_MODE_REPLACE:
++                return "replace";
++            case LLAMA_ACTIVATION_PATCH_MODE_BLEND:
++                return "blend";
++            case LLAMA_ACTIVATION_PATCH_MODE_ADD_DELTA:
++            default:
++                return "add_delta";
++        }
++    }
++
++    static const task_params::activation_patch_params::source_vector * find_activation_patch_source_vector(
++            const task_params::activation_patch_params & patching,
++            int32_t layer,
++            int32_t token_index) {
++        for (const auto & source : patching.source_vectors) {
++            if (source.layer == layer && source.token_index == token_index && source.stream == "resid_pre") {
++                return &source;
++            }
++        }
++        return nullptr;
++    }
++
 +    bool begin_direct_activation_steering(const server_task & task, std::string & error) {
 +        GGML_ASSERT(task.params.direct_activation_steering.enabled);
 +
@@ -813,6 +1049,7 @@ index ca91449d2..9b0fa1754 100644
 +        llama_set_activation_delta(ctx_tgt, task.id, hook_targets.data(), hook_targets.size(), task.n_tokens(), scope);
 +        active_request_steering = true;
 +        active_request_direct_activation_steering = true;
++        active_request_activation_patch = false;
 +        active_request_steering_task = task.id;
 +        SRV_INF("enabled hook-level Glass Skull activation steering: task = %d, targets = %zu, strength = %.4f, token_scope = %s, activation_space = resid_pre\n",
 +                task.id,
@@ -822,11 +1059,94 @@ index ca91449d2..9b0fa1754 100644
 +        return true;
 +    }
 +
++    bool begin_activation_patch(const server_task & task, std::string & error) {
++        GGML_ASSERT(task.params.activation_patch.enabled);
++
++        const auto & patching = task.params.activation_patch;
++        const int32_t n_layer = llama_model_n_layer(model_tgt);
++        const int32_t n_embd = llama_model_n_embd(model_tgt);
++
++        if (n_layer <= 0 || n_embd <= 0) {
++            error = "model dimensions are unavailable for glass_skull.activation_patch";
++            return false;
++        }
++
++        std::vector<llama_activation_patch_target> hook_targets;
++        hook_targets.reserve(patching.patches.size());
++
++        for (const auto & patch : patching.patches) {
++            if (patch.layer < 0 || patch.layer >= n_layer) {
++                error = string_format(
++                    "glass_skull.activation_patch layer %d is outside model layers L0-L%d",
++                    patch.layer,
++                    n_layer - 1);
++                return false;
++            }
++
++            if (patch.node_start < 0 || patch.node_end < patch.node_start || patch.node_end >= n_embd) {
++                error = string_format(
++                    "glass_skull.activation_patch node range [%d, %d] is outside model width [0, %d]",
++                    patch.node_start,
++                    patch.node_end,
++                    n_embd - 1);
++                return false;
++            }
++
++            std::vector<float> source_values;
++            if (patch.mode == "replace" || patch.mode == "blend") {
++                const auto * source = find_activation_patch_source_vector(patching, patch.layer, patch.source_token_start);
++                if (source == nullptr) {
++                    error = string_format(
++                        "glass_skull.activation_patch source vector missing for layer %d token %d",
++                        patch.layer,
++                        patch.source_token_start);
++                    return false;
++                }
++                if ((int32_t) source->vector.size() < n_embd) {
++                    error = string_format(
++                        "glass_skull.activation_patch source vector for layer %d token %d has width %zu, expected at least %d",
++                        patch.layer,
++                        patch.source_token_start,
++                        source->vector.size(),
++                        n_embd);
++                    return false;
++                }
++                source_values = source->vector;
++            }
++
++            hook_targets.push_back({
++                patch.layer,
++                patch.token_start,
++                patch.token_end,
++                patch.source_token_start,
++                patch.source_token_end,
++                patch.node_start,
++                patch.node_end,
++                patch.strength,
++                activation_patch_mode_from_string(patch.mode),
++                std::move(source_values),
++            });
++        }
++
++        llama_set_activation_patch(ctx_tgt, task.id, hook_targets.data(), hook_targets.size(), task.n_tokens(), LLAMA_ACTIVATION_DELTA_SCOPE_ALL);
++        active_request_steering = true;
++        active_request_direct_activation_steering = false;
++        active_request_activation_patch = true;
++        active_request_steering_task = task.id;
++        SRV_INF("enabled Glass Skull activation patch: task = %d, patches = %zu, activation_space = resid_pre\n",
++                task.id,
++                patching.patches.size());
++        return true;
++    }
++
 +    bool begin_request_steering(const server_task & task, std::string & error) {
 +        GGML_ASSERT(task.params.has_request_steering());
 +
 +        if (task.params.direct_activation_steering.enabled) {
 +            return begin_direct_activation_steering(task, error);
++        }
++        if (task.params.activation_patch.enabled) {
++            return begin_activation_patch(task, error);
 +        }
 +
 +        const auto & steering = task.params.steering;
@@ -867,6 +1187,7 @@ index ca91449d2..9b0fa1754 100644
 +
 +        active_request_steering = true;
 +        active_request_direct_activation_steering = false;
++        active_request_activation_patch = false;
 +        active_request_steering_task = task.id;
 +        SRV_INF("enabled per-request Glass Skull steering: task = %d, vector = '%s', strength = %.4f, layers = [%d, %d]\n",
 +                task.id,
@@ -882,9 +1203,9 @@ index ca91449d2..9b0fa1754 100644
 +            return;
 +        }
 +
-+        if (active_request_direct_activation_steering) {
++        if (active_request_direct_activation_steering || active_request_activation_patch) {
 +            llama_clear_activation_delta(ctx_tgt);
-+            SRV_INF("cleared hook-level direct activation steering after task %d\n", id_task);
++            SRV_INF("cleared hook-level activation intervention after task %d\n", id_task);
 +        } else {
 +            if (!restore_effective_control_vector()) {
 +                SRV_ERR("failed to restore effective control vector after task %d\n", id_task);
@@ -895,6 +1216,7 @@ index ca91449d2..9b0fa1754 100644
 +
 +        active_request_steering = false;
 +        active_request_direct_activation_steering = false;
++        active_request_activation_patch = false;
 +        active_request_steering_task = -1;
 +    }
 +
@@ -1081,7 +1403,7 @@ index ca91449d2..9b0fa1754 100644
      void handle_sleeping_state(bool new_state) {
          GGML_ASSERT(sleeping != new_state);
          if (new_state) {
-@@ -1164,6 +1632,8 @@ private:
+@@ -1164,6 +1765,8 @@ private:
              return false;
          }
  
@@ -1090,7 +1412,7 @@ index ca91449d2..9b0fa1754 100644
          vocab = llama_model_get_vocab(model_tgt);
  
          n_ctx = llama_n_ctx(ctx_tgt);
-@@ -1356,8 +1826,14 @@ private:
+@@ -1356,8 +1959,14 @@ private:
  
              SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
  
@@ -1106,7 +1428,7 @@ index ca91449d2..9b0fa1754 100644
              };
  
              slot.reset();
-@@ -1574,7 +2050,7 @@ private:
+@@ -1574,7 +2183,7 @@ private:
          }
  
          // find the slot that has at least n% prompt similarity
@@ -1115,7 +1437,7 @@ index ca91449d2..9b0fa1754 100644
              float sim_best = 0;
  
              for (server_slot & slot : slots) {
-@@ -1645,7 +2121,7 @@ private:
+@@ -1645,7 +2254,7 @@ private:
          }
  
          if (ret) {
@@ -1124,7 +1446,7 @@ index ca91449d2..9b0fa1754 100644
  
              // cache prompts only for completion tasks
              update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
-@@ -1786,6 +2262,35 @@ private:
+@@ -1786,6 +2395,36 @@ private:
              return false;
          }
  
@@ -1152,6 +1474,7 @@ index ca91449d2..9b0fa1754 100644
 +                restore_effective_control_vector();
 +                active_request_steering = false;
 +                active_request_direct_activation_steering = false;
++                active_request_activation_patch = false;
 +                active_request_steering_task = -1;
 +                return false;
 +            }
@@ -1160,7 +1483,7 @@ index ca91449d2..9b0fa1754 100644
          SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
  
          // initialize samplers
-@@ -1795,6 +2300,9 @@ private:
+@@ -1795,6 +2434,9 @@ private:
              } catch (std::exception & e) {
                  std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                  send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
@@ -1170,7 +1493,7 @@ index ca91449d2..9b0fa1754 100644
                  return false;
              }
  
-@@ -2160,6 +2668,32 @@ private:
+@@ -2160,6 +2802,61 @@ private:
          }
  
          res->generation_params = slot.task->params; // copy the parameters
@@ -1200,10 +1523,39 @@ index ca91449d2..9b0fa1754 100644
 +                steering.hook_total_hit_count += hits[i].hit_count;
 +            }
 +        }
++        if (res->generation_params.activation_patch.enabled) {
++            auto & patching = res->generation_params.activation_patch;
++            patching.hook_hits.clear();
++            patching.hook_total_hit_count = 0;
++
++            size_t n_hits = 0;
++            const llama_activation_patch_hit * hits = llama_get_activation_patch_hits(ctx_tgt, &n_hits);
++            for (size_t i = 0; hits && i < n_hits; ++i) {
++                if (hits[i].task_id != slot.task->id) {
++                    continue;
++                }
++
++                const char * phase = hits[i].token_phase == LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT ? "prompt" : "generated";
++                patching.hook_hits.push_back({
++                    hits[i].task_id,
++                    activation_patch_mode_to_string(hits[i].mode),
++                    hits[i].layer,
++                    hits[i].token_start,
++                    hits[i].token_end,
++                    hits[i].node_start,
++                    hits[i].node_end,
++                    hits[i].token_index,
++                    phase,
++                    hits[i].strength,
++                    hits[i].hit_count,
++                });
++                patching.hook_total_hit_count += hits[i].hit_count;
++            }
++        }
  
          queue_results.send(std::move(res));
      }
-@@ -2209,6 +2743,20 @@ private:
+@@ -2209,6 +2906,20 @@ private:
          queue_results.send(std::move(res));
      }
  
@@ -1224,7 +1576,7 @@ index ca91449d2..9b0fa1754 100644
      void send_rerank(const server_slot & slot, const llama_batch & batch) {
          auto res = std::make_unique<server_task_result_rerank>();
          res->id       = slot.task->id;
-@@ -2356,6 +2904,7 @@ private:
+@@ -2356,6 +3067,7 @@ private:
              case SERVER_TASK_TYPE_INFILL:
              case SERVER_TASK_TYPE_EMBEDDING:
              case SERVER_TASK_TYPE_RERANK:
@@ -1232,7 +1584,7 @@ index ca91449d2..9b0fa1754 100644
                  {
                      // special case: if input is provided via CLI, tokenize it first
                      // otherwise, no need to tokenize as it's already done inside the HTTP thread
-@@ -2367,6 +2916,35 @@ private:
+@@ -2367,6 +3079,35 @@ private:
  
                      const int id_task = task.id;
  
@@ -1268,7 +1620,7 @@ index ca91449d2..9b0fa1754 100644
                      server_slot * slot = get_available_slot(task);
  
                      //
-@@ -2423,6 +3001,51 @@ private:
+@@ -2423,6 +3164,51 @@ private:
                          }
                      }
                  } break;
@@ -1320,7 +1672,7 @@ index ca91449d2..9b0fa1754 100644
              case SERVER_TASK_TYPE_CANCEL:
                  {
                      // release slot linked with the task id
-@@ -3707,6 +4330,7 @@ private:
+@@ -3707,6 +4493,7 @@ private:
                  if (slot.task->params.stream && slot.task->params.return_progress) {
                      send_partial_response(slot, {}, true);
                  }
@@ -1328,7 +1680,7 @@ index ca91449d2..9b0fa1754 100644
              }
  
              if (!is_inside_view(slot.i_batch)) {
-@@ -3730,6 +4354,13 @@ private:
+@@ -3730,6 +4517,13 @@ private:
                      return;
                  }
  
@@ -1342,7 +1694,7 @@ index ca91449d2..9b0fa1754 100644
                  GGML_ASSERT(slot.task->need_sampling());
  
                  // prompt evaluated for next-token prediction
-@@ -3995,8 +4626,13 @@ server_context_meta server_context::get_meta() const {
+@@ -3995,8 +4789,13 @@ server_context_meta server_context::get_meta() const {
  
          /* model_vocab_type       */ llama_vocab_type(impl->vocab),
          /* model_vocab_n_tokens   */ llama_vocab_n_tokens(impl->vocab),
@@ -1356,7 +1708,7 @@ index ca91449d2..9b0fa1754 100644
          /* model_n_params         */ llama_model_n_params(impl->model_tgt),
          /* model_size             */ llama_model_size(impl->model_tgt),
      };
-@@ -4311,6 +4947,152 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
+@@ -4311,6 +5110,179 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
      init_routes();
  }
  
@@ -1422,6 +1774,33 @@ index ca91449d2..9b0fa1754 100644
 +                {"steered_slot_kv_reuse", false},
 +                {"default_control_vector_restore", true},
 +                {"activation_map_layer_ids", "0-based L0-L(n-1), applied directly to resid_pre tensor coordinates"},
++            }},
++        }},
++        {"activation_patch", {
++            {"supported", true},
++            {"mechanism", "affine_resid_pre_patch"},
++            {"contract", {
++                {"request", "glass_skull.activation_patch"},
++                {"openai_compatible_alternate", "metadata.glass_skull.activation_patch"},
++                {"stream", "resid_pre"},
++                {"modes", "zero|scale|add_delta|replace|blend"},
++                {"patches", "array of patch objects with mode, layer, token_range, source_token_range, node_range, strength"},
++                {"source_vectors", "required for replace and blend; vector rows captured from /glass-skull/trace include_vectors=true"},
++            }},
++            {"map_identity", {
++                {"node_id_format", "L<layer>-N<node>"},
++                {"layer_base", 0},
++                {"activation_space", "same tensor used by Activation Map"},
++                {"tensor_stream", "resid_pre"},
++                {"node_axis", "embedding/channel dimension"},
++                {"node_range", "inclusive"},
++            }},
++            {"guards", {
++                {"exclusive_execution", true},
++                {"prompt_cache_reuse", false},
++                {"n_cmpl_max", 1},
++                {"patched_slot_kv_reuse", false},
++                {"mechanism", "cur = cur * multiplier + bias"},
 +            }},
 +        }},
 +        {"steering", {
@@ -1509,7 +1888,7 @@ index ca91449d2..9b0fa1754 100644
  void server_routes::init_routes() {
      // IMPORTANT: all lambda functions must start with create_response()
      // this is to ensure that the server_res_generator can handle sleeping case correctly
-@@ -4857,6 +5639,281 @@ void server_routes::init_routes() {
+@@ -4857,6 +5829,281 @@ void server_routes::init_routes() {
          return res;
      };
  
@@ -1791,7 +2170,7 @@ index ca91449d2..9b0fa1754 100644
      this->post_tokenize = [this](const server_http_req & req) {
          auto res = create_response();
          const json body = json::parse(req.body);
-@@ -5074,9 +6131,14 @@ json server_routes::get_model_info() const {
+@@ -5074,9 +6321,14 @@ json server_routes::get_model_info() const {
          {"meta",     {
              {"vocab_type",  meta->model_vocab_type},
              {"n_vocab",     meta->model_vocab_n_tokens},
@@ -1871,10 +2250,10 @@ index 9ed4aeead..41f275c71 100644
      server_http_context::handler_t post_router_models_load;
      server_http_context::handler_t post_router_models_unload;
 diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
-index ed4bda241..bf9154478 100644
+index ed4bda241..932b32b0e 100644
 --- a/tools/server/server-schema.cpp
 +++ b/tools/server/server-schema.cpp
-@@ -2,8 +2,300 @@
+@@ -2,8 +2,457 @@
  
  #include "json-schema-to-grammar.h"
  
@@ -2008,6 +2387,34 @@ index ed4bda241..bf9154478 100644
 +        }
 +        if (metadata.contains("glass_skull.direct_activation_steering") && metadata.at("glass_skull.direct_activation_steering").is_object()) {
 +            return &metadata.at("glass_skull.direct_activation_steering");
++        }
++    }
++
++    return nullptr;
++}
++
++static const json * find_glass_skull_activation_patch(const json & data) {
++    if (data.contains("glass_skull") && data.at("glass_skull").is_object()) {
++        const json & glass = data.at("glass_skull");
++        if (glass.contains("activation_patch") && glass.at("activation_patch").is_object()) {
++            return &glass.at("activation_patch");
++        }
++    }
++
++    if (data.contains("glass_skull.activation_patch") && data.at("glass_skull.activation_patch").is_object()) {
++        return &data.at("glass_skull.activation_patch");
++    }
++
++    if (data.contains("metadata") && data.at("metadata").is_object()) {
++        const json & metadata = data.at("metadata");
++        if (metadata.contains("glass_skull") && metadata.at("glass_skull").is_object()) {
++            const json & glass = metadata.at("glass_skull");
++            if (glass.contains("activation_patch") && glass.at("activation_patch").is_object()) {
++                return &glass.at("activation_patch");
++            }
++        }
++        if (metadata.contains("glass_skull.activation_patch") && metadata.at("glass_skull.activation_patch").is_object()) {
++            return &metadata.at("glass_skull.activation_patch");
 +        }
 +    }
 +
@@ -2150,10 +2557,6 @@ index ed4bda241..bf9154478 100644
 +        throw std::invalid_argument("glass_skull.direct_activation_steering.targets must be a node ID string or an array");
 +    }
 +
-+    if (targets.empty()) {
-+        throw std::invalid_argument("glass_skull.direct_activation_steering.targets must contain at least one activation node ID");
-+    }
-+
 +    const std::string direction = lower_copy(trim_copy(json_value(*direct, "direction", std::string("toward"))));
 +    if (direction != "toward" && direction != "away") {
 +        throw std::invalid_argument("glass_skull.direct_activation_steering.direction must be 'toward' or 'away'");
@@ -2172,20 +2575,158 @@ index ed4bda241..bf9154478 100644
 +    params.direct_activation_steering.token_scope = token_scope;
 +}
 +
++static std::string parse_activation_patch_mode(const json & item) {
++    const std::string mode = lower_copy(trim_copy(json_value(item, "mode", std::string())));
++    if (mode != "zero" && mode != "scale" && mode != "add_delta" && mode != "replace" && mode != "blend") {
++        throw std::invalid_argument("glass_skull.activation_patch.patches[].mode must be zero|scale|add_delta|replace|blend");
++    }
++    return mode;
++}
++
++static std::pair<int32_t, int32_t> parse_activation_patch_range(const json & item, const char * key, bool required) {
++    if (!item.contains(key)) {
++        if (required) {
++            throw std::invalid_argument(std::string("glass_skull.activation_patch.patches[].") + key + " is required");
++        }
++        return {0, 0};
++    }
++    const json & value = item.at(key);
++    if (!value.is_array() || value.size() != 2 || !value.at(0).is_number_integer() || !value.at(1).is_number_integer()) {
++        throw std::invalid_argument(std::string("glass_skull.activation_patch.patches[].") + key + " must be [start, end]");
++    }
++    const int32_t start = value.at(0).get<int32_t>();
++    const int32_t end = value.at(1).get<int32_t>();
++    if (start < 0 || end < start) {
++        throw std::invalid_argument(std::string("glass_skull.activation_patch.patches[].") + key + " must satisfy 0 <= start <= end");
++    }
++    return {start, end};
++}
++
++static task_params::activation_patch_params::source_vector parse_activation_patch_source_vector(const json & item) {
++    if (!item.is_object()) {
++        throw std::invalid_argument("glass_skull.activation_patch.source_vectors entries must be objects");
++    }
++    if (!item.contains("layer") || !item.at("layer").is_number_integer()) {
++        throw std::invalid_argument("glass_skull.activation_patch.source_vectors[].layer must be an integer");
++    }
++    if (!item.contains("token_index") || !item.at("token_index").is_number_integer()) {
++        throw std::invalid_argument("glass_skull.activation_patch.source_vectors[].token_index must be an integer");
++    }
++    const std::string stream = json_value(item, "stream", std::string("resid_pre"));
++    if (stream != "resid_pre") {
++        throw std::invalid_argument("glass_skull.activation_patch.source_vectors[].stream must be resid_pre");
++    }
++    if (!item.contains("vector") || !item.at("vector").is_array()) {
++        throw std::invalid_argument("glass_skull.activation_patch.source_vectors[].vector must be an array");
++    }
++    task_params::activation_patch_params::source_vector source;
++    source.layer = item.at("layer").get<int32_t>();
++    source.token_index = item.at("token_index").get<int32_t>();
++    source.stream = stream;
++    for (const json & value : item.at("vector")) {
++        if (!value.is_number()) {
++            throw std::invalid_argument("glass_skull.activation_patch.source_vectors[].vector values must be numeric");
++        }
++        source.vector.push_back(value.get<float>());
++    }
++    if (source.layer < 0 || source.token_index < 0 || source.vector.empty()) {
++        throw std::invalid_argument("glass_skull.activation_patch.source_vectors entries must have nonnegative layer/token_index and a non-empty vector");
++    }
++    return source;
++}
++
++static task_params::activation_patch_params::patch parse_activation_patch_item(const json & item) {
++    if (!item.is_object()) {
++        throw std::invalid_argument("glass_skull.activation_patch.patches entries must be objects");
++    }
++    if (!item.contains("layer") || !item.at("layer").is_number_integer()) {
++        throw std::invalid_argument("glass_skull.activation_patch.patches[].layer must be an integer");
++    }
++    task_params::activation_patch_params::patch patch;
++    patch.mode = parse_activation_patch_mode(item);
++    patch.layer = item.at("layer").get<int32_t>();
++    if (patch.layer < 0) {
++        throw std::invalid_argument("glass_skull.activation_patch.patches[].layer must be nonnegative");
++    }
++    const auto token_range = parse_activation_patch_range(item, "token_range", true);
++    patch.token_start = token_range.first;
++    patch.token_end = token_range.second;
++    const auto source_token_range = item.contains("source_token_range")
++        ? parse_activation_patch_range(item, "source_token_range", false)
++        : token_range;
++    patch.source_token_start = source_token_range.first;
++    patch.source_token_end = source_token_range.second;
++    const auto node_range = parse_activation_patch_range(item, "node_range", true);
++    patch.node_start = node_range.first;
++    patch.node_end = node_range.second;
++    if (!item.contains("strength") || !item.at("strength").is_number()) {
++        throw std::invalid_argument("glass_skull.activation_patch.patches[].strength must be numeric");
++    }
++    patch.strength = item.at("strength").get<float>();
++    return patch;
++}
++
++static void parse_glass_skull_activation_patch(task_params & params, const json & data) {
++    const json * patching = find_glass_skull_activation_patch(data);
++    if (patching == nullptr) {
++        return;
++    }
++
++    const bool enabled = json_value(*patching, "enabled", true);
++    if (!enabled) {
++        return;
++    }
++
++    if (!patching->contains("patches") || !patching->at("patches").is_array() || patching->at("patches").empty()) {
++        throw std::invalid_argument("glass_skull.activation_patch.patches must contain at least one patch");
++    }
++
++    std::vector<task_params::activation_patch_params::patch> patches;
++    for (const json & item : patching->at("patches")) {
++        patches.push_back(parse_activation_patch_item(item));
++    }
++
++    std::vector<task_params::activation_patch_params::source_vector> source_vectors;
++    if (patching->contains("source_vectors")) {
++        if (!patching->at("source_vectors").is_array()) {
++            throw std::invalid_argument("glass_skull.activation_patch.source_vectors must be an array");
++        }
++        for (const json & item : patching->at("source_vectors")) {
++            source_vectors.push_back(parse_activation_patch_source_vector(item));
++        }
++    }
++
++    const bool needs_source_vectors = std::any_of(patches.begin(), patches.end(), [](const auto & patch) {
++        return patch.mode == "replace" || patch.mode == "blend";
++    });
++    if (needs_source_vectors && source_vectors.empty()) {
++        throw std::invalid_argument("glass_skull.activation_patch.source_vectors are required for replace and blend modes");
++    }
++
++    params.activation_patch.enabled = true;
++    params.activation_patch.patches = std::move(patches);
++    params.activation_patch.source_vectors = std::move(source_vectors);
++}
++
  //
  // llama.cpp-specific completion schema
  //
-@@ -522,8 +814,19 @@ task_params eval_llama_cmpl_schema(
+@@ -522,8 +971,24 @@ task_params eval_llama_cmpl_schema(
          f->eval(ctx, data);
      }
  
 +    parse_glass_skull_steering(params, data);
 +    parse_glass_skull_direct_activation_steering(params, data);
++    parse_glass_skull_activation_patch(params, data);
 +
      // post-processing
      {
-+        if (params.steering.enabled && params.direct_activation_steering.enabled) {
-+            throw std::invalid_argument("Use either glass_skull.steering or glass_skull.direct_activation_steering, not both");
++        const int glass_request_modes =
++            (params.steering.enabled ? 1 : 0) +
++            (params.direct_activation_steering.enabled ? 1 : 0) +
++            (params.activation_patch.enabled ? 1 : 0);
++        if (glass_request_modes > 1) {
++            throw std::invalid_argument("Use only one of glass_skull.steering, glass_skull.direct_activation_steering, or glass_skull.activation_patch");
 +        }
 +
 +        if (params.has_request_steering() && params.n_cmpl != 1) {
@@ -2196,7 +2737,7 @@ index ed4bda241..bf9154478 100644
              // note: should be the slot's context and not the full context, but it's ok
              params.sampling.penalty_last_n = n_ctx_slot;
 diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
-index a9ebac013..4b8f681bb 100644
+index a9ebac013..bdba4ff4b 100644
 --- a/tools/server/server-task.cpp
 +++ b/tools/server/server-task.cpp
 @@ -10,6 +10,8 @@
@@ -2208,7 +2749,7 @@ index a9ebac013..4b8f681bb 100644
  using json = nlohmann::ordered_json;
  
  //
-@@ -27,6 +29,42 @@ json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_
+@@ -27,6 +29,96 @@ json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_
      return data;
  }
  
@@ -2248,10 +2789,64 @@ index a9ebac013..4b8f681bb 100644
 +    };
 +}
 +
++static json activation_patch_patches_to_json(const std::vector<task_params::activation_patch_params::patch> & patches) {
++    json data = json::array();
++    for (const auto & patch : patches) {
++        data.push_back(json{
++            {"mode", patch.mode},
++            {"layer", patch.layer},
++            {"token_range", {patch.token_start, patch.token_end}},
++            {"source_token_range", {patch.source_token_start, patch.source_token_end}},
++            {"node_range", {patch.node_start, patch.node_end}},
++            {"strength", patch.strength},
++        });
++    }
++    return data;
++}
++
++static json activation_patch_source_vectors_to_json(const std::vector<task_params::activation_patch_params::source_vector> & vectors) {
++    json data = json::array();
++    for (const auto & vector : vectors) {
++        data.push_back(json{
++            {"layer", vector.layer},
++            {"token_index", vector.token_index},
++            {"stream", vector.stream},
++            {"n_values", vector.vector.size()},
++        });
++    }
++    return data;
++}
++
++static json activation_patch_hook_to_json(const task_params::activation_patch_params & patching) {
++    json events = json::array();
++    for (const auto & hit : patching.hook_hits) {
++        events.push_back({
++            {"task_id", hit.task_id},
++            {"mode", hit.mode},
++            {"layer", hit.layer},
++            {"token_start", hit.token_start},
++            {"token_end", hit.token_end},
++            {"node_start", hit.node_start},
++            {"node_end", hit.node_end},
++            {"token_index", hit.token_index},
++            {"token_phase", hit.token_phase},
++            {"strength", hit.strength},
++            {"hit_count", hit.hit_count},
++        });
++    }
++
++    return {
++        {"mechanism", "affine_resid_pre_patch"},
++        {"activation_space", "resid_pre"},
++        {"total_hit_count", patching.hook_total_hit_count},
++        {"events", std::move(events)},
++    };
++}
++
  json task_params::to_json(bool only_metrics) const {
      std::vector<std::string> samplers;
      samplers.reserve(sampling.samplers.size());
-@@ -40,7 +78,7 @@ json task_params::to_json(bool only_metrics) const {
+@@ -40,7 +132,7 @@ json task_params::to_json(bool only_metrics) const {
      }
  
      if (only_metrics) {
@@ -2260,7 +2855,7 @@ index a9ebac013..4b8f681bb 100644
              {"seed",                      sampling.seed},
              {"temperature",               sampling.temp},
              {"dynatemp_range",            sampling.dynatemp_range},
-@@ -82,6 +120,27 @@ json task_params::to_json(bool only_metrics) const {
+@@ -82,6 +174,37 @@ json task_params::to_json(bool only_metrics) const {
              {"backend_sampling",          sampling.backend_sampling},
              {"lora",                      lora},
          };
@@ -2284,11 +2879,21 @@ index a9ebac013..4b8f681bb 100644
 +                res["glass_skull.direct_activation_steering"]["hook"] = direct_activation_hook_to_json(direct_activation_steering);
 +            }
 +        }
++        if (activation_patch.enabled) {
++            res["glass_skull.activation_patch"] = {
++                {"enabled", activation_patch.enabled},
++                {"patches", activation_patch_patches_to_json(activation_patch.patches)},
++                {"source_vectors", activation_patch_source_vectors_to_json(activation_patch.source_vectors)},
++            };
++            if (activation_patch.hook_total_hit_count > 0 || !activation_patch.hook_hits.empty()) {
++                res["glass_skull.activation_patch"]["hook"] = activation_patch_hook_to_json(activation_patch);
++            }
++        }
 +        return res;
      }
  
      auto grammar_triggers = json::array();
-@@ -90,7 +149,7 @@ json task_params::to_json(bool only_metrics) const {
+@@ -90,7 +213,7 @@ json task_params::to_json(bool only_metrics) const {
          grammar_triggers.push_back(ct.to_json());
      }
  
@@ -2297,7 +2902,7 @@ index a9ebac013..4b8f681bb 100644
          {"seed",                      sampling.seed},
          {"temperature",               sampling.temp},
          {"dynatemp_range",            sampling.dynatemp_range},
-@@ -139,6 +198,31 @@ json task_params::to_json(bool only_metrics) const {
+@@ -139,6 +262,41 @@ json task_params::to_json(bool only_metrics) const {
          {"backend_sampling",          sampling.backend_sampling},
          {"lora",                      lora},
      };
@@ -2322,6 +2927,16 @@ index a9ebac013..4b8f681bb 100644
 +            glass_skull["direct_activation_steering"]["hook"] = direct_activation_hook_to_json(direct_activation_steering);
 +        }
 +    }
++    if (activation_patch.enabled) {
++        glass_skull["activation_patch"] = {
++            {"enabled", activation_patch.enabled},
++            {"patches", activation_patch_patches_to_json(activation_patch.patches)},
++            {"source_vectors", activation_patch_source_vectors_to_json(activation_patch.source_vectors)},
++        };
++        if (activation_patch.hook_total_hit_count > 0 || !activation_patch.hook_hits.empty()) {
++            glass_skull["activation_patch"]["hook"] = activation_patch_hook_to_json(activation_patch);
++        }
++    }
 +    if (!glass_skull.empty()) {
 +        res["glass_skull"] = glass_skull;
 +    }
@@ -2329,7 +2944,7 @@ index a9ebac013..4b8f681bb 100644
  }
  
  //
-@@ -1487,6 +1571,47 @@ json server_task_result_rerank::to_json() {
+@@ -1487,6 +1645,47 @@ json server_task_result_rerank::to_json() {
      };
  }
  
@@ -2378,7 +2993,7 @@ index a9ebac013..4b8f681bb 100644
  // server_task_result_error
  //
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
-index 293bdf053..b65122ea8 100644
+index 293bdf053..13f108360 100644
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
 @@ -7,6 +7,8 @@
@@ -2401,7 +3016,7 @@ index 293bdf053..b65122ea8 100644
  };
  
  // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
-@@ -67,6 +73,52 @@ struct task_params {
+@@ -67,6 +73,94 @@ struct task_params {
  
      std::map<int, float> lora; // mapping adapter ID -> scale
  
@@ -2444,6 +3059,48 @@ index 293bdf053..b65122ea8 100644
 +    };
 +    direct_activation_steering_params direct_activation_steering;
 +
++    struct activation_patch_params {
++        struct source_vector {
++            int32_t layer = -1;
++            int32_t token_index = -1;
++            std::string stream = "resid_pre";
++            std::vector<float> vector;
++        };
++
++        struct patch {
++            std::string mode = "add_delta";
++            int32_t layer = -1;
++            int32_t token_start = 0;
++            int32_t token_end = 0;
++            int32_t source_token_start = 0;
++            int32_t source_token_end = 0;
++            int32_t node_start = -1;
++            int32_t node_end = -1;
++            float strength = 0.0f;
++        };
++
++        struct hook_hit {
++            int32_t task_id = -1;
++            std::string mode;
++            int32_t layer = -1;
++            int32_t token_start = -1;
++            int32_t token_end = -1;
++            int32_t node_start = -1;
++            int32_t node_end = -1;
++            int32_t token_index = -1;
++            std::string token_phase;
++            float strength = 0.0f;
++            int32_t hit_count = 0;
++        };
++
++        bool enabled = false;
++        std::vector<patch> patches;
++        std::vector<source_vector> source_vectors;
++        std::vector<hook_hit> hook_hits;
++        int32_t hook_total_hit_count = 0;
++    };
++    activation_patch_params activation_patch;
++
 +    struct glass_trace_params {
 +        std::vector<int32_t> layers;
 +        int32_t top_k = 8;
@@ -2454,18 +3111,18 @@ index 293bdf053..b65122ea8 100644
      std::vector<std::string> antiprompt;
      std::vector<std::string> response_fields;
  
-@@ -97,6 +149,10 @@ struct task_params {
+@@ -97,6 +191,10 @@ struct task_params {
  
      json format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const;
      json to_json(bool only_metrics = false) const;
 +
 +    bool has_request_steering() const {
-+        return steering.enabled || direct_activation_steering.enabled;
++        return steering.enabled || direct_activation_steering.enabled || activation_patch.enabled;
 +    }
  };
  
  // struct for tracking the state of a task (e.g., for streaming)
-@@ -172,6 +228,8 @@ struct server_task {
+@@ -172,6 +270,8 @@ struct server_task {
      // used by SERVER_TASK_TYPE_SET_LORA
      std::map<int, float> set_lora; // mapping adapter ID -> scale
  
@@ -2474,7 +3131,7 @@ index 293bdf053..b65122ea8 100644
      server_task() = default;
  
      server_task(server_task_type type) : type(type) {}
-@@ -238,6 +296,11 @@ struct server_task {
+@@ -238,6 +338,11 @@ struct server_task {
              copy.params.sampling.seed += (uint32_t)child_tasks.size() + 1;
          }
  
@@ -2486,7 +3143,7 @@ index 293bdf053..b65122ea8 100644
          child_tasks.push_back(std::move(copy));
      }
  
-@@ -490,6 +553,25 @@ struct server_task_result_rerank : server_task_result {
+@@ -490,6 +595,25 @@ struct server_task_result_rerank : server_task_result {
      virtual json to_json() override;
  };
  
@@ -2512,7 +3169,7 @@ index 293bdf053..b65122ea8 100644
  struct server_task_result_error : server_task_result {
      error_type err_type = ERROR_TYPE_SERVER;
      std::string err_msg;
-@@ -565,6 +647,14 @@ struct server_task_result_control : server_task_result {
+@@ -565,6 +689,14 @@ struct server_task_result_control : server_task_result {
      }
  };
  
@@ -2557,10 +3214,10 @@ index dd4b1c507..b04d8ccdf 100644
      ctx_http.post("/v1/completions",           ex_wrapper(routes.post_completions_oai));
 diff --git a/tools/server/tests/unit/test_glass_skull.py b/tools/server/tests/unit/test_glass_skull.py
 new file mode 100644
-index 000000000..dc4bb0a65
+index 000000000..cce8058a5
 --- /dev/null
 +++ b/tools/server/tests/unit/test_glass_skull.py
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,546 @@
 +import math
 +
 +import pytest
@@ -2707,11 +3364,33 @@ index 000000000..dc4bb0a65
 +    assert res.status_code == 200
 +    parsed = res.body["generation_settings"]["glass_skull"]["direct_activation_steering"]
 +    assert parsed["enabled"] is True
-+    assert parsed["strength"] == -0.2
++    assert parsed["strength"] == pytest.approx(-0.2)
 +    assert parsed["direction"] == "away"
 +    assert parsed["token_scope"] == "generated"
 +    assert [target["node_id"] for target in parsed["targets"]] == ["L0-N0", "L0-N1"]
 +    assert "hook" not in parsed
++
++    res = server.make_request("POST", "/completion", data={
++        "prompt": "hello",
++        "n_predict": 0,
++        "verbose": True,
++        "glass_skull": {
++            "direct_activation_steering": {
++                "enabled": True,
++                "targets": [],
++                "direction": "Toward",
++                "strength": 0.4,
++                "token_scope": "all",
++            },
++        },
++    })
++    assert res.status_code == 200
++    parsed = res.body["generation_settings"]["glass_skull"]["direct_activation_steering"]
++    assert parsed["enabled"] is True
++    assert parsed["targets"] == []
++    assert parsed["direction"] == "toward"
++    assert parsed["strength"] == pytest.approx(0.4)
++    assert parsed["token_scope"] == "all"
 +
 +
 +def test_glass_skull_direct_activation_steering_metadata_alternate_and_validation():
@@ -2736,7 +3415,7 @@ index 000000000..dc4bb0a65
 +    })
 +    assert res.status_code == 200
 +    parsed = res.body["generation_settings"]["glass_skull"]["direct_activation_steering"]
-+    assert parsed["strength"] == 0.4
++    assert parsed["strength"] == pytest.approx(0.4)
 +    assert [target["node_id"] for target in parsed["targets"]] == ["L0-N0", "L0-N1"]
 +
 +    res = server.make_request("POST", "/completion", data={
@@ -2807,6 +3486,192 @@ index 000000000..dc4bb0a65
 +    assert "overlapping target ranges" in overlapping_range.body["error"]["message"]
 +
 +
++def test_glass_skull_activation_patch_contract_and_request_parsing():
++    global server
++    server.start()
++
++    info = server.make_request("GET", "/glass-skull/info")
++    assert info.status_code == 200
++    patching = info.body["capabilities"]["activation_patch"]
++    assert patching["supported"] is True
++    assert patching["mechanism"] == "affine_resid_pre_patch"
++    assert patching["contract"]["request"] == "glass_skull.activation_patch"
++    assert patching["contract"]["openai_compatible_alternate"] == "metadata.glass_skull.activation_patch"
++    assert patching["contract"]["modes"] == "zero|scale|add_delta|replace|blend"
++
++    for mode in ["zero", "scale", "add_delta"]:
++        res = server.make_request("POST", "/completion", data={
++            "prompt": "hello",
++            "n_predict": 0,
++            "verbose": True,
++            "glass_skull": {
++                "activation_patch": {
++                    "enabled": True,
++                    "patches": [{
++                        "mode": mode,
++                        "layer": 0,
++                        "token_range": [0, 0],
++                        "source_token_range": [0, 0],
++                        "node_range": [0, 0],
++                        "strength": 0.5,
++                    }],
++                    "source_vectors": [],
++                },
++            },
++        })
++        assert res.status_code == 200
++        parsed = res.body["generation_settings"]["glass_skull"]["activation_patch"]
++        assert parsed["enabled"] is True
++        assert parsed["patches"][0]["mode"] == mode
++        assert parsed["patches"][0]["layer"] == 0
++        assert parsed["patches"][0]["token_range"] == [0, 0]
++        assert parsed["source_vectors"] == []
++
++
++def test_glass_skull_activation_patch_replace_and_blend_require_source_vectors():
++    global server
++    server.start()
++    n_embd = server.make_request("GET", "/glass-skull/info").body["meta"]["n_embd"]
++
++    for mode in ["replace", "blend"]:
++        missing = server.make_request("POST", "/completion", data={
++            "prompt": "hello",
++            "n_predict": 0,
++            "glass_skull": {
++                "activation_patch": {
++                    "enabled": True,
++                    "patches": [{
++                        "mode": mode,
++                        "layer": 0,
++                        "token_range": [0, 0],
++                        "source_token_range": [0, 0],
++                        "node_range": [0, 0],
++                        "strength": 0.5,
++                    }],
++                    "source_vectors": [],
++                },
++            },
++        })
++        assert missing.status_code == 400
++        assert "source_vectors" in missing.body["error"]["message"]
++
++        ok = server.make_request("POST", "/completion", data={
++            "prompt": "hello",
++            "n_predict": 0,
++            "verbose": True,
++            "metadata": {
++                "glass_skull": {
++                    "activation_patch": {
++                        "enabled": True,
++                        "patches": [{
++                            "mode": mode,
++                            "layer": 0,
++                            "token_range": [0, 0],
++                            "source_token_range": [0, 0],
++                            "node_range": [0, 0],
++                            "strength": 0.5,
++                        }],
++                        "source_vectors": [{
++                            "layer": 0,
++                            "token_index": 0,
++                            "stream": "resid_pre",
++                            "vector": [0.0] * n_embd,
++                        }],
++                    },
++                },
++            },
++        })
++        assert ok.status_code == 200
++        parsed = ok.body["generation_settings"]["glass_skull"]["activation_patch"]
++        assert parsed["patches"][0]["mode"] == mode
++        assert parsed["source_vectors"][0]["n_values"] == n_embd
++
++
++def test_glass_skull_activation_patch_validation_errors():
++    global server
++    server.start()
++
++    invalid_mode = server.make_request("POST", "/completion", data={
++        "prompt": "hello",
++        "n_predict": 0,
++        "glass_skull": {
++            "activation_patch": {
++                "enabled": True,
++                "patches": [{
++                    "mode": "bad",
++                    "layer": 0,
++                    "token_range": [0, 0],
++                    "node_range": [0, 0],
++                    "strength": 0.5,
++                }],
++            },
++        },
++    })
++    assert invalid_mode.status_code == 400
++    assert "zero|scale|add_delta|replace|blend" in invalid_mode.body["error"]["message"]
++
++    bad_range = server.make_request("POST", "/completion", data={
++        "prompt": "hello",
++        "n_predict": 0,
++        "glass_skull": {
++            "activation_patch": {
++                "enabled": True,
++                "patches": [{
++                    "mode": "zero",
++                    "layer": 0,
++                    "token_range": [3, 2],
++                    "node_range": [0, 0],
++                    "strength": 0.5,
++                }],
++            },
++        },
++    })
++    assert bad_range.status_code == 400
++    assert "token_range" in bad_range.body["error"]["message"]
++
++
++def _patch_hook_events(response_body):
++    parsed = response_body["generation_settings"]["glass_skull"]["activation_patch"]
++    hook = parsed["hook"]
++    assert hook["mechanism"] == "affine_resid_pre_patch"
++    assert hook["activation_space"] == "resid_pre"
++    assert hook["total_hit_count"] > 0
++    assert hook["events"]
++    return hook["events"]
++
++
++def test_glass_skull_activation_patch_zero_hook_hits_prompt_token():
++    global server
++    server.start()
++
++    res = server.make_request("POST", "/completion", data={
++        "prompt": "hello",
++        "n_predict": 1,
++        "verbose": True,
++        "glass_skull": {
++            "activation_patch": {
++                "enabled": True,
++                "patches": [{
++                    "mode": "zero",
++                    "layer": 0,
++                    "token_range": [0, 0],
++                    "source_token_range": [0, 0],
++                    "node_range": [0, 0],
++                    "strength": 1.0,
++                }],
++                "source_vectors": [],
++            },
++        },
++    })
++    assert res.status_code == 200
++    events = _patch_hook_events(res.body)
++    assert {event["mode"] for event in events} == {"zero"}
++    assert {event["layer"] for event in events} == {0}
++    assert {event["node_start"] for event in events} == {0}
++    assert {event["node_end"] for event in events} == {0}
++    assert {event["token_index"] for event in events} == {0}
++
++
 +def _direct_hook_events(response_body):
 +    parsed = response_body["generation_settings"]["glass_skull"]["direct_activation_steering"]
 +    hook = parsed["hook"]
@@ -2841,7 +3706,7 @@ index 000000000..dc4bb0a65
 +    assert {event["node_start"] for event in events} == {0}
 +    assert {event["node_end"] for event in events} == {0}
 +    assert {event["token_phase"] for event in events} == {"prompt"}
-+    assert {event["signed_delta"] for event in events} == {0.4}
++    assert sorted({event["signed_delta"] for event in events}) == pytest.approx([0.4])
 +    assert all(event["token_index"] < res.body["tokens_evaluated"] for event in events)
 +
 +

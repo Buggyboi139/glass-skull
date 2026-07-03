@@ -11,6 +11,7 @@ TOKEN_SCOPE_ALIASES = {
     "prompt tokens": "prompt",
     "generated tokens": "generated",
 }
+MAX_DIRECT_ACTIVATION_STEERING_TARGETS = 10
 
 
 def _node_validation_error(value: str) -> ValueError:
@@ -39,10 +40,19 @@ def _split_targets(raw: str | Iterable[Any]) -> list[str]:
     return [str(part).strip() for part in raw if str(part).strip()]
 
 
+def _validate_target_count(targets: list[Any]) -> None:
+    if len(targets) > MAX_DIRECT_ACTIVATION_STEERING_TARGETS:
+        raise ValueError(
+            f"At most {MAX_DIRECT_ACTIVATION_STEERING_TARGETS} direct activation steering targets are supported "
+            f"for one request; received {len(targets)}."
+        )
+
+
 def parse_activation_node_ids(raw: str | Iterable[Any]) -> list[dict[str, Any]]:
     parts = _split_targets(raw)
     if not parts:
         raise ValueError("At least one activation node ID is required.")
+    _validate_target_count(parts)
 
     targets: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -79,7 +89,8 @@ def _ranges_overlap(left: dict[str, Any], right: dict[str, Any]) -> bool:
 
 def _coerce_targets(targets: str | Iterable[Any]) -> list[dict[str, Any]]:
     if isinstance(targets, str):
-        return parse_activation_node_ids(targets)
+        parts = _split_targets(targets)
+        return parse_activation_node_ids(parts) if parts else []
 
     resolved: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -102,8 +113,7 @@ def _coerce_targets(targets: str | Iterable[Any]) -> list[dict[str, Any]]:
             raise ValueError(f"Overlapping activation node ranges are not allowed for {merged['node_id']!r}.")
         seen.add(merged["node_id"])
         resolved.append(merged)
-    if not resolved:
-        raise ValueError("At least one activation node ID is required.")
+        _validate_target_count(resolved)
     return resolved
 
 

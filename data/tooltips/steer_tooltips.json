@@ -1,184 +1,37 @@
 {
-  "compare_patched_vs_baseline": {
-    "control_id": "compare_patched_vs_baseline",
-    "explanation": "Compare patched vs baseline is a button in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Current target prompt and active patch recipe. Use it to run a baseline and patched output for side-by-side comparison.",
-    "title": "Compare patched vs baseline",
-    "warning_if_any": "It performs two generations, so runtime and model variance both increase."
-  },
   "direct_steering_direction": {
     "control_id": "direct_steering_direction",
-    "explanation": "Direction is a dropdown in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
+    "explanation": "Direction is a dropdown in the Steer workflow. Changing it updates direct activation steering for the next local run.",
     "practical_use": "Typical values: Toward or Away. Use Toward for positive steering and Away for negative steering.",
     "title": "Direction",
     "warning_if_any": "Away sends a negative strength, so verify direction before running."
   },
   "direct_steering_enabled": {
     "control_id": "direct_steering_enabled",
-    "explanation": "Enable Direct Steering is a toggle in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
+    "explanation": "Enable Direct Steering is a toggle in the Steer workflow. Changing it updates direct activation steering for the next local run.",
     "practical_use": "Typical values: Off until targets validate and the backend advertises support. Use it to include direct activation steering in the next local chat request.",
     "title": "Enable Direct Steering",
     "warning_if_any": "Unsupported backends reject the request rather than falling back."
   },
   "direct_steering_strength": {
     "control_id": "direct_steering_strength",
-    "explanation": "Strength is a slider in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
+    "explanation": "Strength is a slider in the Steer workflow. Changing it updates direct activation steering for the next local run.",
     "practical_use": "Typical values: 0.0 to 2.0; default 0.4. Increase it for stronger direct activation steering or reduce it for subtler changes.",
     "title": "Strength",
     "warning_if_any": "High strength can degrade coherence or overpower the base model."
   },
   "direct_steering_targets": {
     "control_id": "direct_steering_targets",
-    "explanation": "Target Node IDs is a text area in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
+    "explanation": "Target Node IDs is a text area in the Steer workflow. Changing it updates direct activation steering for the next local run.",
     "practical_use": "Typical values: L36-N175, L40-N18, or one ID per line. Use it to choose Activation Map nodes as steering targets.",
     "title": "Target Node IDs",
     "warning_if_any": "Malformed IDs are rejected before a request is sent."
   },
   "direct_steering_token_scope": {
     "control_id": "direct_steering_token_scope",
-    "explanation": "Token Scope is a dropdown in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
+    "explanation": "Token Scope is a dropdown in the Steer workflow. Changing it updates direct activation steering for the next local run.",
     "practical_use": "Typical values: All tokens, Prompt tokens, or Generated tokens. Use it to choose where the direct activation steering applies.",
     "title": "Token Scope",
     "warning_if_any": "A scope that misses the relevant tokens may produce little visible change."
-  },
-  "patch_layer": {
-    "control_id": "patch_layer",
-    "explanation": "Patch layer is a dropdown in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Any layer captured in the source trace. Use it to choose which layer's activation slice the patch modifies.",
-    "title": "Patch layer",
-    "warning_if_any": "Layer effects vary by model; a layer that works for one behavior may do little for another."
-  },
-  "patch_mode": {
-    "control_id": "patch_mode",
-    "explanation": "Patch mode is a dropdown in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: blend, replace, add_delta, scale, or zero. Use it to choose how source activations modify target activations.",
-    "title": "Patch mode",
-    "warning_if_any": "Replace and zero are strong interventions and can produce brittle outputs."
-  },
-  "patch_node_end": {
-    "control_id": "patch_node_end",
-    "explanation": "Node/channel end is a text input in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Blank for all channels, or an index after the start. Use it to close the channel range for a targeted patch.",
-    "title": "Node/channel end",
-    "warning_if_any": "Invalid ranges are rejected and overly wide ranges can obscure causality."
-  },
-  "patch_node_start": {
-    "control_id": "patch_node_start",
-    "explanation": "Node/channel start is a text input in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Blank for all channels, or a zero-based channel index. Use it to limit the patch to a specific activation channel range.",
-    "title": "Node/channel start",
-    "warning_if_any": "Narrow ranges are easier to inspect but may miss distributed behavior."
-  },
-  "patch_recipe_load": {
-    "control_id": "patch_recipe_load",
-    "explanation": "Load recipe is a dropdown in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Any saved activation patch recipe. Use it to activate a saved patch recipe for the next patched generation.",
-    "title": "Load recipe",
-    "warning_if_any": "A recipe built from old runs may not match the current source artifact."
-  },
-  "patch_recipe_name": {
-    "control_id": "patch_recipe_name",
-    "explanation": "Recipe name is a text input in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Names that include source run and layer. Use it to name the saved activation patch recipe.",
-    "title": "Recipe name",
-    "warning_if_any": "Reusing a name can replace an earlier recipe."
-  },
-  "patch_source_run": {
-    "control_id": "patch_source_run",
-    "explanation": "Source run is a dropdown in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: A saved single-message or batch run with trace rows. Use it to choose where activation values are copied or transformed from.",
-    "title": "Source run",
-    "warning_if_any": "Runs without captured activations cannot produce useful patch targets."
-  },
-  "patch_strength": {
-    "control_id": "patch_strength",
-    "explanation": "Patch strength is a slider in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: 0.0 to 2.0; default 0.35. Use it to scale the patch effect for blend, delta, and scale modes.",
-    "title": "Patch strength",
-    "warning_if_any": "Large values can destabilize generation or make comparisons less interpretable."
-  },
-  "patch_target_prompt": {
-    "control_id": "patch_target_prompt",
-    "explanation": "Target prompt is a text area in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: The prompt to run with the patch. Use it to edit the generation prompt for patched and comparison runs.",
-    "title": "Target prompt",
-    "warning_if_any": "Changing it after choosing runs can make the baseline comparison less direct."
-  },
-  "patch_target_run": {
-    "control_id": "patch_target_run",
-    "explanation": "Target/current run is a dropdown in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: A saved run you want to compare against or patch. Use it to provide the target prompt and baseline context for patch comparison.",
-    "title": "Target/current run",
-    "warning_if_any": "Using an unrelated target run can make comparisons misleading."
-  },
-  "patch_token_end": {
-    "control_id": "patch_token_end",
-    "explanation": "Token end is a number input in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: A token index at or after Token start. Use it to choose the final token in the activation patch span.",
-    "title": "Token end",
-    "warning_if_any": "Large spans can make the intervention harder to attribute."
-  },
-  "patch_token_start": {
-    "control_id": "patch_token_start",
-    "explanation": "Token start is a number input in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Zero-based token index. Use it to choose the first target token in the activation patch span.",
-    "title": "Token start",
-    "warning_if_any": "Choosing the wrong token span can patch irrelevant context."
-  },
-  "run_patched_generation": {
-    "control_id": "run_patched_generation",
-    "explanation": "Run patched generation is a button in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Current target prompt and active patch recipe. Use it to send one patched request to the local llama.cpp server.",
-    "title": "Run patched generation",
-    "warning_if_any": "It requires server-side activation patch support."
-  },
-  "save_patch_recipe": {
-    "control_id": "save_patch_recipe",
-    "explanation": "Save patch recipe is a button in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: The currently valid patch settings. Use it to store the patch recipe under data/activation_patch_recipes.",
-    "title": "Save patch recipe",
-    "warning_if_any": "Invalid recipes cannot be saved and saved recipes do not include source trace files."
-  },
-  "steer_tab_clear": {
-    "control_id": "steer_tab_clear",
-    "explanation": "Clear Steer state is a button in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Built-in Steer defaults. Use it to reset only the Steer tab controls to defaults.",
-    "title": "Clear Steer state",
-    "warning_if_any": "It does not delete saved tab states, but unsaved Steer edits are discarded."
-  },
-  "steer_tab_load": {
-    "control_id": "steer_tab_load",
-    "explanation": "Load Steer state is a button in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Any saved Steer tab state. Use it to restore only Steer controls from the selected tab state.",
-    "title": "Load Steer state",
-    "warning_if_any": "Other tabs and the global workspace are not changed."
-  },
-  "steer_tab_load_name": {
-    "control_id": "steer_tab_load_name",
-    "explanation": "Load Steer state selector is a dropdown in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Any saved Steer tab state. Use it before pressing Load to choose which local Steer settings to restore.",
-    "title": "Load Steer state selector",
-    "warning_if_any": "Loading replaces only Steer tab settings, so unsaved Steer edits are lost."
-  },
-  "steer_tab_save": {
-    "control_id": "steer_tab_save",
-    "explanation": "Save Steer state is a button in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Current Steer tab state name. Use it to overwrite the selected Steer tab state with the current controls.",
-    "title": "Save Steer state",
-    "warning_if_any": "It overwrites that tab state; use Save As when you need a new copy."
-  },
-  "steer_tab_save_as": {
-    "control_id": "steer_tab_save_as",
-    "explanation": "Save Steer state as is a button in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: A short local name. Use it to create a separate saved Steer tab state.",
-    "title": "Save Steer state as",
-    "warning_if_any": "Reusing a name replaces the existing saved Steer state with that name."
-  },
-  "steer_tab_save_as_name": {
-    "control_id": "steer_tab_save_as_name",
-    "explanation": "Steer Save As name is a text input in the Steer workflow. Changing it updates how local steering or activation patching is configured.",
-    "practical_use": "Typical values: Names such as baseline_steer or high_strength_test. Use it to name the next Steer Save As target.",
-    "title": "Steer Save As name",
-    "warning_if_any": "Names are normalized for filesystem safety, so punctuation may become underscores."
   }
 }

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
+from typing import Any, MutableMapping
 from uuid import uuid4
 
 from .prompt_loader import PromptItem
 
 
-LOCAL_TABS = ["Run", "Map", "Steer", "Timeline", "Model", "Settings"]
+LOCAL_TABS = ["Run", "Map", "Steer", "Reports"]
+MAP_BATCH_HISTORY_LIMIT = 24
 
 
 def new_run_id(prefix: str = "run") -> str:
@@ -66,4 +69,165 @@ def dashboard_context(mode: str, run_id: str | None) -> dict[str, str]:
     return {
         "mode": mode,
         "run_id": run_id or "none",
+    }
+
+
+def _valid_map_batch_entries(state: MutableMapping[str, Any]) -> list[dict[str, Any]]:
+    history = state.get("map_batch_history")
+    if not isinstance(history, list):
+        return []
+    return [
+        entry
+        for entry in history
+        if isinstance(entry, dict) and isinstance(entry.get("artifact"), dict)
+    ]
+
+
+def _clamped_map_batch_index(state: MutableMapping[str, Any], total: int) -> int:
+    if total <= 0:
+        return -1
+    try:
+        index = int(state.get("map_batch_index", total - 1))
+    except (TypeError, ValueError):
+        index = total - 1
+    return min(max(index, 0), total - 1)
+
+
+def _artifact_run_id(artifact: dict[str, Any]) -> str:
+    return str(artifact.get("run_id") or "").strip()
+
+
+def append_map_batch_history(
+    state: MutableMapping[str, Any],
+    artifact: dict[str, Any],
+    *,
+    limit: int = MAP_BATCH_HISTORY_LIMIT,
+) -> None:
+    if not isinstance(artifact, dict) or not artifact:
+        return
+    run_id = _artifact_run_id(artifact)
+    if not run_id:
+        return
+
+    history = _valid_map_batch_entries(state)
+    history = [entry for entry in history if str(entry.get("run_id") or "") != run_id]
+    history.append({
+        "run_id": run_id,
+        "created_at": str(artifact.get("created_at") or ""),
+        "artifact": deepcopy(artifact),
+    })
+    if limit > 0:
+        history = history[-limit:]
+    state["map_batch_history"] = history
+    state["map_batch_index"] = len(history) - 1
+
+
+def seed_map_batch_history(state: MutableMapping[str, Any], artifact: dict[str, Any]) -> None:
+    run_id = _artifact_run_id(artifact) if isinstance(artifact, dict) else ""
+    history = _valid_map_batch_entries(state)
+    if run_id and any(str(entry.get("run_id") or "") == run_id for entry in history):
+        return
+    append_map_batch_history(state, artifact)
+
+
+def move_map_batch_history(state: MutableMapping[str, Any], delta: int) -> dict[str, Any]:
+    history = _valid_map_batch_entries(state)
+    if not history:
+        state["map_batch_history"] = []
+        state["map_batch_index"] = -1
+        return map_batch_navigation_state(state)
+    index = _clamped_map_batch_index(state, len(history))
+    state["map_batch_index"] = min(max(index + int(delta), 0), len(history) - 1)
+    return map_batch_navigation_state(state)
+
+
+def _format_batch_timestamp(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "timestamp unavailable"
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _short_run_id(run_id: str) -> str:
+    if not run_id:
+        return "run unavailable"
+    suffix = run_id.rsplit("_", 1)[-1]
+    return suffix[:12] if suffix else run_id[:12]
+
+
+def _prompt_count(artifact: dict[str, Any]) -> int:
+    summary = artifact.get("summary") if isinstance(artifact.get("summary"), dict) else {}
+    try:
+        count = int(summary.get("prompt_count"))
+        if count >= 0:
+            return count
+    except (TypeError, ValueError):
+        pass
+    prompts = artifact.get("prompts")
+    return len(prompts) if isinstance(prompts, list) else 0
+
+
+def _first_prompt_excerpt(artifact: dict[str, Any], limit: int) -> str:
+    prompts = artifact.get("prompts")
+    first = prompts[0] if isinstance(prompts, list) and prompts and isinstance(prompts[0], dict) else {}
+    text = " ".join(str(first.get("prompt") or "").split())
+    if not text:
+        return "prompt unavailable"
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return "." * max(limit, 0)
+    return text[: limit - 3].rstrip() + "..."
+
+
+def map_batch_navigation_state(
+    state: MutableMapping[str, Any],
+    *,
+    excerpt_limit: int = 88,
+) -> dict[str, Any]:
+    history = _valid_map_batch_entries(state)
+    total = len(history)
+    index = _clamped_map_batch_index(state, total)
+    state["map_batch_history"] = history
+    state["map_batch_index"] = index
+    if index < 0:
+        return {
+            "artifact": {},
+            "run_id": "",
+            "index": -1,
+            "total": 0,
+            "label": "Batch 0 / 0",
+            "timestamp": "timestamp unavailable",
+            "short_run_id": "run unavailable",
+            "prompt_count": 0,
+            "prompt_count_label": "0 prompts",
+            "first_prompt_excerpt": "prompt unavailable",
+            "can_previous": False,
+            "can_next": False,
+        }
+
+    entry = history[index]
+    artifact = entry["artifact"]
+    run_id = _artifact_run_id(artifact) or str(entry.get("run_id") or "")
+    prompt_count = _prompt_count(artifact)
+    prompt_count_label = f"{prompt_count} prompt{'s' if prompt_count != 1 else ''}"
+    return {
+        "artifact": artifact,
+        "run_id": run_id,
+        "index": index,
+        "total": total,
+        "label": f"Batch {index + 1} / {total}",
+        "timestamp": _format_batch_timestamp(artifact.get("created_at") or entry.get("created_at")),
+        "short_run_id": _short_run_id(run_id),
+        "prompt_count": prompt_count,
+        "prompt_count_label": prompt_count_label,
+        "first_prompt_excerpt": _first_prompt_excerpt(artifact, excerpt_limit),
+        "can_previous": index > 0,
+        "can_next": index < total - 1,
     }

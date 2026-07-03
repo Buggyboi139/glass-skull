@@ -1,123 +1,518 @@
-Glass Skull local-only architecture
-==================================
+# Operation Glass Skull - Future Agent Handoff
 
-Glass Skull is a local-only application. Models are run locally. llama.cpp is
-the execution backend. The app does not call remote model services and does not
-download model weights.
+This file is rebuilt from the working files in this repository. Do not treat old versions of this file, old chat context, or stale README claims as authoritative. When in doubt, inspect the source named here and update this handoff after making behavior changes.
 
-Local execution backend
------------------------
+## What This Project Is
 
-The normal runtime is a local llama.cpp server using a GGUF model selected by
-the user. Glass Skull stores the server URL, model alias, GGUF path, local
-llama-server path, and local llama-cvector-generator path in Streamlit session
-state through the Settings tab.
+Glass Skull is a local-only Streamlit cockpit for running GGUF models through llama.cpp, capturing patched llama.cpp trace data, visualizing activation paths, tagging activation-map nodes, and sending hook-level direct activation steering requests back to the same local server.
 
-The managed local source lives under:
+The app intentionally avoids hosted model APIs. Chat, trace, model metadata, steering, logs, run artifacts, reports, annotations, and workspaces are local.
 
-    managed/llama.cpp-glass/
+Primary entry points:
 
-The patch record lives under:
+- `main.py`: Streamlit application.
+- `run_glass_skull.sh`: launcher that sets up Python deps, runs checks, optionally starts managed llama.cpp, then launches Streamlit.
+- `scripts/setup_llama_cpp_glass.py`: clones/checks out llama.cpp at the pinned commit, applies the patch series, and builds `llama-server`.
+- `scripts/build_router_models.py`: generates the llama.cpp router preset from local GGUF files, excluding assistant/mmproj/eagle support files as selectable models.
+- `smoke_check.py`: broad regression/smoke suite for the Python app contracts.
+- `patches/llama.cpp-glass/0001-glass-skull-direct-activation-steering.patch`: repo-maintained llama.cpp patch.
 
-    patches/llama.cpp-glass/0001-glass-skull-per-request-steering.patch
+Minimal dependency set in `requirements.txt`: `streamlit`, `plotly`, `pandas`, `numpy`.
 
-Local environment patches are expected. They should be documented by keeping
-the patch file current, recording the managed llama.cpp commit, and verifying
-that the managed checkout can be reversed or rebuilt from that patch record.
+## Runtime Shape
 
-Core workflow
--------------
+The normal local workflow is:
 
-1. A user enters a prompt or batch of prompts in the Run tab.
-2. Glass Skull sends chat requests to the configured local llama.cpp server.
-3. When tracing is enabled, Glass Skull also calls the local
-   /glass-skull/trace endpoint.
-4. The trace payload is normalized into run-artifact rows preserving run id,
-   batch id, prompt id, token id/token index, label, layer, stream, token text,
-   activation norm, top dimensions, optional vectors, trace source, and
-   unavailable-reason diagnostics.
-5. The app stores a local artifact with prompts, outputs, trace rows, behavior
-   scores, batch metadata, and error state.
-6. The Map tab turns the artifact into a canvas payload and visualizes local LLM
-   activity.
-7. The Steer tab prepares local control sets, generates GGUF control vectors,
-   and shows llama.cpp launch commands for steered runs.
-8. The Timeline tab compares behavior scores across local runs.
+1. Start the router-backed local llama.cpp server through `run_glass_skull.sh`, or point Settings at an already-running patched server.
+2. Choose the active router model from the Settings model dropdown. The dropdown is backed by `/v1/models` and cached in Streamlit session state because the router inventory only changes when the router restarts.
+3. Run a single prompt or batch from the Run tab.
+4. Optionally call `/glass-skull/trace` before generation to capture prompt tokens and `resid_pre` layer input activations.
+5. Generate through `/v1/chat/completions`, falling back to `/completion` only when the chat response has no usable assistant text.
+6. Persist a normalized run artifact under `data/experiments/<timestamp>_<run>/artifact.json`.
+7. Render the Map tab from the run artifact.
+8. Optionally select/tag nodes and use node IDs such as `L36-N175` as direct steering targets in the Steer tab.
+9. Write Markdown reports as `report.md` beside each artifact.
 
-Activation map contract
------------------------
+Default local paths are in `glass_skull/config.py` and `glass_skull/llama_paths.py`. There is no hardcoded default GGUF path in the Python app anymore. `GLASS_SKULL_DEFAULT_GGUF_MODEL_PATH` may provide an optional manual single-model default, but the launcher defaults to llama.cpp router mode and generates `data/generated/router_models.ini` from `/home/dsmason321/models/Best`. Managed llama.cpp defaults:
 
-Layers represent local model blocks from GGUF metadata or the highest traced
-layer returned by llama.cpp.
+- source: `managed/llama.cpp-glass`
+- build dir: `managed/llama.cpp-glass/build`
+- server: `managed/llama.cpp-glass/build/bin/llama-server`
+- pinned commit: `73618f27a801c0b8614ceaf3547d3c2a99baae14`
 
-The activation map is a guitar-neck/fret visualization of prompt-token activity
-through layers. It must preserve run id, batch id, prompt id, token id, and layer
-through the whole pipeline. It must never merge unrelated prompts or tokens into
-one pretty path.
+Runtime data is expected under `data/`.
 
-Nodes represent activation locations derived from real trace rows. With full
-vectors, nodes and edges are vector-backed. With top-dimension rows, nodes and
-edges are explicitly labeled as top-k approximations. With scalar-only rows, the
-renderer shows aggregate heatmap context only. It does not invent prompt paths.
+## Tabs And UI
 
-Activation paths are per prompt and per selected token. Adjacent layers may be
-connected only when the source rows share the same prompt id and token id. The
-default mode is:
+`glass_skull/ui_local.py` defines the active tab list as:
 
-- single_prompt when one prompt has available trace rows
-- batch_overlay when multiple prompts have available trace rows
-- aggregate_heatmap only when selected by the user or forced by aggregate-only
-  or scalar-only backend data
+- `Run`
+- `Map`
+- `Steer`
+- `Reports`
 
-In batch_overlay, each prompt gets its own path for the selected token. Fifteen
-unrelated prompts must show fifteen prompt paths, not one averaged or smeared
-trajectory.
+The older multi-backend framing is gone in practice. `normalize_chat_backend()` always canonicalizes to `llama.cpp`, and the displayed backend is `Local GGUF server (llama.cpp)`.
 
-Prompt path legends are UI chrome, not graph content. Persistent prompt legends
-must render outside the activation canvas so they never obscure Box 1 paths.
-Legend data should remain structured in the payload with prompt id, color,
-prompt excerpt, selected state, overflow count, and palette-reuse diagnostics.
+Important UI functions in `main.py`:
 
-The selected-layer detail row, or Box 2, is a heatmap view of the selected
-layer. It renders all visible nodes/clusters for that layer, not only the
-selected node. Node size and opacity must scale from normalized activation when
-available, or from selected-layer raw activation normalization as a fallback.
-Inactive nodes stay dim, while selected-node outlines must not suppress other
-active nodes.
+- `render_run_section()`: single-message and batch controls, trace toggle, generation controls.
+- `_run_single_prompt()`: trace then generate, persist artifact/report/log, update chat.
+- `_run_batch()`: run multiple prompts through `run_fuzz_experiment()`, persist artifact/report.
+- `render_map_section()`: build and render activation-map payload from the latest artifact.
+- `render_direct_activation_steering_panel()`: target-node text area, tag-based target selection, direction, strength, token scope, preview.
+- `render_reports_section()`: list saved reports.
+- `render_settings_expander()`: local server/model configuration.
 
-Box 2 must preserve prompt ownership metadata. In batch_overlay, nodes carry
-per-prompt activation entries and prompt colors. If multiple prompts activate
-the same node/cluster, the UI must show overlap honestly with explicit
-multi-prompt markers or equivalent metadata; it must not claim one prompt owns
-an overlapped node. In aggregate_heatmap, Box 2 uses heatmap intensity rather
-than prompt ownership colors.
+The visual style is custom CSS in `glass_skull/ui_theme.py`; the activation-map renderer is a large HTML/JS payload in `glass_skull/activation_map_view.py`.
 
-aggregate_heatmap is not a path mode. It shows activation density/cloud data and
-must not draw a single connected trajectory unless a future centroid feature is
-explicitly labeled as a centroid.
+## llama.cpp HTTP Contracts
 
-compare_prompts shows deltas between selected prompts. It does not combine
-prompt activations into a shared path.
+`glass_skull/llama_client.py` owns local HTTP calls and response validation.
 
-Heatmaps summarize activation density by layer/node/prompt context. They are
-diagnostic summaries, not causal proof and not prompt trajectories.
+Server health:
 
-Tooltips and diagnostics expose the exact selected source data: run id, batch id,
-prompt id, token id/token text, layer, node id, cluster id, activation,
-normalized activation, source fields, confidence, mode, edge method, and whether
-the visual element is real or approximate. If the backend trace is already
-aggregated, the UI must say that per-prompt paths are unavailable and render
-aggregate heatmap only.
+- `check_server()` calls `/v1/models`, then `/glass-skull/info`.
+- `LlamaServerStatus` records model IDs, raw router model items, Glass Skull availability, direct activation steering status, activation patch support, latency, and errors.
 
-Intentionally not supported
----------------------------
+Glass Skull info:
 
-The following systems are intentionally not supported in this repository:
+- `get_glass_info(base_url, model_alias)` calls `GET /glass-skull/info`, with `?model=<alias>` when an alias is provided.
+- The app recognizes direct activation steering as fully supported only when `/glass-skull/info` advertises `capabilities.direct_activation_steering` with:
+  - `supported: true`
+  - `mechanism: hook_level_activation_delta`
+  - contract text naming `glass_skull.direct_activation_steering`
+  - map identity matching Activation Map node IDs
+  - token scopes `all`, `prompt`, and `generated`
+  - `multiple_targets: true`
 
-- Hugging Face
-- TransformerLens
-- remote model providers
-- bundled model download tooling
+Trace:
 
-Models must be obtained and managed outside this repository, then pointed at
-through a local GGUF path and local llama.cpp server configuration.
+- `trace_glass_prompt()` calls `POST /glass-skull/trace`.
+- Payload includes `prompt`, optional `model`/`model_alias`, `layers`, `streams`, `max_new_tokens`/`max_tokens`, `top_k`, `with_pieces`, `include_vectors`, and a `capture` object.
+- The app requests `resid_pre` streams and usually includes vectors when the server advertises vector trace support.
+- Response validation accepts `tokens`, `trace_layers`, `layer_norms`, `layer_inputs`, `activations`, `logits`, and nested `prompt.traces[*].tokens/pieces`.
+
+Generation:
+
+- `chat_completion()` posts to `/v1/chat/completions` with a local system prompt that asks for direct concise answers and disables reasoning where the backend honors those flags.
+- It strips `<think>`, `<thinking>`, and trailing reasoning/analysis sections from returned text.
+- If chat returns no recognized content, it builds a legacy prompt and posts to `/completion`.
+- Direct activation steering and activation patch payloads are rejected client-side unless the server advertises the corresponding capability.
+
+Model alias resolution:
+
+- `_resolve_model_id()` prefers the configured alias.
+- If the alias is empty, `local`, or `default`, it chooses a real router model from `/v1/models`, preferring a loaded non-placeholder model and skipping placeholder IDs such as `default`.
+- `tokenize_content()` posts to `/tokenize`; when the app calls it, it includes the resolved router `model` field. This is required for llama.cpp router mode, which returns HTTP 400 when `/tokenize` has no model.
+
+## Direct Activation Steering
+
+Python-side steering code lives in `glass_skull/direct_activation_steering.py`.
+
+Supported target syntax:
+
+- Text targets: comma/newline separated node IDs, for example `L36-N175`.
+- Object targets: `node_id`/`nodeId`/`groupId`, optional `node_range`/`nodeRange`, optional `activation_value`/`activationValue`.
+- Node IDs are canonicalized as `L<layer>-N<node>`.
+- Duplicate target IDs are rejected.
+- Overlapping node ranges on the same layer are rejected.
+- `node_range` must be `[start, end]`, nonnegative, and start at the node named by `node_id`.
+
+Payload shape from `build_direct_activation_steering_payload()`:
+
+```json
+{
+  "enabled": true,
+  "targets": [{"node_id": "L36-N175", "layer": 36, "node": 175, "node_range": [175, 175]}],
+  "direction": "toward",
+  "strength": 0.4,
+  "token_scope": "all"
+}
+```
+
+Direction is normalized to `toward` or `away`. `away` converts the sent strength to a negative signed value. Token scope is normalized to `all`, `prompt`, or `generated`, with UI aliases accepted.
+
+Important behavior: the app keeps direct steering enabled by default. Empty target text is a no-op payload with an empty target set. Nonempty invalid targets block generation.
+
+Map-to-steer bridge:
+
+- `selected_activation_target_from_group()` converts an Activation Map node group into a direct steering target.
+- Map UI can set `map_steering_selected_target`; the Steer tab pre-fills the node ID when target text is empty.
+- Saved annotation tags can be resolved to node targets through `resolve_tagged_nodes()`.
+
+## Patched llama.cpp Contract
+
+The patch file adds three major server-side capabilities:
+
+- `/glass-skull/info`
+- `/glass-skull/trace`
+- direct activation steering through request metadata/body fields
+
+Direct steering request locations accepted by the patch:
+
+- nested request body: `glass_skull.direct_activation_steering`
+- top-level dotted request body: `glass_skull.direct_activation_steering`
+- OpenAI-compatible metadata alternate: `metadata.glass_skull.direct_activation_steering`
+- dotted metadata alternate: `metadata["glass_skull.direct_activation_steering"]`
+
+The patch advertises `capabilities.direct_activation_steering` as hook-level activation delta support:
+
+- Activation Map node IDs are 0-based layer IDs and embedding/channel dimensions.
+- Tensor stream is `resid_pre`.
+- Node ranges are inclusive.
+- Token scopes are `all`, `prompt`, `generated`.
+- Multiple targets are supported.
+- Steering is exclusive with legacy `glass_skull.steering`.
+- Request steering requires `n_cmpl`/`n` to be 1.
+- Prompt cache reuse and steered slot KV reuse are guarded off for request steering.
+
+The patch adds llama.cpp C API/runtime pieces including:
+
+- `llama_activation_delta_target`
+- `llama_activation_delta_hit`
+- `llama_set_activation_delta()`
+- `llama_clear_activation_delta()`
+- `llama_get_activation_delta_hits()`
+- graph input nodes named `glass_skull_activation_delta`
+
+Hook hit metadata is returned in generation settings when hits occur.
+
+The patch also retains legacy control-vector steering support under `glass_skull.steering`, but the app UI is centered on direct activation steering.
+
+## Run Artifact Schema
+
+`glass_skull/run_artifacts.py` defines the normalized artifact shape. Current `SCHEMA_VERSION` is `1`.
+
+Top-level artifact:
+
+- `schema_version`
+- `run_id`
+- `mode`
+- `backend`
+- `model`
+- `prompts`
+- `summary`
+- `created_at`
+
+Each prompt run stores:
+
+- `batch_id`
+- `prompt_id`
+- `label`
+- `prompt`
+- `output`
+- `error`
+- `elapsed_ms`
+- `metadata`
+- `trace_rows`
+
+Trace rows use `TRACE_COLUMNS`:
+
+- `run_id`, `batch_id`, `prompt_id`, `label`
+- `layer`, `stream`, `component`
+- `token_index`, `token_id`, `token`
+- `activation_norm`
+- `trace_available`, `trace_source`, `unavailable_reason`
+- `top_dims`, `vector`, `nodes`
+- `token_range`, `node_range`
+- `include_vectors_response`, `n_embd`
+
+`normalize_llama_trace()` prefers `layer_inputs`, falls back to `layer_norms`, extracts prompt token pieces from nested trace payloads, and carries vectors/top dimensions/nodes forward. If no usable trace rows exist, callers create `trace_unavailable_row()` so the artifact preserves the reason.
+
+Derived dataframes:
+
+- `activation_path_df()`
+- `batch_heatmap_df()`
+- `label_heatmap_df()`
+- `dimension_frequency_df()`
+
+## Activation Map
+
+Core map logic is in `glass_skull/activation_map.py`; rendering is in `glass_skull/activation_map_view.py`.
+
+Data modes:
+
+- `real_vectors`: trace rows include full activation vectors.
+- `top_dims_approx`: trace rows include top dimensions or nodes.
+- `scalar_layer_summary`: only scalar layer activation summaries are available.
+- `aggregated`: rows are prompt-level aggregated.
+- `unavailable`: no usable trace data.
+
+Visualization modes:
+
+- `single_prompt`
+- `batch_overlay`
+- `aggregate_heatmap`
+- `compare_prompts`
+
+Token selection modes:
+
+- `final_prompt_token`: default for map rendering. In batch overlay this chooses one path per prompt using each prompt's highest available token index. Different prompts may therefore render different token indices, and `rendererOptions.selectedTokenId` remains null.
+- `all_prompt_tokens`: renders all available prompt-token paths for aggregate coverage. This is useful for "which nodes mattered anywhere in the prompt," but it hides token-by-token causality.
+- `specific_token`: numeric token selection from the UI. This filters all prompts to the requested token index.
+
+Layer resolution is deliberately conservative:
+
+- Prefer layer IDs returned in real trace rows.
+- Fall back to artifact max layer fields.
+- Then backend info.
+- Then GGUF model metadata.
+- Finally layer 0.
+
+This prevents rendering fake empty tail layers when a trace only returned part of the model. Diagnostics include requested/returned/rendered layer ranges, backend/model layer counts, model identity mismatches, and stale-cache suspicion.
+
+Activation nodes are derived from vectors when possible; otherwise from `top_dims`. Edges use cosine similarity for real vectors and activation similarity otherwise. Aggregated node groups include prompt observations and annotation metadata.
+
+The map payload includes:
+
+- model metadata
+- batches
+- layers
+- node groups
+- activation paths
+- edges
+- heatmap rows
+- diagnostics
+- prompt legend/color plan
+- selected node details
+- compare-prompt summaries where applicable
+
+## Model And GGUF Context
+
+`glass_skull/gguf.py` implements direct GGUF metadata and tensor-index parsing with Python `struct`; it does not load model weights.
+
+`glass_skull/model_context.py` builds display-safe local GGUF context:
+
+- architecture
+- block count
+- trace layer count
+- next-token prediction layer count
+- embedding size
+- attention and KV heads
+- head dimension
+- MoE/expert metadata when present
+- context length
+- tensor count and total tensor elements
+- metadata KV count and GGUF version
+
+For models with `nextn_predict_layers`, trace layer count is `block_count - nextn_predict_layers` when that value is positive and less than block count.
+
+The app checks model identity between:
+
+- UI-selected GGUF path/name
+- backend `/glass-skull/info` model path/name
+- process command line for the managed llama-server binary
+
+If the backend model differs from the UI model, tracing is blocked and model-dependent state is invalidated.
+
+## Persistence And Data Layout
+
+Configured directories are in `glass_skull/config.py`:
+
+- `data/chats/`: saved local chat transcripts.
+- `data/experiments/`: run directories with artifacts, summaries, CSVs, reports.
+- `data/logs/`: SQLite log database and llama.cpp logs.
+- `data/prompt_sets/`: sample and uploaded prompt-set handling.
+- `data/activation_patch_recipes/`: saved activation patch recipes.
+- `data/workspaces/global/`: global workspace state.
+- `data/workspaces/tabs/`: per-tab state.
+- `data/tooltips/`: generated or cached UI tooltips.
+- `data/node_annotations/annotations.json`: node tags and notes.
+
+`glass_skull/experiment_store.py` handles run directories, JSON/JSONL/CSV writes, activation patch recipe storage, and latest artifact listing.
+
+`glass_skull/chat_store.py` stores chats as timestamped JSON files.
+
+`glass_skull/logger.py` writes SQLite run/observation/edge logs.
+
+`glass_skull/workspaces.py` persists selected session state globally or per tab. It intentionally has clear defaults for direct steering, model/settings, batch prompts, map options, activation patch controls, and behavior profile.
+
+## Node Annotations And Tags
+
+`glass_skull/node_annotations.py` stores model-scoped annotations in JSON.
+
+Annotation identity is based on model fingerprint when available. Otherwise it falls back to model name plus backend, which is lower confidence.
+
+Annotations include:
+
+- ID
+- model fingerprint/name/backend
+- layer
+- cluster ID
+- node ID
+- node range
+- tags
+- note
+- timestamps
+- `created_from` context
+
+Matching can be:
+
+- `exact`/high confidence by fingerprint and node/cluster
+- `approximate`/low confidence by model/backend fallback
+- `approximate`/medium confidence by matching node range
+- `none`
+
+Tags are normalized to lowercase. `resolve_tagged_nodes()` turns one or more tags into unique direct steering targets for the active model.
+
+## Behavior Scoring And Reports
+
+`glass_skull/behavior_profiles.py` defines simple term-count profiles:
+
+- `concise_helpfulness`
+- `refusal_reduction`
+- `direct_answering`
+
+`glass_skull/behavior_scoring.py` scores outputs by positive term hits, negative term hits, and optional length target proximity. Scores are lightweight heuristics for comparison, not an evaluation benchmark.
+
+`glass_skull/reports.py` writes Markdown reports with:
+
+- run metadata
+- trace summary
+- steering payload summary
+- prompt/output/error previews
+- optional extra JSON
+
+Reports are named `report.md` next to `artifact.json`.
+
+## Activation Patch Recipes
+
+`glass_skull/activation_patch.py` supports recipe construction and validation for a separate activation patch workflow. Modes are:
+
+- `replace`
+- `add_delta`
+- `scale`
+- `zero`
+- `blend`
+
+Recipes are stored through `experiment_store` under `data/activation_patch_recipes/`. Backend payload construction requires captured source activation vectors for `replace`, `add_delta`, and `blend`.
+
+This is distinct from direct activation steering. Direct steering is hook-level node delta injection by node ID. Activation patch recipes are source/target artifact-oriented and vector-dependent.
+
+## Prompt Loading And Batch Runs
+
+`glass_skull/prompt_loader.py` supports:
+
+- `.txt`: one prompt per nonempty line.
+- `.jsonl`: prompt records with optional label/metadata.
+- `.csv`: prompt/label records through `load_prompt_file_bytes()`.
+
+`glass_skull/ui_local.py` combines pasted lines, repeated prompt inputs, and uploads into `PromptItem` records. The current Streamlit uploader in `main.py` accepts `txt` and `jsonl`; CSV support exists in the loader but is not exposed by that uploader path.
+
+`glass_skull/fuzzing.py` runs local batch experiments. It requires `chat_backend == "llama.cpp"` and a server URL. For each prompt it:
+
+1. Generates text through `chat_completion()`.
+2. Optionally traces through `trace_glass_prompt()`.
+3. Normalizes trace rows or records a trace-unavailable row.
+4. Appends output records to JSONL.
+5. Writes artifact, report, and derived CSVs.
+
+## Launcher And Managed llama.cpp
+
+`run_glass_skull.sh`:
+
+- Creates `.venv` if missing.
+- Installs `requirements.txt` only when needed by default. `PIP_INSTALL_MODE=always` forces installation and `SKIP_PIP_INSTALL=1` skips it.
+- Runs `python -m compileall main.py glass_skull scripts smoke_check.py`.
+- Runs `python smoke_check.py` in an isolated temp data dir unless `SKIP_SMOKE_CHECK=1`.
+- Starts llama.cpp unless `START_LLAMA_CPP=0`.
+- Defaults to `managed/llama.cpp-glass/build/bin/llama-server`.
+- Defaults to router mode (`LLAMA_ROUTER_MODE=1`), generates a router preset from `LLAMA_MODELS_DIR`, and starts llama.cpp with `--models-preset`, `--models-max`, and `--models-autoload`.
+- Starts llama.cpp under `setsid` and terminates the whole process group on exit so both the router parent and spawned model workers are cleaned up.
+- Starts thinking disabled in the actual llama-server command via `--reasoning off` and `--reasoning-budget 0`.
+- Refuses to start if another llama.cpp process or target port appears active.
+- Checks `/v1/models`, chooses a real non-placeholder router model, then verifies trace activation support via `/glass-skull/info?model=<alias>`.
+- Launches Streamlit.
+
+Default router-mode managed llama-server command shape:
+
+```bash
+setsid managed/llama.cpp-glass/build/bin/llama-server \
+  --models-preset data/generated/router_models.ini \
+  --models-max 1 \
+  --models-autoload \
+  --no-warmup \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --offline \
+  --reasoning off \
+  --reasoning-budget 0
+```
+
+Single-model fallback is still available with `LLAMA_ROUTER_MODE=0` and `LLAMA_MODEL_PATH=/path/to/model.gguf`; `LLAMA_MODEL_ALIAS` is optional and only passed as `--alias` when nonempty.
+
+Important environment variables:
+
+- `START_LLAMA_CPP`
+- `LLAMA_ROUTER_MODE`
+- `LLAMA_MODELS_DIR`
+- `LLAMA_MODELS_PRESET`
+- `LLAMA_MODELS_MAX`
+- `LLAMA_ROUTER_AUTOGENERATE_PRESET`
+- `LLAMA_MODEL_PATH`
+- `LLAMA_MODEL_ALIAS`
+- `LLAMA_HOST`
+- `LLAMA_PORT`
+- `LLAMA_SERVER_BIN`
+- `LLAMA_LOG_FILE`
+- `LLAMA_EXTRA_ARGS`
+- `LLAMA_N_GPU_LAYERS`
+- `SKIP_PIP_INSTALL`
+- `PIP_INSTALL_MODE`
+- `SKIP_SMOKE_CHECK`
+- `STREAMLIT_SERVER_HEADLESS`
+- `STREAMLIT_SERVER_PORT`
+- `STREAMLIT_SERVER_ADDRESS`
+
+`scripts/setup_llama_cpp_glass.py`:
+
+- Clones llama.cpp if needed.
+- Requires a clean managed checkout before patching.
+- Checks out branch `glass-skull/direct-activation-steering` at `DEFAULT_LLAMA_CPP_COMMIT` from `glass_skull/llama_paths.py`.
+- Applies all patches under `patches/llama.cpp-glass/`.
+- Commits the applied patch inside the managed clone.
+- Builds `llama-server` with CMake, Vulkan enabled, server/tools enabled.
+
+## Validation
+
+Use these commands from the repo root:
+
+```bash
+python -m pytest tests -q
+python -m compileall main.py glass_skull scripts smoke_check.py
+python smoke_check.py
+bash -n run_glass_skull.sh
+```
+
+The smoke check stubs llama.cpp HTTP calls and covers:
+
+- GGUF tensor parsing.
+- trace normalization.
+- run artifact generation.
+- activation map payloads and rendering contracts.
+- layer-count and stale-cache diagnostics.
+- model/backend identity invalidation.
+- single-run trace failure reason preservation.
+- behavior scoring and timelines.
+- workspace round trips.
+- tooltip contracts.
+- direct activation steering parsing/capability detection/request payloads.
+- absence of visible legacy steering workflow.
+- node annotation/tag round trips.
+- report writing.
+- activation patch recipe round trips.
+- router-first launcher defaults, generated model presets, and absence of hardcoded Python GGUF defaults.
+
+Patch-level llama.cpp tests are embedded in the patch under `tools/server/tests/unit/test_glass_skull.py`; they are for the managed llama.cpp checkout, not the Python smoke suite.
+
+## Editing Guidance
+
+- Treat the app as local-only unless the user explicitly asks for a broader backend.
+- Preserve the direct activation steering contract: Activation Map node IDs must map directly to `resid_pre` hook coordinates.
+- Do not reintroduce legacy visible control-vector steering as the main app workflow.
+- Keep trace/model layer handling conservative; do not invent empty layers beyond returned trace rows.
+- When changing artifact structure, update `TRACE_COLUMNS`, map payload construction, reports, smoke checks, and any derived CSV code together.
+- When changing steering semantics, update both Python validation and the llama.cpp patch contract/tests.
+- When touching model identity, preserve invalidation behavior so stale artifacts from another model are not rendered as current.
+- Runtime `data/` outputs are local artifacts; tracked samples and source-controlled defaults are the exceptions.
+- Be careful with user worktree changes. This repo is often dirty while being actively developed; do not revert unrelated edits.

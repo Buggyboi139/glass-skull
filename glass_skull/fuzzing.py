@@ -18,6 +18,7 @@ from .run_artifacts import (
     normalize_llama_trace,
     trace_unavailable_row,
 )
+from .reports import write_run_report
 
 
 def run_fuzz_experiment(
@@ -37,7 +38,10 @@ def run_fuzz_experiment(
     backend_info: dict[str, Any] | None = None,
     run_id: str | None = None,
     mode: str = "fuzz",
+    direct_activation_steering: dict[str, Any] | None = None,
+    direct_activation_steering_supported: bool = False,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    request_observer: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if chat_backend != "llama.cpp":
         raise ValueError("Glass Skull is local-only; batch runs require chat_backend='llama.cpp'")
@@ -64,6 +68,8 @@ def run_fuzz_experiment(
         "prompt_count": len(prompts),
         "run_id": run_id,
         "mode": mode,
+        "direct_activation_steering": direct_activation_steering,
+        "trace_provenance": "post_generation_diagnostic" if trace_enabled else "not_requested",
     }
     write_json(exp_dir / "config.json", config)
     write_json(exp_dir / "prompts.json", prompt_items_to_records(prompts))
@@ -82,12 +88,23 @@ def run_fuzz_experiment(
         trace_rows: list[dict[str, Any]] = []
 
         try:
+            prompt_request_observer = None
+            if request_observer is not None:
+                def prompt_request_observer(snapshot: dict[str, Any], *, current_item: PromptItem = item) -> None:
+                    enriched = dict(snapshot)
+                    enriched.setdefault("prompt_id", current_item.prompt_id)
+                    enriched.setdefault("prompt", current_item.prompt)
+                    request_observer(enriched)
+
             output = chat_completion(
                 llama_url,
                 item.prompt,
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
                 model_alias=llama_model_alias,
+                direct_activation_steering=direct_activation_steering,
+                direct_activation_steering_supported=direct_activation_steering_supported,
+                request_observer=prompt_request_observer,
             )
         except Exception as exc:
             error = str(exc)
@@ -158,12 +175,14 @@ def run_fuzz_experiment(
         summary={
             "experiment_path": str(exp_dir),
             "trace_enabled": trace_enabled,
+            "trace_provenance": "post_generation_diagnostic" if trace_enabled else "not_requested",
             "layers": layers,
             "streams": streams,
             **({"backend_info": backend_info} if isinstance(backend_info, dict) else {}),
         },
     )
     write_run_artifact(exp_dir, artifact)
+    report_path = write_run_report(exp_dir, artifact, steering_payload=direct_activation_steering)
 
     activation_df = activation_path_df(artifact)
     batch_prompt_df = batch_heatmap_df(artifact, group_by="prompt")
@@ -197,9 +216,11 @@ def run_fuzz_experiment(
         "run_id": run_id,
         "mode": mode,
         "artifact_path": str(exp_dir / "artifact.json"),
+        "report_path": str(report_path),
         "trace_row_count": artifact["summary"].get("trace_row_count", 0),
         "trace_supported": artifact["summary"].get("trace_supported", False),
         "trace_unavailable_count": artifact["summary"].get("trace_unavailable_count", 0),
+        "trace_provenance": artifact["summary"].get("trace_provenance", ""),
     }
     write_json(exp_dir / "summary.json", summary)
     return {

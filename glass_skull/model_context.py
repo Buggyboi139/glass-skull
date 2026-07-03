@@ -45,18 +45,21 @@ def _expert_label(used: int | None, total: int | None) -> str:
     return f"{used:,} / {total:,}"
 
 
-def local_gguf_context(model_path: str | Path, model_alias: str = "", backend: str = "") -> dict[str, Any]:
+def local_gguf_context(model_path: str | Path | None, model_alias: str = "", backend: str = "") -> dict[str, Any]:
     """Return display-safe local GGUF summary data.
 
     Values come from GGUF metadata and tensor headers only. The tensor element
     total is a tensor-index summary, not a live runtime parameter inspection.
     """
-    path = Path(model_path)
+    path_text = str(model_path or "").strip()
+    path = Path(path_text).expanduser() if path_text else None
     metadata: dict[str, Any] = {}
     tensor_df = pd.DataFrame()
     errors: list[str] = []
 
-    if not path.exists():
+    if path is None:
+        pass
+    elif not path.exists():
         errors.append(f"GGUF model path does not exist: {path}")
     else:
         try:
@@ -92,12 +95,14 @@ def local_gguf_context(model_path: str | Path, model_alias: str = "", backend: s
     if not tensor_df.empty and "elements" in tensor_df.columns:
         tensor_elements = int(tensor_df["elements"].sum())
 
-    display_name = model_alias.strip() or path.name or str(path)
+    display_name = model_alias.strip() or (path.name if path is not None else "") or "router-selected model"
+    display_path = str(path) if path is not None else ""
+    source = "Local GGUF" if path is not None else "Router model"
     return {
-        "source": "Local GGUF",
+        "source": source,
         "backend": backend,
         "display_name": display_name,
-        "model_path": str(path),
+        "model_path": display_path,
         "model_alias": model_alias.strip(),
         "metadata": metadata,
         "tensors_df": tensor_df,
@@ -126,10 +131,10 @@ def local_gguf_context(model_path: str | Path, model_alias: str = "", backend: s
             ("Ctx", _fmt(context_length)),
         ],
         "property_rows": [
-            ("source", "Local GGUF"),
+            ("source", source),
             ("active_backend", backend or "unknown"),
             ("model_alias", model_alias.strip() or "unset"),
-            ("model_path", str(path)),
+            ("model_path", display_path or "from server"),
             ("architecture", architecture),
             ("block_count", _fmt(block_count)),
             ("trace_layer_count", _fmt(trace_layer_count)),

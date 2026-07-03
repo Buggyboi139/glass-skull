@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+
+    #activation-map-frame {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <iframe id="activation-map-frame" title="Glass Skull activation map"></iframe>
+  <script>
+    const COMPONENT_READY = 'streamlit:componentReady';
+    const SET_COMPONENT_VALUE = 'streamlit:setComponentValue';
+    const SET_FRAME_HEIGHT = 'streamlit:setFrameHeight';
+    const RENDER = 'streamlit:render';
+    const MAP_NODE_SELECTED = 'glass-skull-map-node-selected';
+    const MAP_NODE_SEND_TO_STEERING = 'glass-skull-map-node-send-to-steering';
+
+    const frame = document.getElementById('activation-map-frame');
+    let currentHtml = '';
+    let sequence = 0;
+
+    function postToStreamlit(type, payload = {}) {
+      window.parent.postMessage({ isStreamlitMessage: true, type, ...payload }, '*');
+    }
+
+    function setFrameHeight(height) {
+      const nextHeight = Number.isFinite(Number(height)) ? Number(height) : 1920;
+      document.documentElement.style.height = `${nextHeight}px`;
+      document.body.style.height = `${nextHeight}px`;
+      frame.style.height = `${nextHeight}px`;
+      postToStreamlit(SET_FRAME_HEIGHT, { height: nextHeight });
+    }
+
+    function renderMap(args) {
+      const html = String(args.html || '');
+      setFrameHeight(args.height);
+      if (html !== currentHtml) {
+        currentHtml = html;
+        frame.srcdoc = html;
+      }
+    }
+
+    function publishSelection(data) {
+      if (data.type !== MAP_NODE_SELECTED && data.type !== MAP_NODE_SEND_TO_STEERING) return;
+      if (data.sourcePane !== 'box1' && data.sourcePane !== 'box1-node' && data.sourcePane !== 'box2' && data.sourcePane !== 'comparison') return;
+      const groupId = String(data.groupId || '').trim();
+      if (!groupId) return;
+      sequence += 1;
+      postToStreamlit(SET_COMPONENT_VALUE, {
+        dataType: 'json',
+        value: {
+          type: data.type,
+          groupId,
+          nodeId: data.nodeId ? String(data.nodeId) : groupId,
+          layerId: data.layerId ? String(data.layerId) : '',
+          sourcePane: String(data.sourcePane || ''),
+          sequence,
+        },
+      });
+    }
+
+    window.addEventListener('message', (event) => {
+      const data = event.data || {};
+      if (data.type === RENDER) {
+        renderMap(data.args || {});
+        return;
+      }
+      if ((data.type === MAP_NODE_SELECTED || data.type === MAP_NODE_SEND_TO_STEERING) && event.source === frame.contentWindow) {
+        publishSelection(data);
+      }
+    });
+
+    postToStreamlit(COMPONENT_READY, { apiVersion: 1 });
+  </script>
+</body>
+</html>

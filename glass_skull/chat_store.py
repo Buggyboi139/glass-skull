@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .config import CHAT_DIR
 from .experiment_store import safe_slug
@@ -11,6 +12,17 @@ from .experiment_store import safe_slug
 
 def _chat_path(chat_id: str) -> Path:
     return CHAT_DIR / f"{safe_slug(chat_id)}.json"
+
+
+def _unique_chat_path(chat_id: str) -> Path:
+    path = _chat_path(chat_id)
+    if not path.exists():
+        return path
+    for _ in range(100):
+        candidate = _chat_path(f"{chat_id}_{uuid4().hex[:8]}")
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError("Could not create a unique chat id.")
 
 
 def save_chat(messages: list[dict[str, Any]], label: str = "chat") -> Path | None:
@@ -21,7 +33,7 @@ def save_chat(messages: list[dict[str, Any]], label: str = "chat") -> Path | Non
     first_user = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
     stem = safe_slug(first_user[:48] or label) or "chat"
     chat_id = f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{stem}"
-    path = _chat_path(chat_id)
+    path = _unique_chat_path(chat_id)
     payload = {
         "id": path.stem,
         "label": first_user[:120] or label,
@@ -57,7 +69,12 @@ def load_chat(chat_id: str | None = None) -> list[dict[str, Any]]:
     chats = list_chats()
     if not chats:
         return []
-    selected = chats[0] if chat_id is None else next((row for row in chats if row["id"] == chat_id), chats[0])
+    if chat_id is None:
+        selected = chats[0]
+    else:
+        selected = next((row for row in chats if row["id"] == chat_id), None)
+        if selected is None:
+            return []
     payload = json.loads(Path(selected["path"]).read_text(encoding="utf-8"))
     messages = payload.get("messages", [])
     return messages if isinstance(messages, list) else []

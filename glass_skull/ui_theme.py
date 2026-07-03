@@ -7,6 +7,8 @@ while all visual styling lives here.
 from __future__ import annotations
 
 import html as _html
+import json as _json
+import re as _re
 from typing import Optional
 
 import streamlit as st
@@ -14,24 +16,30 @@ import streamlit as st
 # ---------------------------------------------------------------------------
 # Palette
 # ---------------------------------------------------------------------------
-BG = "#0b0f17"
-BG_ELEVATED = "#11161f"
-PANEL = "#151b26"
-PANEL_2 = "#1b2230"
-BORDER = "#27303f"
-BORDER_SOFT = "#1f2735"
-TEXT = "#e6edf3"
-TEXT_MUTED = "#8b97a7"
-TEXT_FAINT = "#5d6b7d"
+BG = "#040B17"
+BG_ELEVATED = "#071420"
+PANEL = "rgba(7,20,32,0.76)"
+PANEL_2 = "#0A1E30"
+BORDER = "#123650"
+BORDER_SOFT = "#0D2740"
+TEXT = "#E2E8F0"
+TEXT_MUTED = "#7A8BA0"
+TEXT_FAINT = "#5A6B80"
 
-ACCENT = "#38bdf8"          # cyan — primary
-ACCENT_DEEP = "#0ea5e9"
-TEAL = "#2dd4bf"
-PURPLE = "#a371f7"          # steering
-AMBER = "#e3b341"           # tracing / warning
-GREEN = "#3fb950"           # online / loaded
-RED = "#f85149"             # offline / danger
-SLATE = "#64748b"
+ACCENT = "#2670AD"
+ACCENT_DEEP = "#1A5080"
+TEAL = "#00C2A8"
+PURPLE = "#8B5CF6"
+AMBER = "#F97316"
+GREEN = "#009966"
+RED = "#C70036"
+SLATE = "#5A6B80"
+
+SCROLL_NAV_SECTIONS = (
+    ("command_deck", "Command Deck"),
+    ("map_data_status", "Map Data Status"),
+    ("steer", "Steer"),
+)
 
 
 def inject_theme() -> None:
@@ -39,31 +47,37 @@ def inject_theme() -> None:
     st.markdown(
         f"""
         <style>
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+        @import url('https://fonts.googleapis.com/css2?family=Audiowide&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
         :root {{
             --gs-bg: {BG};
+            --gs-bg-elevated: {BG_ELEVATED};
             --gs-panel: {PANEL};
             --gs-panel-2: {PANEL_2};
             --gs-border: {BORDER};
+            --gs-border-soft: {BORDER_SOFT};
             --gs-text: {TEXT};
             --gs-muted: {TEXT_MUTED};
             --gs-accent: {ACCENT};
+            --gs-accent-deep: {ACCENT_DEEP};
             --gs-purple: {PURPLE};
             --gs-amber: {AMBER};
             --gs-green: {GREEN};
             --gs-red: {RED};
+            --gs-cut: polygon(12px 0, calc(100% - 12px) 0, 100% 12px, 100% calc(100% - 12px), calc(100% - 12px) 100%, 12px 100%, 0 calc(100% - 12px), 0 12px);
         }}
 
         html, body, [class*="css"], .stApp {{
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            font-family: 'Audiowide', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
         }}
 
         .stApp {{
             background:
-                radial-gradient(1200px 600px at 12% -8%, rgba(56,189,248,0.08), transparent 55%),
-                radial-gradient(900px 500px at 95% 0%, rgba(163,113,247,0.07), transparent 50%),
+                linear-gradient(rgba(38,112,173,0.055) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(38,112,173,0.055) 1px, transparent 1px),
+                repeating-linear-gradient(0deg, rgba(226,232,240,0.018) 0, rgba(226,232,240,0.018) 1px, transparent 1px, transparent 5px),
                 {BG};
+            background-size: 42px 42px, 42px 42px, auto;
             color: {TEXT};
         }}
 
@@ -77,8 +91,57 @@ def inject_theme() -> None:
         #MainMenu, footer {{ visibility: hidden; }}
         [data-testid="stHeader"] {{ background: transparent; }}
 
+        .gs-scroll-anchor {{
+            display: block;
+            height: 1px;
+            scroll-margin-top: 12px;
+        }}
+        .gs-scroll-nav {{
+            position: fixed;
+            top: 50%;
+            right: 18px;
+            transform: translateY(-50%);
+            z-index: 999999;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            padding: 10px 8px;
+            background: rgba(4, 11, 23, 0.62);
+            border: 1px solid {BORDER_SOFT};
+            box-shadow: 0 0 24px rgba(38,112,173,0.22);
+            backdrop-filter: blur(8px);
+        }}
+        .gs-scroll-dot {{
+            width: 10px;
+            height: 10px;
+            display: block;
+            border-radius: 999px;
+            border: 1px solid {ACCENT};
+            background: {TEAL};
+            box-shadow: 0 0 12px rgba(0,194,168,0.72);
+            opacity: 0.86;
+            transition: opacity 0.16s ease, transform 0.16s ease, background 0.16s ease;
+        }}
+        .gs-scroll-dot:hover {{
+            opacity: 1;
+            transform: scale(1.25);
+            background: {TEXT};
+        }}
+
         /* ---------- Typography ---------- */
-        h1, h2, h3, h4 {{ color: {TEXT}; letter-spacing: -0.01em; }}
+        h1, h2, h3, h4 {{
+            color: {TEXT};
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            font-weight: 500;
+        }}
+        h1 {{
+            background: linear-gradient(135deg, {ACCENT_DEEP}, {ACCENT});
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+            filter: drop-shadow(0 0 30px rgba(38,112,173,0.45));
+        }}
         p, span, label, li {{ color: {TEXT}; }}
         code {{
             font-family: 'JetBrains Mono', monospace;
@@ -104,14 +167,19 @@ def inject_theme() -> None:
 
         /* ---------- Buttons ---------- */
         .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {{
-            border-radius: 9px;
+            clip-path: var(--gs-cut);
+            border-radius: 0;
             border: 1px solid {BORDER};
             background: {PANEL_2};
             color: {TEXT};
-            font-weight: 600;
+            font-family: 'Audiowide', sans-serif;
+            font-weight: 500;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
             font-size: 0.86rem;
             padding: 0.46rem 0.95rem;
-            transition: all 0.15s ease;
+            transition: all 0.30s ease;
+            box-shadow: inset rgba(38,112,173,0.45) 0 6px 0 -5px, 0 0 20px rgba(10,28,46,0.42);
         }}
         .stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover {{
             border-color: {ACCENT};
@@ -120,10 +188,10 @@ def inject_theme() -> None:
         }}
         /* Primary CTA */
         .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {{
-            background: linear-gradient(135deg, {ACCENT} 0%, {ACCENT_DEEP} 100%);
+            background: linear-gradient(135deg, {ACCENT_DEEP} 0%, {ACCENT} 100%);
             border: none;
-            color: #04121c;
-            box-shadow: 0 4px 16px rgba(56,189,248,0.25);
+            color: {TEXT};
+            box-shadow: inset rgba(226,232,240,0.20) 0 6px 0 -5px, 0 0 24px rgba(38,112,173,0.38);
         }}
         .stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {{
             color: #04121c;
@@ -137,7 +205,7 @@ def inject_theme() -> None:
         textarea,
         [data-baseweb="select"] > div {{
             background: {BG_ELEVATED} !important;
-            border-radius: 8px !important;
+            border-radius: 4px !important;
             border: 1px solid {BORDER} !important;
             color: {TEXT} !important;
         }}
@@ -154,13 +222,13 @@ def inject_theme() -> None:
             gap: 6px;
             background: {BG_ELEVATED};
             padding: 6px;
-            border-radius: 12px;
+            border-radius: 4px;
             border: 1px solid {BORDER_SOFT};
         }}
         .stTabs [data-baseweb="tab"] {{
             height: auto;
             padding: 9px 18px;
-            border-radius: 8px;
+            border-radius: 4px;
             background: transparent;
             color: {TEXT_MUTED};
             font-weight: 600;
@@ -181,7 +249,7 @@ def inject_theme() -> None:
         [data-testid="stChatMessage"] {{
             background: {PANEL};
             border: 1px solid {BORDER_SOFT};
-            border-radius: 14px;
+            border-radius: 4px;
             padding: 0.65rem 0.9rem;
             margin-bottom: 0.55rem;
         }}
@@ -189,14 +257,14 @@ def inject_theme() -> None:
         /* ---------- DataFrame ---------- */
         [data-testid="stDataFrame"] {{
             border: 1px solid {BORDER};
-            border-radius: 10px;
+            border-radius: 4px;
             overflow: hidden;
         }}
 
         /* ---------- Expander ---------- */
         [data-testid="stExpander"] {{
             border: 1px solid {BORDER_SOFT};
-            border-radius: 10px;
+            border-radius: 4px;
             background: {PANEL};
             overflow: hidden;
         }}
@@ -212,9 +280,11 @@ def inject_theme() -> None:
            Custom Glass Skull components
            ===================================================== */
         .gs-hud {{
-            background: linear-gradient(135deg, {PANEL} 0%, {BG_ELEVATED} 100%);
+            background: linear-gradient(135deg, rgba(7,20,32,0.88) 0%, rgba(10,30,48,0.78) 100%);
+            backdrop-filter: blur(12px);
             border: 1px solid {BORDER};
-            border-radius: 16px;
+            border-radius: 0;
+            clip-path: var(--gs-cut);
             padding: 18px 22px;
             margin-bottom: 18px;
             display: flex;
@@ -227,20 +297,21 @@ def inject_theme() -> None:
         .gs-hud-left {{ display: flex; align-items: center; gap: 16px; }}
         .gs-brand-mark {{
             width: 44px; height: 44px;
-            border-radius: 12px;
-            background: linear-gradient(135deg, {PURPLE}, {ACCENT});
+            clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+            background: linear-gradient(135deg, {ACCENT_DEEP}, {ACCENT});
             display: flex; align-items: center; justify-content: center;
             font-size: 24px;
             box-shadow: 0 4px 18px rgba(163,113,247,0.35);
         }}
-        .gs-title {{ font-size: 1.18rem; font-weight: 700; line-height: 1.1; }}
+        .gs-title {{ font-size: 1.18rem; font-weight: 500; line-height: 1.2; text-transform: uppercase; letter-spacing: 0.08em; }}
         .gs-subtitle {{ font-size: 0.78rem; color: {TEXT_MUTED}; margin-top: 2px; }}
         .gs-hud-right {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
 
         .gs-stat {{
             background: {BG_ELEVATED};
             border: 1px solid {BORDER_SOFT};
-            border-radius: 10px;
+            border-radius: 0;
+            clip-path: var(--gs-cut);
             padding: 8px 14px;
             min-width: 84px;
             text-align: center;
@@ -250,7 +321,8 @@ def inject_theme() -> None:
 
         .gs-pill {{
             display: inline-flex; align-items: center; gap: 7px;
-            border-radius: 999px;
+            border-radius: 4px;
+            clip-path: polygon(8px 0, calc(100% - 8px) 0, 100% 8px, 100% calc(100% - 8px), calc(100% - 8px) 100%, 8px 100%, 0 calc(100% - 8px), 0 8px);
             padding: 6px 13px;
             font-size: 0.76rem;
             font-weight: 600;
@@ -265,9 +337,22 @@ def inject_theme() -> None:
             100% {{ box-shadow: 0 0 0 0 rgba(63,185,80,0); }}
         }}
 
+        .gs-command-deck {{
+            color: {TEXT};
+            border: 1px solid {BORDER};
+            background: rgba(7,20,32,0.66);
+            backdrop-filter: blur(12px);
+            clip-path: var(--gs-cut);
+            padding: 12px 16px;
+            margin-bottom: 16px;
+            text-transform: uppercase;
+            letter-spacing: 0.14em;
+            box-shadow: 0 0 24px rgba(38,112,173,0.18);
+        }}
+
         .gs-badge {{
             display: inline-flex; align-items: center; gap: 6px;
-            border-radius: 8px;
+            border-radius: 4px;
             padding: 5px 11px;
             font-size: 0.74rem;
             font-weight: 600;
@@ -448,6 +533,60 @@ def section_header(title: str, subtitle: str = "") -> None:
         f'<div><div class="gs-section-title">{_esc(title)}</div>{sub}</div>'
         f"</div>",
         unsafe_allow_html=True,
+    )
+
+
+def scroll_anchor(anchor_id: str) -> None:
+    st.markdown(f'<span id="{_esc(anchor_id)}" class="gs-scroll-anchor"></span>', unsafe_allow_html=True)
+
+
+def title_anchor(anchor_id: str, label: str) -> None:
+    safe_id = _re.sub(r"[^A-Za-z0-9_-]+", "-", str(anchor_id)).strip("-") or "section"
+    st.markdown(
+        f'<span id="{_esc(safe_id)}" class="gs-scroll-anchor" title="{_esc(label)}"></span>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_scroll_nav() -> None:
+    sections = _json.dumps([{"id": anchor_id, "label": label} for anchor_id, label in SCROLL_NAV_SECTIONS])
+    st.markdown('<nav class="gs-scroll-nav" aria-label="Section navigation"></nav>', unsafe_allow_html=True)
+    st.html(
+        f"""
+        <script>
+        (() => {{
+          const sections = {sections};
+          const parentDoc = window.parent.document;
+          const buildNav = () => {{
+            const nav = parentDoc.querySelector('.gs-scroll-nav');
+            if (!nav) return;
+            const signature = sections.map((section) => section.id).join('|');
+            if (nav.dataset.signature === signature && nav.children.length === sections.length) return;
+            nav.dataset.signature = signature;
+            nav.innerHTML = '';
+            sections.forEach((section) => {{
+              const dot = parentDoc.createElement('a');
+              dot.className = 'gs-scroll-dot';
+              dot.href = `#${{section.id}}`;
+              dot.setAttribute('data-scroll-target', section.id);
+              dot.title = section.label;
+              dot.setAttribute('aria-label', section.label);
+              dot.onclick = (event) => {{
+                event.preventDefault();
+                const target = parentDoc.getElementById(section.id);
+                if (target) target.scrollIntoView({{ behavior: 'smooth', block: 'start', inline: 'nearest' }});
+              }};
+              nav.appendChild(dot);
+            }});
+          }};
+          buildNav();
+          setTimeout(buildNav, 80);
+          setTimeout(buildNav, 300);
+          new MutationObserver(() => window.requestAnimationFrame(buildNav)).observe(parentDoc.body, {{ childList: true, subtree: true }});
+        }})();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
     )
 
 

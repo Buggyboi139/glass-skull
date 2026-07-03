@@ -5,9 +5,11 @@ import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Callable
 from urllib.parse import urlencode
+
+from .router_models import select_router_model_id
 
 
 @dataclass
@@ -22,6 +24,7 @@ class LlamaServerStatus:
     direct_activation_steering_status: dict[str, str] | None = None
     activation_patch_supported: bool = False
     error: str | None = None
+    model_items: list[dict[str, Any]] = field(default_factory=list)
 
 
 REASONING_OFF_PARAMS: dict[str, Any] = {
@@ -256,6 +259,103 @@ def _request_json_object(
         raise RuntimeError(f"{context} returned error: {result['error']}")
 
     return result
+
+
+RequestObserver = Callable[[dict[str, Any]], None]
+
+
+def normalize_tokenize_response(response: dict[str, Any]) -> list[dict[str, Any]]:
+    tokens = response.get("tokens")
+    if not isinstance(tokens, list):
+        raise RuntimeError("llama.cpp tokenize request returned invalid shape: field 'tokens' is not an array")
+
+    rows: list[dict[str, Any]] = []
+    for index, token in enumerate(tokens):
+        token_id: int | None = None
+        piece = ""
+        piece_bytes: list[int] = []
+
+        if isinstance(token, dict):
+            try:
+                token_id = int(token.get("id"))
+            except (TypeError, ValueError):
+                token_id = None
+            raw_piece = token.get("piece")
+            if isinstance(raw_piece, str):
+                piece = raw_piece
+            elif isinstance(raw_piece, list):
+                for item in raw_piece:
+                    try:
+                        piece_bytes.append(int(item))
+                    except (TypeError, ValueError):
+                        continue
+            elif raw_piece is not None:
+                piece = str(raw_piece)
+        else:
+            try:
+                token_id = int(token)
+            except (TypeError, ValueError):
+                token_id = None
+
+        piece_display = piece if piece else (f"bytes[{', '.join(str(item) for item in piece_bytes)}]" if piece_bytes else "")
+        rows.append({
+            "index": index,
+            "id": token_id,
+            "piece": piece,
+            "piece_bytes": piece_bytes,
+            "piece_display": piece_display,
+        })
+    return rows
+
+
+def tokenize_content(
+    base_url: str,
+    content: str,
+    *,
+    model_alias: str | None = None,
+    add_special: bool = False,
+    parse_special: bool = True,
+    with_pieces: bool = True,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    payload = {
+        "content": str(content),
+        "add_special": bool(add_special),
+        "parse_special": bool(parse_special),
+        "with_pieces": bool(with_pieces),
+    }
+    if model_alias is not None:
+        model_id = _resolve_model_id(base_url, model_alias)
+        if model_id:
+            payload["model"] = model_id
+    result = _request_json_object(
+        "POST",
+        _join_url(base_url, "/tokenize"),
+        payload=payload,
+        timeout=timeout,
+        context="llama.cpp tokenize request",
+    )
+    return {**result, "token_rows": normalize_tokenize_response(result)}
+
+
+def _observe_request(
+    request_observer: RequestObserver | None,
+    *,
+    method: str,
+    base_url: str,
+    endpoint: str,
+    url: str,
+    payload: dict[str, Any],
+) -> None:
+    if request_observer is None:
+        return
+    request_observer({
+        "method": method,
+        "base_url": normalize_base_url(base_url),
+        "endpoint": endpoint,
+        "url": url,
+        "payload": json.loads(json.dumps(payload)),
+    })
 
 
 def per_request_steering_supported(glass_info: dict[str, Any] | None) -> bool:
@@ -560,6 +660,7 @@ def check_server(base_url: str, timeout: float = 3.0, model_alias: str | None = 
     base_url = normalize_base_url(base_url)
     start = time.perf_counter()
     models: list[str] = []
+    model_items: list[dict[str, Any]] = []
     glass_available = False
     glass_info: dict[str, Any] = {}
 
@@ -568,6 +669,10 @@ def check_server(base_url: str, timeout: float = 3.0, model_alias: str | None = 
         latency_ms = (time.perf_counter() - start) * 1000
 
         for item in model_payload.get("data", []):
+            if isinstance(item, dict):
+                model_items.append(item)
+            else:
+                continue
             model_id = item.get("id") or item.get("model")
             if model_id:
                 models.append(str(model_id))
@@ -605,6 +710,7 @@ def check_server(base_url: str, timeout: float = 3.0, model_alias: str | None = 
         direct_activation_steering_status=direct_activation_steering_status(glass_info),
         activation_patch_supported=activation_patch_supported(glass_info),
         error=None,
+        model_items=model_items,
     )
 
 
@@ -665,12 +771,17 @@ def trace_glass_prompt(
     return result
 
 
+def list_model_items(base_url: str, timeout: float = 5.0) -> list[dict[str, Any]]:
+    payload = _request_json("GET", _join_url(base_url, "/v1/models"), timeout=timeout)
+    data = payload.get("data", [])
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    return []
+
+
 def _model_items(base_url: str) -> list[dict[str, Any]]:
     try:
-        payload = _request_json("GET", _join_url(base_url, "/v1/models"), timeout=5.0)
-        data = payload.get("data", [])
-        if isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)]
+        return list_model_items(base_url)
     except Exception:
         pass
     return []
@@ -681,47 +792,24 @@ def _model_id(item: dict[str, Any]) -> str | None:
     return str(model_id) if model_id else None
 
 
-def _model_status_value(item: dict[str, Any]) -> str:
-    status = item.get("status")
-    if isinstance(status, dict):
-        return str(status.get("value", "")).lower()
-    return str(status or "").lower()
-
-
 def _first_model_id(base_url: str) -> str | None:
     items = _model_items(base_url)
-    for item in items:
-        if _model_status_value(item) == "loaded":
-            model_id = _model_id(item)
-            if model_id:
-                return model_id
-    for item in items:
-        model_id = _model_id(item)
-        if model_id:
-            return model_id
-    return None
+    return select_router_model_id(items)
 
 
 def _resolve_model_id(base_url: str, model_alias: str | None) -> str | None:
     alias = (model_alias or "").strip()
-    if not alias:
+    if not alias or alias.lower() in {"local", "default"}:
         return _first_model_id(base_url)
 
-    # llama-server-router commonly exposes a "default" preset even when it is
-    # failed/unloaded. In that case, prefer the actual loaded model to avoid a
-    # 400/500 router error while still honoring explicit non-default aliases.
-    if alias == "default":
-        items = _model_items(base_url)
-        for item in items:
-            if _model_id(item) == alias and _model_status_value(item) == "loaded":
-                return alias
-        for item in items:
-            if _model_status_value(item) == "loaded":
-                model_id = _model_id(item)
-                if model_id:
-                    return model_id
-
     return alias
+
+
+def _activation_patch_inner_payload(activation_patch: dict[str, Any]) -> dict[str, Any]:
+    glass = activation_patch.get("glass_skull") if isinstance(activation_patch.get("glass_skull"), dict) else None
+    if glass and isinstance(glass.get("activation_patch"), dict):
+        return glass["activation_patch"]
+    return activation_patch
 
 
 def chat_completion(
@@ -737,6 +825,7 @@ def chat_completion(
     activation_patch: dict[str, Any] | None = None,
     activation_patch_supported: bool = False,
     timeout: float = 300.0,
+    request_observer: RequestObserver | None = None,
 ) -> str:
     base_url = normalize_base_url(base_url)
 
@@ -774,13 +863,24 @@ def chat_completion(
         payload.setdefault("glass_skull", {})["direct_activation_steering"] = direct_activation_steering
         payload.setdefault("metadata", {}).setdefault("glass_skull", {})["direct_activation_steering"] = direct_activation_steering
     if activation_patch is not None:
-        payload.setdefault("glass_skull", {})["activation_patch"] = activation_patch
-        payload.setdefault("metadata", {}).setdefault("glass_skull", {})["activation_patch"] = activation_patch
+        activation_patch_payload = _activation_patch_inner_payload(activation_patch)
+        payload.setdefault("glass_skull", {})["activation_patch"] = activation_patch_payload
+        payload.setdefault("metadata", {}).setdefault("glass_skull", {})["activation_patch"] = activation_patch_payload
 
     # Primary OpenAI-compatible chat endpoint.
+    chat_endpoint = "/v1/chat/completions"
+    chat_url = _join_url(base_url, chat_endpoint)
+    _observe_request(
+        request_observer,
+        method="POST",
+        base_url=base_url,
+        endpoint=chat_endpoint,
+        url=chat_url,
+        payload=payload,
+    )
     result = _request_json(
         "POST",
-        _join_url(base_url, "/v1/chat/completions"),
+        chat_url,
         payload=payload,
         timeout=timeout,
     )
@@ -806,10 +906,20 @@ def chat_completion(
             legacy_payload.setdefault("glass_skull", {})["direct_activation_steering"] = direct_activation_steering
             legacy_payload.setdefault("metadata", {}).setdefault("glass_skull", {})["direct_activation_steering"] = direct_activation_steering
         if activation_patch is not None:
-            legacy_payload.setdefault("glass_skull", {})["activation_patch"] = activation_patch
+            legacy_payload.setdefault("glass_skull", {})["activation_patch"] = _activation_patch_inner_payload(activation_patch)
+        legacy_endpoint = "/completion"
+        legacy_url = _join_url(base_url, legacy_endpoint)
+        _observe_request(
+            request_observer,
+            method="POST",
+            base_url=base_url,
+            endpoint=legacy_endpoint,
+            url=legacy_url,
+            payload=legacy_payload,
+        )
         legacy_result = _request_json(
             "POST",
-            _join_url(base_url, "/completion"),
+            legacy_url,
             payload=legacy_payload,
             timeout=timeout,
         )

@@ -3,17 +3,26 @@ from __future__ import annotations
 import ast
 import importlib
 import json
+import os
 import inspect
 from pathlib import Path
+import tempfile
 import types
 from typing import Any
 
 import pandas as pd
 
+if os.environ.get("GLASS_SKULL_SMOKE_REAL_DATA", "").lower() not in {"1", "true", "yes"}:
+    os.environ.setdefault("GLASS_SKULL_DATA_DIR", tempfile.mkdtemp(prefix="glass-skull-smoke-"))
+
 from glass_skull.activation_map import (
+    BOX2_ARRANGEMENT_MODES,
     build_activation_map_payload,
     build_model_meta,
+    build_selected_node_details,
+    get_prompt_hits_for_node,
     inspect_trace_artifact,
+    order_box2_groups,
     resolve_render_layers,
     trace_layer_diagnostics,
 )
@@ -25,6 +34,7 @@ from glass_skull.config import (
     DEFAULT_BATCH_MESSAGES,
     DEFAULT_GGUF_MODEL_PATH,
     TOOLTIP_DIR,
+    default_gguf_model_path_text,
     ensure_dirs,
     seed_batch_prompt_default,
     seed_missing_defaults,
@@ -34,10 +44,10 @@ from glass_skull.direct_activation_steering import (
     parse_activation_node_ids,
     selected_activation_target_from_group,
 )
-from glass_skull.experiment_store import safe_slug
+from glass_skull.experiment_store import EXPERIMENT_DIR, safe_slug
 from glass_skull.fuzzing import run_fuzz_experiment
 from glass_skull.gguf import read_gguf_tensor_index
-from glass_skull import activation_map_view
+from glass_skull import activation_map_view, ui_theme
 from glass_skull.activation_map_view import _legend_panel_html
 from glass_skull.node_annotations import (
     add_tag,
@@ -47,9 +57,12 @@ from glass_skull.node_annotations import (
     get_annotations_for_node,
     load_annotations,
     save_annotations,
+    list_tags_for_model,
+    resolve_tagged_nodes,
     upsert_annotation,
     update_note,
 )
+from glass_skull.reports import latest_reports, report_path_for_artifact, write_run_report
 from glass_skull.llama_client import (
     chat_completion,
     direct_activation_steering_status,
@@ -151,6 +164,11 @@ def _fake_llama_request(captured: list[dict[str, Any]]):
                         {"dimension": 4, "activation": -1.0},
                         {"dimension": 8, "activation": 0.7},
                         {"dimension": 13, "activation": -0.2},
+                    ]},
+                    {"layer": 0, "stream": "resid_pre", "token_index": 1, "l2_norm": 1.4, "top_dims": [
+                        {"dimension": 5, "activation": 0.9},
+                        {"dimension": 7, "activation": -0.6},
+                        {"dimension": 14, "activation": 0.2},
                     ]},
                 ],
                 "logits": {"supported": False, "reason": "not requested"},
@@ -276,8 +294,10 @@ def _assert_activation_patch_recipe_round_trip() -> None:
         }],
     )
     backend_payload = api["build_activation_patch_backend_payload"](recipe, source_artifact)
-    assert backend_payload["recipe"]["patches"][0]["mode"] == "blend"
-    assert backend_payload["source_vectors"][0]["vector"] == [0.1, 0.2, 0.3, 0.4]
+    patch_payload = backend_payload["glass_skull"]["activation_patch"]
+    assert patch_payload["enabled"] is True
+    assert patch_payload["patches"][0]["mode"] == "blend"
+    assert patch_payload["source_vectors"][0]["vector"] == [0.1, 0.2, 0.3, 0.4]
 
     path = api["save_activation_patch_recipe"](recipe, "smoke patch")
     try:
@@ -443,7 +463,6 @@ def _assert_model_layer_contracts(summary: dict, local_meta: dict) -> None:
     state = _SessionState(
         activeModelFingerprint="old",
         llama_status={"old": True},
-        llama_glass_status={"old": True},
         local_dashboard_trace={"old": True},
         local_dashboard_trace_meta={"old": True},
         last_batch_result={"old": True},
@@ -458,7 +477,6 @@ def _assert_model_layer_contracts(summary: dict, local_meta: dict) -> None:
     changed = funcs["invalidate_model_dependent_state"](state, "/models/gemma-4-31b.gguf", "gemma-live")
     assert changed is True
     assert state["llama_status"] is None
-    assert state["llama_glass_status"] is None
     assert state["last_behavior_artifact"] is None
     assert state["last_batch_result"] is None
     assert state["map_selected_token"] is None
@@ -468,7 +486,6 @@ def _assert_model_layer_contracts(summary: dict, local_meta: dict) -> None:
         llama_model_path="/models/gemma-4-31b.gguf",
         llama_model_alias="gemma-live",
         llama_url="http://old",
-        llama_glass_url="http://old-glass",
         last_behavior_artifact={"run_id": "stale"},
         last_behavior_scores="old",
         local_dashboard_trace={"old": True},
@@ -481,6 +498,16 @@ def _assert_model_layer_contracts(summary: dict, local_meta: dict) -> None:
     assert same_model_new_url_state["last_behavior_artifact"] is None
     assert same_model_new_url_state["local_dashboard_trace"] is None
     assert same_model_new_url_state["map_selected_batch"] is None
+    first_run_state = _SessionState(
+        llama_model_path="/models/gemma-4-31b.gguf",
+        llama_model_alias="gemma-live",
+        last_behavior_artifact={"run_id": "saved"},
+        local_dashboard_trace={"trace": True},
+    )
+    assert funcs["invalidate_model_dependent_state"](first_run_state, "/models/gemma-4-31b.gguf", "gemma-live") is False
+    assert first_run_state["activeModelFingerprint"] == "/models/gemma-4-31b.gguf|gemma-live"
+    assert first_run_state["last_behavior_artifact"] == {"run_id": "saved"}
+    assert first_run_state["local_dashboard_trace"] == {"trace": True}
     namespace["st"] = types.SimpleNamespace(session_state=_SessionState(modelArtifactsInvalidated=True))
     namespace["latest_saved_behavior_artifact"] = lambda: {"run_id": "old_saved_model"}
     funcs = _load_main_functions({"latest_behavior_artifact"}, namespace)
@@ -610,6 +637,356 @@ def _assert_patched_baseline_visible_to_app(rows: list[dict[str, Any]]) -> None:
     assert behavior_delta_bar_fig(timeline, baseline_run_id="baseline", comparison_run_id="patched") is not None
 
 
+def _assert_qol_contracts(main_source: str) -> None:
+    """Guard the streamlined Command Deck shell from regressing."""
+
+    activation_view_source = Path("glass_skull/activation_map_view.py").read_text()
+    ui_theme_source = Path("glass_skull/ui_theme.py").read_text()
+
+    assert "Command Deck" in main_source
+    assert 'st.tabs(LOCAL_TABS)' not in main_source
+    assert 'LOCAL_TABS = ["Run", "Map", "Steer", "Reports"]' in Path("glass_skull/ui_local.py").read_text()
+    assert 'ui.section_header("Run"' in main_source
+    assert 'ui.section_header("Map"' in main_source
+    assert 'ui.section_header("Steer"' in main_source
+    assert 'ui.section_header("Reports"' in main_source
+    assert 'st.expander("Settings"' in main_source
+
+    for removed in [
+        "render_global_workspace_controls()",
+        "render_tab_workspace_controls(",
+        'with tabs["Timeline"]',
+        'with tabs["Model"]',
+        "Behavior scores across",
+        "Saved experiments",
+        "Recent run log",
+        "Save Workspace",
+        "Reset Workspace",
+        "Save note",
+        "Delete note",
+        "Edit note",
+    ]:
+        assert removed not in main_source
+
+    assert "render_activation_patch_panel(" in main_source
+    assert "Activation Patch" in main_source
+    assert 'st.number_input("Strength"' in main_source
+    assert "Run patched generation" in main_source
+    assert "Compare patched vs baseline" in main_source
+    assert "write_run_report(" in main_source
+    assert "latest_reports(" in main_source
+    assert "Latest automatic report" in main_source
+    assert "server_status_label(" in main_source
+    assert "render_server_status_panel(" in main_source
+    assert 'f"{label}: unchecked"' in main_source
+    assert "Active server URL" in main_source
+    assert "Active backend URL" not in main_source
+
+    assert "batch_prompt_count =" in main_source
+    assert 'f"Run {batch_prompt_count} prompts"' in main_source
+    assert '"Prompts, one per line"' in main_source
+    assert main_source.index('st.button(f"Run {batch_prompt_count} prompts"') < main_source.index('if run_batch and mode == "Batch run":')
+    assert main_source.index('if run_batch and mode == "Batch run":') < main_source.index("chat_box = st.container")
+    assert "ui.render_scroll_nav()" in main_source
+    assert "ui.render_scroll_nav([" not in main_source
+    assert "def title_anchor(" in ui_theme_source
+    assert 'data-gs-title-anchor="true"' not in ui_theme_source
+    assert "querySelectorAll" not in ui_theme_source
+    assert '("command_deck", "Command Deck")' in ui_theme_source
+    assert '("map_data_status", "Map Data Status")' in ui_theme_source
+    assert '("steer", "Steer")' in ui_theme_source
+    assert ui_theme.SCROLL_NAV_SECTIONS == (
+        ("command_deck", "Command Deck"),
+        ("map_data_status", "Map Data Status"),
+        ("steer", "Steer"),
+    )
+    assert 'ui.title_anchor("command_deck", "Command Deck")' in main_source
+    assert 'ui.title_anchor("map_data_status", "Map Data Status")' in main_source
+    assert 'ui.title_anchor("steer", "Steer")' in main_source
+    assert "MutationObserver" in ui_theme_source
+    assert "setTimeout(buildNav" in ui_theme_source
+    for title in [
+        "Run",
+        "Map",
+        "Node tag inspector",
+        "Resolved Target Preview",
+        "Validation Errors",
+        "Effective request preview",
+        "Reports",
+        "Latest automatic report",
+        "Recent local reports",
+        "Settings",
+        "Tensor index",
+    ]:
+        assert f'ui.title_anchor("{title}")' not in main_source
+    assert "window.parent.document" in ui_theme_source
+    assert "getElementById(section.id)" in ui_theme_source
+    assert "scrollIntoView(" in ui_theme_source
+    assert "behavior: 'smooth'" in ui_theme_source
+    assert "block: 'start'" in ui_theme_source
+    assert "scroll-margin-top:" in ui_theme_source
+    assert "Prompt is required." in main_source
+    assert "Run status" in main_source
+    assert "Generation failed" in main_source
+    assert "Trace unavailable" in main_source
+
+    assert "Map Data Status" in main_source
+    assert "Node clicks sync the Streamlit Node/cluster selector for steering." in activation_view_source
+    assert "Select a node in Map and click Use For Steering" in main_source
+    assert "Direct steering strength" in main_source
+    assert "Effective request preview" in main_source
+    assert "Tagged steering targets" in main_source
+    assert "apply_map_component_selection(" in main_source
+    assert "handle_map_component_selection(" in main_source
+    assert "if apply_map_component_selection(map_selection" not in main_source
+    assert "handle_map_component_selection(map_selection" in main_source
+    assert "compare_selection = render_activation_map(compare_payload" in main_source
+    assert "handle_map_component_selection(compare_selection" in main_source
+    assert "render_map_selection_bridge" not in main_source
+    assert "parentWindow.location.href" not in main_source
+    assert "gs_map_node" not in main_source
+    assert "glass-skull-map-node-selected" in activation_view_source
+    assert "glass-skull-map-node-send-to-steering" in activation_view_source
+    assert "canvas.addEventListener('contextmenu'" in activation_view_source
+    assert "Send to steering" in activation_view_source
+    assert "sourcePane: 'box1-node'" in activation_view_source
+    assert "sourcePane: 'box2'" in activation_view_source
+    assert "publishMapNodeSelection" in activation_view_source
+
+    component_source = Path("glass_skull/components/activation_map/index.html").read_text(encoding="utf-8")
+    assert "streamlit:componentReady" in component_source
+    assert "streamlit:setComponentValue" in component_source
+    assert "streamlit:setFrameHeight" in component_source
+    assert "data.sourcePane !== 'box1' && data.sourcePane !== 'box1-node' && data.sourcePane !== 'box2' && data.sourcePane !== 'comparison'" in component_source
+    assert "data.type !== MAP_NODE_SELECTED && data.type !== MAP_NODE_SEND_TO_STEERING" in component_source
+    assert "location.href" not in component_source
+    assert "history.pushState" not in component_source
+    assert "history.replaceState" not in component_source
+
+    assert "Server check result" in main_source
+    assert "Tensor index" in main_source
+    assert "Refresh models" in main_source
+    assert "Model changed. Cached backend info and trace artifacts were cleared." in main_source
+
+    state = _SessionState(map_annotation_selected_group="")
+    namespace = {
+        "st": types.SimpleNamespace(session_state=state),
+        "Any": Any,
+        "selected_activation_target_from_group": selected_activation_target_from_group,
+    }
+    funcs = _load_main_functions({"apply_map_component_selection", "handle_map_component_selection"}, namespace)
+    groups = [
+        {"groupId": "L0-N5", "layerId": "L0"},
+        {"groupId": "L0-N7", "layerId": "L0"},
+    ]
+    changed = funcs["apply_map_component_selection"](
+        {"type": "glass-skull-map-node-selected", "sourcePane": "box2", "groupId": "L0-N7", "layerId": "L0"},
+        groups,
+    )
+    assert changed is True
+    assert state["map_annotation_selected_group"] == "L0-N7"
+    changed = funcs["apply_map_component_selection"](
+        {"type": "glass-skull-map-node-selected", "sourcePane": "box1", "groupId": "L0-N5", "layerId": "L0"},
+        groups,
+    )
+    assert changed is True
+    assert state["map_annotation_selected_group"] == "L0-N5"
+    changed = funcs["apply_map_component_selection"](
+        {"type": "glass-skull-map-node-selected", "sourcePane": "box1-node", "groupId": "L0-N7", "layerId": "L0"},
+        groups,
+    )
+    assert changed is True
+    assert state["map_annotation_selected_group"] == "L0-N7"
+    changed = funcs["apply_map_component_selection"](
+        {"type": "glass-skull-map-node-send-to-steering", "sourcePane": "comparison", "groupId": "L0-N5", "layerId": "L0"},
+        groups,
+    )
+    assert changed is True
+    assert state["map_annotation_selected_group"] == "L0-N5"
+    assert state["direct_steering_targets"] == "L0-N5"
+    assert state["map_steering_selected_target"]["node_id"] == "L0-N5"
+    state["direct_steering_targets"] = ""
+    rerun_called = False
+    namespace["st"].rerun = lambda: (_ for _ in ()).throw(RuntimeError("rerun"))
+    try:
+        funcs["handle_map_component_selection"](
+            {"type": "glass-skull-map-node-send-to-steering", "sourcePane": "box1-node", "groupId": "L0-N7", "layerId": "L0"},
+            groups,
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "rerun"
+        rerun_called = True
+    assert rerun_called is True
+    assert state["direct_steering_targets"] == "L0-N7"
+    changed = funcs["apply_map_component_selection"](
+        {"type": "glass-skull-map-node-selected", "sourcePane": "box2", "groupId": "L9-N404", "layerId": "L9"},
+        groups,
+    )
+    assert changed is False
+    assert state["map_annotation_selected_group"] == "L0-N7"
+
+
+def _assert_single_server_contract(main_source: str) -> None:
+    """Glass Skull has one canonical local server surface."""
+
+    forbidden_terms = [
+        "Normal server",
+        "Glass server",
+        "normal server",
+        "glass server",
+        "Backend Capability Status",
+        "Enable Direct Steering",
+        "selected backend",
+        "Selected backend",
+        "chat_backend_label",
+        "llama_glass_url",
+        "llama_glass_status",
+    ]
+    for term in forbidden_terms:
+        assert term not in main_source
+
+    assert 'CHAT_BACKEND_LOCAL = "Local GGUF server (llama.cpp)"' in main_source
+    assert 'chat_backend = normalize_chat_backend(active_backend)' in main_source
+    assert 'st.selectbox("Backend"' not in main_source
+    assert 'st.text_input("Server URL"' in main_source
+    assert 'st.text_input("Normal server URL"' not in main_source
+    assert 'st.text_input("Glass server URL"' not in main_source
+    assert '"direct_steering_enabled": True' in main_source
+    assert 'st.toggle("Enable Direct Steering"' not in main_source
+
+
+def _assert_qol_app_contracts() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file("main.py", default_timeout=15)
+    app.run(timeout=30)
+    assert not app.exception
+
+    labels = [button.label for button in app.button]
+    assert "Save Workspace" not in labels
+    assert "Reset Workspace" not in labels
+    has_node_selector = any(select.label == "Node/cluster" for select in app.selectbox)
+    assert "Save tag" in labels or not has_node_selector
+    assert "Use For Steering" in labels or not has_node_selector
+    tabs = getattr(app, "tabs", [])
+    assert any(tab.label == "Run" for tab in tabs) is False
+    assert not any(tab.label in {"Timeline", "Model"} for tab in tabs)
+
+    select_labels = [select.label for select in app.selectbox]
+    assert "Backend" not in select_labels
+    assert "Behavior profile" not in select_labels
+    assert "Scoring profile" not in select_labels
+    assert not app.exception
+
+
+def _assert_interactive_app_controls() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    def get_widget(widgets: Any, label: str):
+        matches = [widget for widget in widgets if getattr(widget, "label", None) == label]
+        assert matches, f"missing widget: {label}"
+        return matches[0]
+
+    def run_clean(app: Any) -> Any:
+        app.run(timeout=30)
+        assert not app.exception
+        return app
+
+    annotation_path = Path("data/node_annotations/annotations.json")
+    original_annotation_bytes = annotation_path.read_bytes() if annotation_path.exists() else None
+
+    app = run_clean(AppTest.from_file("main.py", default_timeout=15))
+    assert [control.label for control in app.segmented_control] == ["Mode"]
+    get_widget(app.segmented_control, "Mode").set_value("Batch run")
+    run_clean(app)
+    assert app.session_state["active_run_mode"] == "Batch run"
+    assert any(area.label == "Prompts, one per line" for area in app.text_area)
+    get_widget(app.text_area, "Prompts, one per line").set_value("alpha\nbeta")
+    run_clean(app)
+    assert app.session_state["batch_pasted_prompts"] == "alpha\nbeta"
+    assert any(button.label == "Run 2 prompts" for button in app.button)
+
+    get_widget(app.segmented_control, "Mode").set_value("Single message")
+    run_clean(app)
+    assert app.session_state["active_run_mode"] == "Single message"
+    assert not any(select.label == "Backend" for select in app.selectbox)
+    get_widget(app.slider, "Max new tokens").set_value(128)
+    get_widget(app.slider, "Temperature").set_value(0.55)
+    get_widget(app.toggle, "Trace prompt").set_value(False)
+    run_clean(app)
+
+    get_widget(app.text_area, "Target Node IDs").set_value("L36-N175\nL40-N18")
+    get_widget(app.selectbox, "Direction").select("Away")
+    get_widget(app.slider, "Direct steering strength").set_value(0.65)
+    get_widget(app.selectbox, "Token Scope").select("Generated tokens")
+    run_clean(app)
+    assert app.session_state["direct_steering_enabled"] is True
+    assert app.session_state["direct_steering_targets"] == "L36-N175\nL40-N18"
+    assert app.session_state["direct_steering_direction"] == "Away"
+    assert app.session_state["direct_steering_strength"] == 0.65
+    assert app.session_state["direct_steering_token_scope"] == "generated"
+
+    get_widget(app.text_input, "Server URL").set_value("http://127.0.0.1:65530")
+    get_widget(app.text_input, "Saved llama-server binary path").set_value("/tmp/llama-server-smoke")
+    get_widget(app.button, "Refresh models").click()
+    run_clean(app)
+    assert "Server:" in app.session_state["server_check_status"]
+    assert "Normal server:" not in app.session_state["server_check_status"]
+    assert "Glass server:" not in app.session_state["server_check_status"]
+    assert app.session_state["llama_server_bin"] == "/tmp/llama-server-smoke"
+
+    get_widget(app.button, "Load latest chat").click()
+    run_clean(app)
+    get_widget(app.button, "New chat").click()
+    run_clean(app)
+    assert app.session_state["chat_messages"] == []
+
+    app.session_state["last_behavior_artifact"] = _path_fixture_artifact(2)
+    app.session_state["modelArtifactsInvalidated"] = False
+    run_clean(app)
+    for label, value in [
+        ("Map mode", "Batch overlay"),
+        ("Prompt", "0"),
+        ("Batch", "batch-1"),
+        ("Token", "0"),
+    ]:
+        get_widget(app.selectbox, label).select(value)
+    get_widget(app.slider, "Top K").set_value(4)
+    get_widget(app.slider, "Background").set_value(0.5)
+    get_widget(app.slider, "Edge threshold").set_value(0.25)
+    get_widget(app.toggle, "Aggregate heatmap").set_value(True)
+    get_widget(app.toggle, "Secondary branches").set_value(False)
+    run_clean(app)
+    assert app.session_state["map_visualization_mode"] == "batch_overlay"
+    assert app.session_state["map_selected_prompt"] == "0"
+    assert app.session_state["map_selected_batch"] == "batch-1"
+    assert app.session_state["map_selected_token"] == 0
+    assert app.session_state["map_top_k"] == 4
+    assert app.session_state["map_background_opacity"] == 0.5
+    assert app.session_state["map_edge_threshold"] == 0.25
+    assert app.session_state["map_show_aggregate_heatmap"] is True
+    assert app.session_state["map_show_secondary_branches"] is False
+
+    if any(select.label == "Node/cluster" for select in app.selectbox):
+        node_selector = get_widget(app.selectbox, "Node/cluster")
+        assert node_selector.options
+        node_selector.select(node_selector.options[0])
+        run_clean(app)
+        get_widget(app.button, "Use For Steering").click()
+        run_clean(app)
+        assert str(app.session_state["direct_steering_targets"]).startswith("L")
+        get_widget(app.text_input, "Add tag").set_value("smoke-ui")
+        get_widget(app.button, "Save tag").click()
+        run_clean(app)
+        assert app.session_state["map_annotation_status"] == "Saved tag."
+
+    if original_annotation_bytes is None:
+        annotation_path.unlink(missing_ok=True)
+    else:
+        annotation_path.parent.mkdir(parents=True, exist_ok=True)
+        annotation_path.write_bytes(original_annotation_bytes)
+
+
 def _assert_managed_llama_defaults() -> None:
     launcher_source = Path("run_glass_skull.sh").read_text()
     managed_server_ref = 'managed/llama.cpp-glass/build/bin/llama-server'
@@ -619,14 +996,15 @@ def _assert_managed_llama_defaults() -> None:
     assert "Managed llama.cpp binary:" in launcher_source
     assert managed_server_ref in launcher_source
     assert "verify_glass_trace_activation_support" in launcher_source
+    assert 'STREAMLIT_SERVER_HEADLESS="${STREAMLIT_SERVER_HEADLESS:-true}"' in launcher_source
+    assert '--server.headless "$STREAMLIT_SERVER_HEADLESS"' in launcher_source
 
 
 def _assert_workspace_round_trip() -> None:
     state = {
         "active_run_id": "run-a",
-        "chat_backend_label": "Local GGUF normal (llama.cpp)",
         "llama_model_alias": "local",
-        "llama_model_path": str(DEFAULT_GGUF_MODEL_PATH),
+        "llama_model_path": default_gguf_model_path_text(),
         "active_run_mode": "Batch run",
         "batch_pasted_prompts": "edited\nbatch\nprompts",
         "behavior_profile": "concise_helpfulness",
@@ -658,7 +1036,7 @@ def _assert_workspace_round_trip() -> None:
     assert data["state"]["steering"]["targets"] == "L36-N175"
     assert data["state"]["steering"]["direction"] == "Toward"
     assert data["state"]["tab_state"]["Map"]["selected_group"] == "L0-N1"
-    assert data["state"]["annotations"]["path"].endswith("data/node_annotations/annotations.json")
+    assert data["state"]["annotations"]["path"].endswith("node_annotations/annotations.json")
     assert "annotations" not in data["state"]["annotations"]
 
     state["active_run_id"] = "run-b"
@@ -679,7 +1057,7 @@ def _assert_workspace_round_trip() -> None:
     assert state["active_run_id"] is None
     assert state["active_run_mode"] == "Single message"
     assert state["batch_pasted_prompts"] == DEFAULT_BATCH_MESSAGES
-    assert state["llama_model_path"] == str(DEFAULT_GGUF_MODEL_PATH)
+    assert state["llama_model_path"] == default_gguf_model_path_text()
     assert state["last_behavior_artifact"] is None
     assert state["tab_state"] == {}
     assert saved.path.exists()
@@ -696,7 +1074,7 @@ def _assert_workspace_round_trip() -> None:
         legacy_target,
         {"steering": {"control_vector": "/tmp/legacy.gguf", "strength": 8.0, "patch_recipe": {"name": "kept"}}},
     )
-    assert legacy_target["direct_steering_enabled"] is False
+    assert legacy_target["direct_steering_enabled"] is True
     assert legacy_target["direct_steering_targets"] == ""
     assert legacy_target["direct_steering_direction"] == "Toward"
     assert legacy_target["direct_steering_strength"] == 0.4
@@ -737,20 +1115,19 @@ def _assert_workspace_round_trip() -> None:
     assert app_state["direct_steering_strength"] == 0.75
     assert app_state["direct_steering_targets"] == "L40-N18"
     clear_tab_state(app_state, "Steer")
-    assert app_state["direct_steering_enabled"] is False
+    assert app_state["direct_steering_enabled"] is True
     assert app_state["direct_steering_targets"] == ""
     assert app_state["tab_state"]["Steer"] == {}
     settings_state = {
         "llama_model_alias": "changed",
         "llama_model_path": "/tmp/changed.gguf",
         "llama_url": "http://127.0.0.1:9999",
-        "llama_glass_url": "http://127.0.0.1:9998",
         "direct_steering_strength": 0.9,
         "tab_state": {"Settings": {"workspace_name": "old"}},
     }
     clear_tab_state(settings_state, "Settings")
-    assert settings_state["llama_model_alias"] == "local"
-    assert settings_state["llama_model_path"] == str(DEFAULT_GGUF_MODEL_PATH)
+    assert settings_state["llama_model_alias"] == ""
+    assert settings_state["llama_model_path"] == default_gguf_model_path_text()
     assert settings_state["direct_steering_strength"] == 0.9
     assert settings_state["tab_state"]["Settings"] == {}
     for path in [saved.path, renamed.path, corrupt_path, tab_saved.path, run_tab_saved.path]:
@@ -825,6 +1202,20 @@ def _assert_direct_activation_steering_model() -> None:
         strength=0.2,
         token_scope="middle",
     ) is None
+    empty = build_direct_activation_steering_payload(
+        enabled=True,
+        targets="",
+        direction="Toward",
+        strength=0.4,
+        token_scope="all",
+    )
+    assert empty == {
+        "enabled": True,
+        "targets": [],
+        "direction": "toward",
+        "strength": 0.4,
+        "token_scope": "all",
+    }
 
     selected = selected_activation_target_from_group({
         "groupId": "L40-N18",
@@ -864,7 +1255,6 @@ def _assert_direct_activation_steering_model() -> None:
         0.4,
         "all",
     )
-    _assert_raises(ValueError, build_direct_activation_steering_payload, True, "", "Toward", 0.4, "all")
     _assert_raises(ValueError, build_direct_activation_steering_payload, True, "L36-N175", "Sideways", 0.4, "all")
     _assert_raises(ValueError, build_direct_activation_steering_payload, True, "L36-N175", "Toward", 0.4, "middle")
 
@@ -933,6 +1323,13 @@ def _assert_direct_activation_capability_detection() -> None:
 
 
 def _assert_direct_activation_request_payloads() -> None:
+    noop_payload = build_direct_activation_steering_payload(
+        enabled=True,
+        targets="",
+        direction="Toward",
+        strength=0.4,
+        token_scope="all",
+    )
     direct_payload = build_direct_activation_steering_payload(
         enabled=True,
         targets="L36-N175,L40-N18",
@@ -949,23 +1346,29 @@ def _assert_direct_activation_request_payloads() -> None:
             "http://local/v1",
             "hello",
             model_alias="local",
-            direct_activation_steering=direct_payload,
+            direct_activation_steering=noop_payload,
             direct_activation_steering_supported=True,
         )
         assert output == "local reply"
-        chat_completion("http://local/v1", "hello", model_alias="local")
+        chat_completion(
+            "http://local/v1",
+            "hello",
+            model_alias="local",
+            direct_activation_steering=direct_payload,
+            direct_activation_steering_supported=True,
+        )
     finally:
         llama_client._request_json = original_request_json
 
     steered_request = [r for r in captured if r["url"].endswith("/v1/chat/completions")][0]
-    unsteered_request = [r for r in captured if r["url"].endswith("/v1/chat/completions")][-1]
+    targeted_request = [r for r in captured if r["url"].endswith("/v1/chat/completions")][-1]
     steered_glass = steered_request["payload"]["glass_skull"]["direct_activation_steering"]
     steered_metadata = steered_request["payload"]["metadata"]["glass_skull"]["direct_activation_steering"]
-    assert steered_glass == direct_payload
-    assert steered_metadata == direct_payload
+    assert steered_glass == noop_payload
+    assert steered_metadata == noop_payload
+    assert steered_glass["targets"] == []
+    assert targeted_request["payload"]["glass_skull"]["direct_activation_steering"] == direct_payload
     assert "steering" not in steered_request["payload"]["glass_skull"]
-    assert "direct_activation_steering" not in unsteered_request["payload"].get("glass_skull", {})
-    assert "metadata" not in unsteered_request["payload"] or "direct_activation_steering" not in unsteered_request["payload"].get("metadata", {}).get("glass_skull", {})
 
 
 def _assert_no_visible_legacy_steering_workflow() -> None:
@@ -982,9 +1385,12 @@ def _assert_no_visible_legacy_steering_workflow() -> None:
     ]:
         assert forbidden not in main_source
         assert forbidden not in tooltip_source
-    assert "Enable Direct Steering" in main_source
+    assert "Enable Direct Steering" not in main_source
     assert "Target Node IDs" in main_source
-    assert "Backend Capability Status" in main_source
+    assert "Activation Patch" in main_source
+    assert "Run patched generation" in main_source
+    assert "Compare patched vs baseline" in main_source
+    assert "Backend Capability Status" not in main_source
 
 
 def _assert_node_annotation_round_trip() -> None:
@@ -1071,6 +1477,265 @@ def _assert_node_annotation_round_trip() -> None:
     assert deleted is True
     assert load_annotations(path)["annotations"] == []
     path.unlink(missing_ok=True)
+
+
+def _assert_tags_only_api_round_trip() -> None:
+    path = Path("data/node_annotations/smoke_tags_only.json")
+    path.unlink(missing_ok=True)
+    model_meta = {
+        "modelFingerprint": "tags-fp-a",
+        "modelName": "tags-local",
+        "backend": "llama.cpp",
+    }
+    created = upsert_annotation(
+        model_meta,
+        layer=36,
+        cluster_id="L36-N175",
+        node_id="L36-N175",
+        node_range=[175, 175],
+        tags=["helpful", "steer"],
+        note="legacy notes should not be required by the tags-only API",
+        created_from={"run_id": "tags-smoke"},
+        path=path,
+    )
+    add_tag(created["id"], "helpful", path=path)
+    add_tag(created["id"], "concise", path=path)
+
+    tag_rows = list_tags_for_model(model_meta, path=path)
+    assert [row["tag"] for row in tag_rows] == ["concise", "helpful", "steer"]
+    assert any("L36-N175" in row["node_ids"] for row in tag_rows)
+
+    resolved = resolve_tagged_nodes(model_meta, ["helpful", "concise"], path=path)
+    assert [item["node_id"] for item in resolved] == ["L36-N175"]
+    assert resolved[0]["tags"] == ["helpful", "steer", "concise"]
+    assert resolved[0]["layer"] == 36
+    assert resolved[0]["node"] == 175
+    delete_tag(created["id"], "helpful", path=path)
+    assert [row["tag"] for row in list_tags_for_model(model_meta, path=path)] == ["concise", "steer"]
+    path.unlink(missing_ok=True)
+
+
+def _assert_run_reports_round_trip() -> None:
+    exp_dir = EXPERIMENT_DIR / "smoke_report_contract"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    artifact = build_run_artifact(
+        run_id="smoke_report",
+        mode="Single message",
+        backend="llama.cpp",
+        model="local",
+        prompts=[{
+            "prompt_id": 0,
+            "label": "single",
+            "prompt": "hello",
+            "output": "clear concise action",
+            "trace_rows": [
+                {
+                    "run_id": "smoke_report",
+                    "prompt_id": 0,
+                    "label": "single",
+                    "layer": 0,
+                    "stream": "resid_pre",
+                    "token_index": 0,
+                    "token_id": 0,
+                    "token": "hello",
+                    "activation_norm": 1.0,
+                    "trace_available": True,
+                    "trace_source": "llama.cpp",
+                    "top_dims": [{"dimension": 3, "activation": 0.5}],
+                }
+            ],
+        }],
+        summary={"experiment_path": str(exp_dir)},
+    )
+    (exp_dir / "artifact.json").write_text(json.dumps(artifact, indent=2), encoding="utf-8")
+    report_path = write_run_report(exp_dir, artifact, steering_payload={"enabled": True, "targets": [{"node_id": "L0-N3"}], "direction": "toward", "strength": 0.4, "token_scope": "all"})
+    assert report_path == report_path_for_artifact(exp_dir / "artifact.json")
+    text = report_path.read_text(encoding="utf-8")
+    assert "# Glass Skull Run Report" in text
+    assert "smoke_report" in text
+    assert "Single message" in text
+    assert "Trace rows" in text
+    assert "L0-N3" in text
+    reports = latest_reports(limit=1000)
+    assert any(row["run_id"] == "smoke_report" and Path(row["path"]).resolve() == report_path.resolve() for row in reports)
+    report_path.unlink(missing_ok=True)
+    (exp_dir / "artifact.json").unlink(missing_ok=True)
+    try:
+        exp_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _assert_map_detail_panel_contracts(summary: dict, local_meta: dict) -> None:
+    assert BOX2_ARRANGEMENT_MODES[:5] == (
+        "position_order",
+        "activation_desc",
+        "activation_asc",
+        "cluster_id",
+        "node_range",
+    )
+    assert "annotated_first" in BOX2_ARRANGEMENT_MODES
+
+    box2_groups = [
+        {
+            "groupId": "L0-N7",
+            "nodeId": "L0-N7",
+            "layerId": "L0",
+            "clusterId": 7,
+            "nodeRange": [30, 32],
+            "yPosition": 0.70,
+            "activationValue": 0.4,
+            "normalizedActivation": 0.4,
+            "annotationTags": [],
+            "annotationNote": "",
+        },
+        {
+            "groupId": "L0-N2",
+            "nodeId": "L0-N2",
+            "layerId": "L0",
+            "clusterId": 2,
+            "nodeRange": [10, 10],
+            "yPosition": 0.20,
+            "activationValue": 0.9,
+            "normalizedActivation": 0.9,
+            "annotationTags": ["reviewed"],
+            "annotationNote": "high signal",
+        },
+        {
+            "groupId": "L0-N11",
+            "nodeId": "L0-N11",
+            "layerId": "L0",
+            "clusterId": 11,
+            "nodeRange": [20, 24],
+            "yPosition": 0.10,
+            "activationValue": 0.1,
+            "normalizedActivation": 0.1,
+            "annotationTags": [],
+            "annotationNote": "",
+        },
+    ]
+    original_order = [group["groupId"] for group in box2_groups]
+    assert [group["groupId"] for group in order_box2_groups(box2_groups, "L0", "position_order")] == ["L0-N11", "L0-N2", "L0-N7"]
+    assert [group["groupId"] for group in order_box2_groups(box2_groups, "L0", "activation_desc")] == ["L0-N2", "L0-N7", "L0-N11"]
+    assert [group["groupId"] for group in order_box2_groups(box2_groups, "L0", "activation_asc")] == ["L0-N11", "L0-N7", "L0-N2"]
+    assert [group["groupId"] for group in order_box2_groups(box2_groups, "L0", "cluster_id")] == ["L0-N2", "L0-N7", "L0-N11"]
+    assert [group["groupId"] for group in order_box2_groups(box2_groups, "L0", "node_range")] == ["L0-N2", "L0-N11", "L0-N7"]
+    assert [group["groupId"] for group in order_box2_groups(box2_groups, "L0", "annotated_first")] == ["L0-N2", "L0-N7", "L0-N11"]
+    assert [group["groupId"] for group in box2_groups] == original_order
+
+    batch_payload = build_activation_map_payload(_path_fixture_artifact(3), summary, local_model_context=local_meta)
+    payload_order_before = [group["groupId"] for group in batch_payload["nodeGroups"]]
+    _ = order_box2_groups(batch_payload["nodeGroups"], "L0", "activation_desc")
+    assert [group["groupId"] for group in batch_payload["nodeGroups"]] == payload_order_before
+    assert batch_payload["box2Ordering"]["defaultMode"] == "position_order"
+    assert batch_payload["box2Ordering"]["ordersByLayer"]["L0"]["activation_desc"]
+    cross_layer_group = next(group for group in batch_payload["nodeGroups"] if group["layerId"] != "L0")
+    selected_group_payload = build_activation_map_payload(
+        _path_fixture_artifact(3),
+        summary,
+        local_model_context=local_meta,
+        selected_layer=0,
+        selected_group=cross_layer_group["groupId"],
+    )
+    assert selected_group_payload["diagnostics"]["selectedGroup"]["groupId"] == cross_layer_group["groupId"]
+    assert selected_group_payload["diagnostics"]["selectedLayer"]["layerId"] == cross_layer_group["layerId"]
+
+    scaling_artifact = build_run_artifact(
+        run_id="box2_scaling",
+        mode="Single message",
+        backend="llama.cpp",
+        model="local",
+        prompts=[{
+            "prompt_id": 0,
+            "label": "scaling",
+            "prompt": "scaling prompt",
+            "output": "ok",
+            "trace_rows": normalize_llama_trace(
+                {
+                    "activations": {"supported": True, "vectors": False, "n_embd": 24},
+                    "layer_inputs": [{
+                        "layer": 0,
+                        "stream": "resid_pre",
+                        "token_index": 0,
+                        "token": "tok",
+                        "activation_norm": 1.0,
+                        "top_dims": [
+                            {"dimension": 1, "activation": 0.2},
+                            {"dimension": 2, "activation": 1.0},
+                        ],
+                    }],
+                },
+                prompt_id=0,
+                label="scaling",
+                metadata={"run_id": "box2_scaling"},
+            ),
+        }],
+    )
+    scaling_payload = build_activation_map_payload(scaling_artifact, summary, local_model_context=local_meta)
+    layer0_groups = [group for group in scaling_payload["nodeGroups"] if group["layerId"] == "L0"]
+    high = max(layer0_groups, key=lambda group: group["normalizedActivation"])
+    low = min(layer0_groups, key=lambda group: group["normalizedActivation"])
+    assert high["box2Radius"] > low["box2Radius"]
+    assert high["box2Opacity"] > low["box2Opacity"]
+
+    overlap_payload = build_activation_map_payload(
+        _overlap_path_fixture_artifact(),
+        summary,
+        local_model_context=local_meta,
+        selected_layer=0,
+        selected_group="L0-N5",
+    )
+    overlap_group = next(group for group in overlap_payload["nodeGroups"] if group["groupId"] == "L0-N5")
+    hits = get_prompt_hits_for_node(overlap_payload, overlap_group)
+    assert [hit["prompt_id"] for hit in hits] == [1, 0]
+    assert [hit["batch_id"] for hit in hits] == ["batch-1", "batch-0"]
+    assert [hit["token_id"] for hit in hits] == [0, 0]
+    assert hits[0]["activation"] >= hits[1]["activation"]
+    assert hits[0]["prompt_text"] == "shared beta prompt"
+    assert hits[0]["prompt_excerpt"] == "shared beta prompt"
+    assert hits[0]["path_id"] == "batch-1-1-0-path"
+
+    detail = build_selected_node_details(overlap_payload, overlap_group)
+    assert detail["selected"]["run_id"] == "overlap_fixture"
+    assert detail["selected"]["backend"] == "llama.cpp"
+    assert detail["selected"]["layer"] == "L0"
+    assert detail["selected"]["cluster_id"] == 5
+    assert detail["selected"]["node_id"] == "L0-N5"
+    assert detail["selected"]["node_range"] == [5, 5]
+    assert detail["activationSummary"]["activation_rank_within_selected_layer"] == 1
+    assert detail["activationSummary"]["prompt_hit_count"] == 2
+    assert detail["promptLevelHitsAvailable"] is True
+    assert detail["promptHits"][0]["prompt_id"] == 1
+    assert detail["promptHits"][0]["batch_id"] == "batch-1"
+    assert detail["promptHits"][0]["token_id"] == 0
+    assert overlap_payload["selectedNodeDetails"]["promptHits"][0]["prompt_id"] == 1
+
+    aggregate_payload = build_activation_map_payload(_aggregate_only_artifact(), summary, local_model_context=local_meta)
+    assert aggregate_payload["selectedNodeDetails"]["promptLevelHitsAvailable"] is False
+    assert aggregate_payload["selectedNodeDetails"]["promptHitsUnavailableReason"] == "Prompt-level hits unavailable because this trace is aggregated."
+
+    html = activation_map_html(overlap_payload)
+    assert "box2-arrangement" in html
+    assert "position_order" in html
+    assert "activation_desc" in html
+    assert "activation_asc" in html
+    assert "cluster_id" in html
+    assert "node_range" in html
+    assert "annotated_first" in html
+    assert "function orderedGroupsForBox2" in html
+    assert "function drawSelectedGroupInfo" in html
+    assert "function drawInfoPane" in html
+    assert "sourcePane: 'box1-node'" in html
+    assert "sourcePane: 'box2'" in html
+    assert "publishIfPrimaryMapNode(hoverTarget)" in html
+    assert "publishMapNodeSelection(contextTarget, MAP_NODE_SEND_TO_STEERING)" in html
+    assert "function nodeTooltipTitle" in html
+    assert "function nodeTooltipRows" in html
+    assert "tooltipHtml(nodeTooltipTitle(coord.point), nodeTooltipRows(coord.point" in html
+    assert "['node_id', nodeId]" in html
+    assert "selectedNodeDetails" in html
+    assert "Prompt hits" in html
+    assert "Prompt-level hits unavailable because this trace is aggregated." in activation_map_html(aggregate_payload)
 
 
 def _path_fixture_artifact(prompt_count: int, *, vector: bool = False, scalar_only: bool = False) -> dict[str, Any]:
@@ -1262,9 +1927,10 @@ def _tokenless_prompt_artifact() -> dict[str, Any]:
 
 def main() -> None:
     ensure_dirs()
-    assert LOCAL_TABS == ["Run", "Map", "Steer", "Timeline", "Model", "Settings"]
+    assert LOCAL_TABS == ["Run", "Map", "Steer", "Reports"]
     _assert_managed_llama_defaults()
-    assert DEFAULT_GGUF_MODEL_PATH == Path("/home/dsmason321/models/Best/Qwen3.6-35B-heretic-MTP-Q4_K_S.gguf")
+    assert DEFAULT_GGUF_MODEL_PATH is None
+    assert default_gguf_model_path_text() == ""
     main_source = Path("main.py").read_text()
     default_batch_lines = DEFAULT_BATCH_MESSAGES.splitlines()
     assert len(default_batch_lines) == 15
@@ -1293,20 +1959,18 @@ def main() -> None:
     assert "sync_batch_prompt_widget_state()" in main_source
     assert "update_batch_prompts_from_widget" in main_source
     assert '"batch_pasted_prompts"' in Path("glass_skull/workspaces.py").read_text()
-    assert "with tabs[\"Settings\"]" in main_source
+    assert 'st.expander("Settings"' in main_source
     run_app_source = main_source.split("def run_app() -> None:", 1)[1]
-    settings_section = run_app_source.split('with tabs["Settings"]:', 1)[1]
-    before_settings = run_app_source.split('with tabs["Settings"]:', 1)[0]
-    assert "render_global_workspace_controls()" in settings_section
-    assert "render_global_workspace_controls()" not in before_settings
-    assert "apply_tab_state(st.session_state, tab_name, result.state)" in main_source
-    assert "collect_tab_state(tab_name, st.session_state, state)" in main_source
+    assert "render_global_workspace_controls()" not in run_app_source
+    assert "render_tab_workspace_controls(" not in run_app_source
     assert "repeat_prompt=prompt" not in main_source
     assert "repeat_prompt=prompt or repeat" not in main_source
     assert "ensure_tooltips(\"steer\", STEER_CONTROL_METADATA)" in main_source
     assert "help=steer_help(" in main_source
     assert "seed_missing_defaults(st.session_state, defaults)" in main_source
-    assert "persist_single_run_artifact(artifact)" in main_source
+    assert "persist_single_run_artifact(artifact, steering_payload)" in main_source
+    assert "write_run_report(" in main_source
+    assert "render_reports_section(" in main_source
     assert "latest_saved_behavior_artifact()" in main_source
     assert 'DEFAULT_CHAT_INPUT = "hi"' in main_source
     assert 'st.text_input("Send a local prompt", value=DEFAULT_CHAT_INPUT' in main_source
@@ -1314,13 +1978,16 @@ def main() -> None:
     assert '{"Single message", "Batch run"}' in main_source
     assert "def resolve_trace_layers(" in main_source
     assert "trace_plan = resolve_trace_plan(" in main_source
-    assert "layers=trace_layers" in main_source
-    assert "active_recipe = validate_activation_patch_recipe(loaded_recipe)" in main_source
-    assert "build_activation_patch_backend_payload(active_recipe" in main_source
-    assert "render_activation_map(payload, key=f\"activation_map_{artifact.get('run_id', 'latest')}\", height=1840)" in main_source
+    assert 'layers=trace_plan["layers"]' in main_source
+    assert "render_activation_map(payload, key=f\"activation_map_{artifact.get('run_id', 'latest')}\", height=1920)" in main_source
+    assert "active_recipe = validate_activation_patch_recipe(loaded_recipe)" not in main_source
+    assert "build_activation_patch_backend_payload(active_recipe" not in main_source
+    _assert_single_server_contract(main_source)
     _assert_no_visible_legacy_steering_workflow()
     render_source = inspect.getsource(activation_map_view.render_activation_map)
-    assert "st.iframe" in render_source
+    assert "st.iframe" not in render_source
+    assert "declare_component" in render_source
+    assert "activation_map_html(payload, height=height)" in render_source
     assert "components.html" not in render_source
     assert inspect.signature(activation_map_view.activation_map_html).parameters["height"].default == 1920
     assert inspect.signature(activation_map_view.render_activation_map).parameters["height"].default == 1920
@@ -1395,6 +2062,8 @@ def main() -> None:
     _assert_direct_activation_capability_detection()
     _assert_direct_activation_request_payloads()
     _assert_node_annotation_round_trip()
+    _assert_tags_only_api_round_trip()
+    _assert_run_reports_round_trip()
 
     dummy_backend_patch = {"recipe": {"name": "smoke patch", "target_run_id": "run1", "patches": []}, "source_vectors": []}
     captured: list[dict[str, Any]] = []
@@ -1473,7 +2142,7 @@ def main() -> None:
         ],
     )
     path_df = activation_path_df(artifact)
-    assert len(path_df) == 3
+    assert len(path_df) == 4
     assert "batch_id" in TRACE_COLUMNS
     assert "token_id" in TRACE_COLUMNS
     assert "batch_id" in path_df.columns
@@ -1482,8 +2151,8 @@ def main() -> None:
     assert path_df[path_df["trace_available"] != False].iloc[0]["top_dims"]
     assert artifact["prompts"][0]["trace_rows"] == rows
     assert artifact["prompts"][0]["batch_id"] == "batch-0"
-    assert artifact["summary"]["trace_row_count"] == 2
-    assert artifact["summary"]["trace_unavailable_count"] == 1
+    assert artifact["summary"]["trace_row_count"] == 3
+    assert artifact["summary"]["trace_unavailable_count"] == 2
     assert batch_heatmap_df(artifact, group_by="label").iloc[0]["activation_norm"] > 0
     assert not label_heatmap_df(artifact).empty
     assert dimension_frequency_df(artifact).iloc[0]["dimension"] in {3, 7}
@@ -1503,6 +2172,7 @@ def main() -> None:
         "errors": [],
     }
     summary = {"model_name": "local", "layers": 2, "d_model": 16, "heads": 2, "vocab_size": 0, "parameters": 0}
+    _assert_map_detail_panel_contracts(summary, local_meta)
     meta = build_model_meta(summary, local_meta, "llama.cpp")
     assert meta["source"] == "Local GGUF"
     payload = build_activation_map_payload(artifact, summary, local_model_context=local_meta)
@@ -1528,8 +2198,13 @@ def main() -> None:
     assert all(edge["tokenIndex"] == payload["activationPaths"][0]["tokenIndex"] for edge in payload["activationEdges"])
     html = activation_map_html(payload)
     assert 'class="gs-map-shell" style="height:1920px"' in html
+    assert ".gs-map-shell {" in html and "overflow: visible;" in html
     assert "h = Math.max(480, rect.height * 0.32)" in html
-    assert "w = rect.width - 124, h = 300" in html
+    assert "layerH = 300" in html
+    assert "drilldownH = 300" in html
+    assert "rect.height - 110" not in html
+    assert "const panelGap = 24;" in html
+    assert "drilldownY: layerY + layerH + panelGap" in html
     assert "canvas" in html and "selectedDiagnostics" in html and "Activation path unavailable" not in html
     assert "function clamp(" in html
     assert "function withPanelClip(" in html
@@ -1834,6 +2509,10 @@ def main() -> None:
     assert annotated_group["annotationMatchType"] == "exact"
     assert annotated_group["annotationTags"] == ["comedy"]
     assert annotated_group["annotationNote"] == "Comedy prompt marker."
+    annotated_detail = annotated_payload["selectedNodeDetails"]
+    assert annotated_detail["annotation"]["match_type"] == "exact"
+    assert annotated_detail["annotation"]["tags"] == ["comedy"]
+    assert annotated_detail["annotation"]["note"] == "Comedy prompt marker."
     annotated_html = activation_map_html(annotated_payload)
     assert "annotationRows(group)" in annotated_html
     assert "annotation match" in annotated_html
@@ -1921,6 +2600,7 @@ def main() -> None:
     _assert_single_trace_failure_preserves_reason()
     _assert_patched_baseline_visible_to_app(rows)
     _assert_activation_patch_recipe_round_trip()
+    _assert_qol_contracts(main_source)
 
     profile = get_behavior_profile("concise_helpfulness")
     assert profile.name in list_behavior_profiles()
@@ -1955,8 +2635,14 @@ def main() -> None:
     import glass_skull.fuzzing as fuzzing
     original_chat = fuzzing.chat_completion
     original_trace = fuzzing.trace_glass_prompt
+    captured_batch_chat: list[dict[str, Any]] = []
     try:
-        fuzzing.chat_completion = lambda *args, **kwargs: "clear concise action"
+        def fake_batch_chat(*args, **kwargs):
+            captured_batch_chat.append({"args": args, "kwargs": kwargs})
+            return "clear concise action"
+
+        batch_steering_payload = build_direct_activation_steering_payload(True, "", "Toward", 0.4, "all")
+        fuzzing.chat_completion = fake_batch_chat
         fuzzing.trace_glass_prompt = lambda *args, **kwargs: trace
         result = run_fuzz_experiment(
             name="smoke_local",
@@ -1968,10 +2654,15 @@ def main() -> None:
             layers=[0, 1],
             streams=["resid_pre"],
             run_id="batch1",
+            mode="Batch run",
+            direct_activation_steering=batch_steering_payload,
+            direct_activation_steering_supported=True,
         )
     finally:
         fuzzing.chat_completion = original_chat
         fuzzing.trace_glass_prompt = original_trace
+    assert captured_batch_chat[0]["kwargs"]["direct_activation_steering"] == batch_steering_payload
+    assert captured_batch_chat[0]["kwargs"]["direct_activation_steering_supported"] is True
     assert result["summary"]["trace_supported"] is True
     assert result["summary"]["trace_row_count"] > 0
     assert result["summary"]["trace_unavailable_count"] == 0
@@ -1991,6 +2682,7 @@ def main() -> None:
             layers=[0, 1],
             streams=["resid_pre"],
             run_id="batch2",
+            mode="Batch run",
         )
     finally:
         fuzzing.chat_completion = original_chat
@@ -1999,6 +2691,8 @@ def main() -> None:
     assert unavailable_row["trace_available"] is False
     assert unavailable_row["unavailable_reason"] == "batch trace disabled"
     assert unavailable_result["summary"]["trace_unavailable_count"] == 1
+    _assert_qol_app_contracts()
+    _assert_interactive_app_controls()
 
     print("Glass Skull local-only smoke check passed.")
 
