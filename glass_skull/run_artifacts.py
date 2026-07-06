@@ -55,14 +55,36 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
+def _looks_like_token_id(value: Any) -> bool:
+    text = str(value or "").strip()
+    return bool(text) and text.lstrip("-").isdigit()
+
+
+def _token_display_from_trace_item(token: Any) -> str:
+    if isinstance(token, dict):
+        for key in ("piece", "token"):
+            value = token.get(key)
+            if isinstance(value, str) and value:
+                return value
+            if value is not None and not isinstance(value, list):
+                text = str(value)
+                if text:
+                    return text
+        token_id = token.get("id")
+        return "" if token_id is None else str(token_id)
+    return str(token) if token is not None else ""
+
+
 def _token_from_trace(tokens: list[Any], token_index: int | None, fallback: Any = None) -> str:
+    token_text = ""
+    if token_index is not None and 0 <= token_index < len(tokens):
+        token_text = _token_display_from_trace_item(tokens[token_index])
+    if token_text and (fallback is None or str(fallback) == "" or _looks_like_token_id(fallback)):
+        return token_text
     if fallback is not None and str(fallback) != "":
         return str(fallback)
-    if token_index is not None and 0 <= token_index < len(tokens):
-        token = tokens[token_index]
-        if isinstance(token, dict):
-            return str(token.get("piece") or token.get("token") or token.get("id") or token_index)
-        return str(token)
+    if token_text:
+        return token_text
     return "" if token_index is None else str(token_index)
 
 

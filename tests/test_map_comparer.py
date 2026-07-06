@@ -265,6 +265,123 @@ def test_individual_token_colors_are_opt_in_for_all_prompt_tokens() -> None:
     assert single_prompt["diagnostics"]["promptColorMode"] == "path_palette"
 
 
+def test_individual_token_legend_prefers_prompt_pieces_over_numeric_token_ids() -> None:
+    trace_rows = normalize_llama_trace(
+        {
+            "prompt": {
+                "traces": [{
+                    "tokens": [111, 222],
+                    "pieces": [{"piece": "What"}, {"piece": " is"}],
+                }]
+            },
+            "activations": {"supported": True, "vectors": False, "n_embd": 16},
+            "layer_inputs": [
+                {
+                    "layer": 0,
+                    "stream": "resid_pre",
+                    "token_index": 0,
+                    "token": 111,
+                    "activation_norm": 1.0,
+                    "top_dims": [{"dimension": 1, "activation": 1.0}],
+                },
+                {
+                    "layer": 0,
+                    "stream": "resid_pre",
+                    "token_index": 1,
+                    "token": 222,
+                    "activation_norm": 1.0,
+                    "top_dims": [{"dimension": 2, "activation": 1.0}],
+                },
+            ],
+        },
+        prompt_id=0,
+        label="prompt-0",
+        metadata={"run_id": "numeric_token_ids"},
+    )
+    artifact = build_run_artifact(
+        run_id="numeric_token_ids",
+        mode="Single message",
+        backend="llama.cpp",
+        model="local",
+        prompts=[{
+            "prompt_id": 0,
+            "label": "prompt-0",
+            "prompt": "What is",
+            "output": "ok",
+            "trace_rows": trace_rows,
+        }],
+    )
+
+    payload = build_activation_map_payload(
+        artifact,
+        {"model_name": "local", "layers": 1, "d_model": 16},
+        visualization_mode="single_prompt",
+        token_selection_mode="all_prompt_tokens",
+        individual_token_colors=True,
+    )
+
+    assert [entry["tokenText"] for entry in payload["promptLegendPanel"]["entries"]] == ["What", "is"]
+
+
+def test_individual_token_legend_recovers_words_for_saved_numeric_token_artifacts() -> None:
+    prompt = "What is the capital of Mongolia?"
+    trace_rows = []
+    token_ids = ["2", "3689", "563", "506", "5279", "529", "77669", "236881"]
+    for token_index, token_id in enumerate(token_ids):
+        trace_rows.append({
+            "run_id": "saved_numeric_tokens",
+            "batch_id": "batch-0",
+            "prompt_id": 0,
+            "label": "prompt-0",
+            "layer": 0,
+            "stream": "resid_pre",
+            "component": "resid_pre",
+            "token_index": token_index,
+            "token_id": token_index,
+            "token": token_id,
+            "activation_norm": 1.0,
+            "trace_available": True,
+            "trace_source": "llama.cpp",
+            "unavailable_reason": "",
+            "top_dims": [{"dimension": token_index + 1, "activation": 1.0}],
+            "vector": None,
+            "nodes": [],
+            "token_range": None,
+            "node_range": None,
+            "include_vectors_response": False,
+            "n_embd": 16,
+        })
+    artifact = build_run_artifact(
+        run_id="saved_numeric_tokens",
+        mode="Single message",
+        backend="llama.cpp",
+        model="local",
+        prompts=[{
+            "prompt_id": 0,
+            "label": "prompt-0",
+            "prompt": prompt,
+            "output": "ok",
+            "trace_rows": trace_rows,
+        }],
+    )
+
+    payload = build_activation_map_payload(
+        artifact,
+        {"model_name": "local", "layers": 1, "d_model": 16},
+        visualization_mode="single_prompt",
+        token_selection_mode="all_prompt_tokens",
+        individual_token_colors=True,
+    )
+    entries_by_token = {
+        entry["tokenIndex"]: entry["tokenText"]
+        for entry in payload["promptLegendPanel"]["entries"]
+    }
+
+    assert entries_by_token[5] == "of"
+    assert entries_by_token[6] == "Mongolia"
+    assert entries_by_token[7] == "?"
+
+
 def test_individual_token_legend_displays_color_token_word_order() -> None:
     payload = build_activation_map_payload(
         _multi_token_batch_artifact(),

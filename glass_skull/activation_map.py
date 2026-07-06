@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from math import ceil, sqrt
@@ -375,6 +376,38 @@ def _path_token_text(path: ActivationPath) -> str:
     return next((node.token_text for node in path.nodes if node.token_text), "")
 
 
+def _looks_like_numeric_token(value: Any) -> bool:
+    text = str(value or "").strip()
+    return bool(text) and text.lstrip("-").isdigit()
+
+
+def _prompt_word_tokens(prompt_text: str) -> list[str]:
+    return re.findall(r"\w+|[^\w\s]", prompt_text or "")
+
+
+def _prompt_word_for_numeric_token(prompt_text: str, token_index: int | None, rendered_token_indices: list[int]) -> str:
+    if token_index is None:
+        return ""
+    prompt_tokens = _prompt_word_tokens(prompt_text)
+    if not prompt_tokens:
+        return ""
+    ordered_indices = sorted(set(rendered_token_indices))
+    leading_special_tokens = max(0, len(ordered_indices) - len(prompt_tokens)) if ordered_indices and ordered_indices[0] == 0 else 0
+    prompt_token_index = token_index - leading_special_tokens
+    if 0 <= prompt_token_index < len(prompt_tokens):
+        return prompt_tokens[prompt_token_index]
+    if leading_special_tokens == 0 and 0 <= token_index < len(prompt_tokens):
+        return prompt_tokens[token_index]
+    return ""
+
+
+def _legend_token_text_for_path(path: ActivationPath, rendered_token_indices: list[int]) -> str:
+    token_text = _path_token_text(path)
+    if not _looks_like_numeric_token(token_text):
+        return token_text
+    return _prompt_word_for_numeric_token(path.prompt_text, path.token_id, rendered_token_indices) or token_text
+
+
 def _build_path_color_plan(
     mode: str,
     token_selection_mode: str,
@@ -385,10 +418,18 @@ def _build_path_color_plan(
     if individual_token_colors and mode in {"single_prompt", "batch_overlay"} and token_selection_mode == "all_prompt_tokens" and paths:
         entries = []
         styles_by_path: dict[str, dict[str, Any]] = {}
+        token_indices_by_prompt: dict[str, list[int]] = {}
+        for path in paths:
+            if path.token_id is None:
+                continue
+            prompt_key = ":".join([_string_id(path.batch_id), _string_id(path.prompt_id)])
+            token_indices_by_prompt.setdefault(prompt_key, []).append(path.token_id)
         for index, path in enumerate(paths):
             key = _trace_identity_key(path.batch_id, path.prompt_id, path.token_id)
             style = _prompt_style(key, index)
-            token_text = _path_token_text(path)
+            prompt_key = ":".join([_string_id(path.batch_id), _string_id(path.prompt_id)])
+            raw_token_text = _path_token_text(path)
+            token_text = _legend_token_text_for_path(path, token_indices_by_prompt.get(prompt_key, []))
             styles_by_path[key] = style
             entries.append({
                 "pathId": f"{path.batch_id}-{path.prompt_id}-{path.token_id}-path",
@@ -396,8 +437,9 @@ def _build_path_color_plan(
                 "promptId": path.prompt_id,
                 "tokenId": path.token_id,
                 "tokenIndex": path.token_id,
-                "token": token_text,
+                "token": raw_token_text,
                 "tokenText": token_text,
+                "tokenRaw": raw_token_text,
                 "promptText": path.prompt_text,
                 "promptPreview": _prompt_preview(path.prompt_text),
                 **style,
