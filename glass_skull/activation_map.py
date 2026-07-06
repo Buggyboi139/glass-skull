@@ -320,6 +320,99 @@ def _style_for_prompt(prompt_styles: dict[str, dict[str, Any]], prompt_id: Any) 
     return dict(prompt_styles.get(_string_id(prompt_id), _prompt_style(prompt_id, 0)))
 
 
+def _trace_identity_key(batch_id: Any, prompt_id: Any, token_id: Any) -> str:
+    return ":".join([_string_id(batch_id), _string_id(prompt_id), _string_id(_int_or_none(token_id))])
+
+
+def _trace_identity_style(
+    styles: dict[str, dict[str, Any]],
+    *,
+    batch_id: Any,
+    prompt_id: Any,
+    token_id: Any,
+) -> dict[str, Any]:
+    identity_key = _trace_identity_key(batch_id, prompt_id, token_id)
+    return dict(styles.get(identity_key) or styles.get(_string_id(prompt_id)) or _prompt_style(prompt_id, 0))
+
+
+def _style_for_trace_item(styles: dict[str, dict[str, Any]], item: dict[str, Any]) -> dict[str, Any]:
+    return _trace_identity_style(
+        styles,
+        batch_id=item.get("batchId", item.get("batch_id")),
+        prompt_id=item.get("promptId", item.get("prompt_id")),
+        token_id=item.get("tokenIndex", item.get("tokenId", item.get("token_id"))),
+    )
+
+
+def _style_for_node(styles: dict[str, dict[str, Any]], node: ActivationNode) -> dict[str, Any]:
+    return _trace_identity_style(
+        styles,
+        batch_id=node.batch_id,
+        prompt_id=node.prompt_id,
+        token_id=node.token_id,
+    )
+
+
+def _style_for_edge(styles: dict[str, dict[str, Any]], edge: ActivationEdge) -> dict[str, Any]:
+    return _trace_identity_style(
+        styles,
+        batch_id=edge.batch_id,
+        prompt_id=edge.prompt_id,
+        token_id=edge.token_id,
+    )
+
+
+def _style_for_path(styles: dict[str, dict[str, Any]], path: ActivationPath) -> dict[str, Any]:
+    return _trace_identity_style(
+        styles,
+        batch_id=path.batch_id,
+        prompt_id=path.prompt_id,
+        token_id=path.token_id,
+    )
+
+
+def _path_token_text(path: ActivationPath) -> str:
+    return next((node.token_text for node in path.nodes if node.token_text), "")
+
+
+def _build_path_color_plan(
+    mode: str,
+    token_selection_mode: str,
+    paths: list[ActivationPath],
+    *,
+    individual_token_colors: bool = False,
+) -> dict[str, Any]:
+    if individual_token_colors and mode in {"single_prompt", "batch_overlay"} and token_selection_mode == "all_prompt_tokens" and paths:
+        entries = []
+        styles_by_path: dict[str, dict[str, Any]] = {}
+        for index, path in enumerate(paths):
+            key = _trace_identity_key(path.batch_id, path.prompt_id, path.token_id)
+            style = _prompt_style(key, index)
+            token_text = _path_token_text(path)
+            styles_by_path[key] = style
+            entries.append({
+                "pathId": f"{path.batch_id}-{path.prompt_id}-{path.token_id}-path",
+                "batchId": path.batch_id,
+                "promptId": path.prompt_id,
+                "tokenId": path.token_id,
+                "tokenIndex": path.token_id,
+                "token": token_text,
+                "tokenText": token_text,
+                "promptText": path.prompt_text,
+                "promptPreview": _prompt_preview(path.prompt_text),
+                **style,
+            })
+        return {
+            "mode": "path_palette",
+            "count": len(entries),
+            "paletteSize": len(PROMPT_PATH_PALETTE),
+            "colorsReused": len(entries) > len(PROMPT_PATH_PALETTE),
+            "entries": entries,
+            "stylesByPrompt": styles_by_path,
+        }
+    return _build_prompt_color_plan(mode, [path.prompt_id for path in paths])
+
+
 def _legend_entries(
     entries: list[dict[str, Any]],
     activation_paths: list[dict[str, Any]],
@@ -336,11 +429,21 @@ def _legend_entries(
     legend = []
     for entry in entries[:PROMPT_LEGEND_LIMIT]:
         key = entry["promptKey"]
-        label = prompt_text.get(key) or f"prompt {entry['promptId']}"
-        legend.append({
+        prompt_key = _string_id(entry.get("promptId"))
+        label = prompt_text.get(key) or prompt_text.get(prompt_key) or f"prompt {entry['promptId']}"
+        token_index = entry.get("tokenIndex")
+        token_text = _prompt_legend_label(entry.get("tokenText") or entry.get("token") or "")
+        legend_entry = {
             **entry,
             "label": _prompt_legend_label(label),
-        })
+        }
+        if token_index is not None:
+            legend_entry.update({
+                "label": _prompt_legend_label(f"{label} / token {token_index}"),
+                "tokenLabel": f"Token {token_index}",
+                "tokenText": token_text,
+            })
+        legend.append(legend_entry)
     return legend, max(0, len(entries) - PROMPT_LEGEND_LIMIT)
 
 
@@ -1591,7 +1694,7 @@ def _node_group_rows(nodes: list[ActivationNode], prompt_styles: dict[str, dict[
         styled_observations = [
             {
                 **item,
-                **_style_for_prompt(prompt_styles, item.get("promptId")),
+                **_style_for_trace_item(prompt_styles, item),
             }
             for item in observations
         ]
@@ -1656,7 +1759,7 @@ def _node_group_rows(nodes: list[ActivationNode], prompt_styles: dict[str, dict[
             "promptPreviewTop": prompt_previews[:5],
             "promptPreviewMoreCount": max(0, len(prompt_previews) - 5),
             "real": node.real,
-            **_style_for_prompt(prompt_styles, node.prompt_id),
+            **_style_for_node(prompt_styles, node),
         })
     return rows
 
@@ -2045,7 +2148,7 @@ def _edge_rows(paths: list[ActivationPath], prompt_styles: dict[str, dict[str, A
                 "method": edge.method,
                 "approximationReason": "" if edge.method == "cosine_similarity" else "edge is approximated from nearest projected node position; prompt/token identity is preserved",
                 "visualizationMode": edge.method,
-                **_style_for_prompt(prompt_styles, edge.prompt_id),
+                **_style_for_edge(prompt_styles, edge),
             })
     return rows
 
@@ -2083,7 +2186,7 @@ def _path_rows(
     path_rows = []
     layer_ordinals = {layer: index for index, layer in enumerate(render_bounds.layer_ids)}
     for path in paths:
-        path_style = _style_for_prompt(prompt_styles, path.prompt_id)
+        path_style = _style_for_path(prompt_styles, path)
         points = [
             {
                 "layerId": f"L{node.layer}",
@@ -2109,7 +2212,7 @@ def _path_rows(
                 "sourceFields": node.source_fields,
                 "confidence": node.confidence,
                 "real": node.real,
-                **_style_for_prompt(prompt_styles, node.prompt_id),
+                **_style_for_node(prompt_styles, node),
             }
             for node in path.nodes
         ]
@@ -2130,7 +2233,7 @@ def _path_rows(
                 "tokenIndex": node.token_id,
                 "token": node.token_text,
                 "confidence": node.confidence,
-                **_style_for_prompt(prompt_styles, node.prompt_id),
+                **_style_for_node(prompt_styles, node),
             }
             for node in path.branches
         ]
@@ -2161,7 +2264,7 @@ def _path_rows(
                     "weight": edge.weight,
                     "method": edge.method,
                     "confidence": edge.confidence,
-                    **_style_for_prompt(prompt_styles, edge.prompt_id),
+                    **_style_for_edge(prompt_styles, edge),
                 }
                 for edge in path.edges
             ],
@@ -2552,6 +2655,7 @@ def build_activation_map_payload(
     edge_threshold: float = 0.0,
     show_aggregate_heatmap: bool = False,
     show_secondary_branches: bool = True,
+    individual_token_colors: bool = False,
     developer_diagnostics: bool = False,
     annotations_path: str | Path | None = None,
 ) -> dict:
@@ -2587,7 +2691,12 @@ def build_activation_map_payload(
         valid_selected_layer = _nearest_render_layer(selected_layer, render_bounds.layer_ids)
         for layer in layers:
             layer["selected"] = layer["index"] == valid_selected_layer
-    prompt_color_plan = _build_prompt_color_plan(activation_map.mode, [path.prompt_id for path in activation_map.paths])
+    prompt_color_plan = _build_path_color_plan(
+        activation_map.mode,
+        activation_map.token_selection_mode,
+        activation_map.paths,
+        individual_token_colors=individual_token_colors,
+    )
     prompt_styles = prompt_color_plan["stylesByPrompt"]
     node_groups = _node_group_rows(activation_map.nodes, prompt_styles)
     annotations = load_annotations(annotations_path)
@@ -2702,6 +2811,7 @@ def build_activation_map_payload(
         "promptColorCount": prompt_color_plan["count"],
         "paletteSize": prompt_color_plan["paletteSize"],
         "colorsReused": prompt_color_plan["colorsReused"],
+        "individualTokenColors": individual_token_colors,
         "box2": box2_diagnostics,
     }
     if prompt_color_plan["colorsReused"]:
@@ -2741,7 +2851,7 @@ def build_activation_map_payload(
         "promptColorLegendMoreCount": legend_more_count,
         "box2Ordering": box2_ordering,
         "promptLegendPanel": {
-            "title": "Prompt paths",
+            "title": "Individual token colors" if prompt_color_plan["mode"] == "path_palette" else "Prompt paths",
             "placement": "external_below_graph",
             "entries": legend_entries,
             "moreCount": legend_more_count,
@@ -2763,6 +2873,7 @@ def build_activation_map_payload(
             "edgeThreshold": edge_threshold,
             "showAggregateHeatmap": show_aggregate_heatmap,
             "showSecondaryBranches": show_secondary_branches,
+            "individualTokenColors": individual_token_colors,
             "developerDiagnostics": developer_diagnostics,
             "box2ArrangementMode": box2_ordering["defaultMode"],
         },

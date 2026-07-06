@@ -2455,28 +2455,57 @@ def _legend_panel_html(payload: dict) -> str:
     panel = payload.get("promptLegendPanel") if isinstance(payload.get("promptLegendPanel"), dict) else {}
     entries = panel.get("entries") if isinstance(panel.get("entries"), list) else []
     color_mode = (payload.get("diagnostics") or {}).get("promptColorMode")
-    if color_mode != "prompt_palette" or len(entries) <= 1:
+    if color_mode == "prompt_palette":
+        if len(entries) <= 1:
+            return ""
+    elif color_mode == "path_palette":
+        if not entries:
+            return ""
+    else:
         return ""
     selected_prompt = panel.get("selectedPromptId")
     rows = []
     for entry in entries:
         color = html.escape(str(entry.get("promptColor") or "#62E4FF"))
         prompt_id = html.escape(str(entry.get("promptId") if entry.get("promptId") is not None else ""))
+        swatch = f"<span class='gs-prompt-legend-swatch' style='background:{color}; color:{color}' title='{color}'></span>"
+        if color_mode == "path_palette":
+            token_index_value = entry.get("tokenIndex")
+            token_index = html.escape(str(token_index_value if token_index_value is not None else ""))
+            path_id = html.escape(str(entry.get("pathId") or ""))
+            token_label = html.escape(str(entry.get("tokenLabel") or (f"Token {token_index_value}" if token_index_value is not None else "Token")))
+            token_text_raw = str(entry.get("tokenText") or entry.get("token") or "")
+            token_text = html.escape(token_text_raw.strip() or "(empty)")
+            rows.append(
+                f"<div class='gs-prompt-legend-row' data-prompt-id='{prompt_id}' data-token-index='{token_index}' data-path-id='{path_id}'>"
+                f"{swatch}"
+                f"<span class='gs-prompt-legend-id'>{token_label}</span>"
+                f"<span class='gs-prompt-legend-label'>{token_text}</span>"
+                "</div>"
+            )
+            continue
         label = html.escape(str(entry.get("label") or entry.get("promptPreview") or f"prompt {prompt_id}"))
         selected = str(entry.get("promptId")) == str(selected_prompt) if selected_prompt is not None else False
         rows.append(
             f"<div class='gs-prompt-legend-row{' is-selected' if selected else ''}' data-prompt-id='{prompt_id}'>"
-            f"<span class='gs-prompt-legend-swatch' style='background:{color}'></span>"
+            f"{swatch}"
             f"<span class='gs-prompt-legend-id'>{prompt_id}</span>"
             f"<span class='gs-prompt-legend-label'>{label}</span>"
             "</div>"
         )
     more_count = int(panel.get("moreCount") or 0)
     if more_count:
-        rows.append(f"<div class='gs-prompt-legend-more'>+ {more_count} more prompts</div>")
+        more_label = "token paths" if color_mode == "path_palette" else "prompts"
+        rows.append(f"<div class='gs-prompt-legend-more'>+ {more_count} more {more_label}</div>")
     warning = ""
     if panel.get("colorsReused"):
-        warning = "<div class='gs-prompt-legend-warning'>Palette colors are reused; prompt IDs disambiguate paths.</div>"
+        warning_text = (
+            "Palette colors are reused; token rows disambiguate paths."
+            if color_mode == "path_palette"
+            else "Palette colors are reused; prompt IDs disambiguate paths."
+        )
+        warning = f"<div class='gs-prompt-legend-warning'>{warning_text}</div>"
+    title = html.escape(str(panel.get("title") or ("Individual token colors" if color_mode == "path_palette" else "Prompt paths")))
     return """
 <style>
   .gs-prompt-legend-panel {
@@ -2544,7 +2573,7 @@ def _legend_panel_html(payload: dict) -> str:
   }
 </style>
 <div class="gs-prompt-legend-panel">
-  <div class="gs-prompt-legend-title">Prompt paths</div>
+  <div class="gs-prompt-legend-title">""" + title + """</div>
   <div class="gs-prompt-legend-list">
     """ + "\n".join(rows) + """
   </div>

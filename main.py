@@ -193,13 +193,14 @@ def init_state() -> None:
         "map_selected_token": None,
         "map_selected_prompt_choice": "auto",
         "map_selected_batch_choice": "auto",
-        "map_selected_token_choice": "final_prompt_token",
-        "map_token_selection_mode": "final_prompt_token",
+        "map_selected_token_choice": "all_prompt_tokens",
+        "map_token_selection_mode": "all_prompt_tokens",
         "map_top_k": 8,
         "map_background_opacity": 0.24,
         "map_edge_threshold": 0.0,
         "map_show_aggregate_heatmap": False,
         "map_show_secondary_branches": True,
+        "map_individual_token_colors": False,
         "map_compare_prompt_a": "",
         "map_compare_prompt_b": "",
         "map_compare_prompt_a_widget": "",
@@ -207,6 +208,7 @@ def init_state() -> None:
         "map_compare_activation_threshold": 0.20,
         "map_annotation_selected_group": "",
         "map_annotation_selected_group_widget_pending": "",
+        "map_component_last_selection_event": "",
         "map_annotation_new_tag": "",
         "map_annotation_status": "",
         "map_batch_history": [],
@@ -507,6 +509,19 @@ def apply_map_component_selection(selection: dict[str, Any] | None, groups: list
     group = next((group for group in groups if str(group.get("groupId") or "") == selected_group), None)
     if not selected_group or group is None:
         return False
+    sequence = str(selection.get("sequence") or "").strip()
+    event_key = ""
+    if sequence:
+        event_key = "|".join([
+            str(selection.get("type") or ""),
+            str(selection.get("sourcePane") or ""),
+            selected_group,
+            str(selection.get("layerId") or ""),
+            sequence,
+        ])
+        if st.session_state.get("map_component_last_selection_event") == event_key:
+            return False
+        st.session_state.map_component_last_selection_event = event_key
     changed = st.session_state.get("map_annotation_selected_group") != selected_group
     if changed:
         st.session_state.map_annotation_selected_group = selected_group
@@ -514,10 +529,24 @@ def apply_map_component_selection(selection: dict[str, Any] | None, groups: list
     if selection.get("type") == "glass-skull-map-node-send-to-steering":
         target = selected_activation_target_from_group(group)
         node_id = str(target["node_id"])
-        target_changed = str(st.session_state.get("direct_steering_targets") or "") != node_id
+        existing_targets = [
+            item.strip()
+            for item in str(st.session_state.get("direct_steering_targets") or "").replace(",", "\n").replace("\r", "\n").split("\n")
+            if item.strip()
+        ]
+        if node_id not in existing_targets:
+            if len(existing_targets) < MAX_DIRECT_ACTIVATION_STEERING_TARGETS:
+                existing_targets.append(node_id)
+            else:
+                st.session_state.map_annotation_status = (
+                    f"Target limit reached. Remove a node before adding {node_id}."
+                )
+        next_targets = "\n".join(existing_targets or [node_id])
+        target_changed = str(st.session_state.get("direct_steering_targets") or "") != next_targets
         st.session_state.map_steering_selected_target = target
-        st.session_state.direct_steering_targets = node_id
-        st.session_state.map_annotation_status = f"Selected {node_id} for direct steering."
+        st.session_state.direct_steering_targets = next_targets
+        if target_changed:
+            st.session_state.map_annotation_status = f"Added {node_id} for direct steering."
         return changed or target_changed
     return changed
 
@@ -820,11 +849,13 @@ def clear_model_dependent_state(state) -> None:
         "map_selected_token": None,
         "map_selected_prompt_choice": "auto",
         "map_selected_batch_choice": "auto",
-        "map_selected_token_choice": "final_prompt_token",
-        "map_token_selection_mode": "final_prompt_token",
+        "map_selected_token_choice": "all_prompt_tokens",
+        "map_token_selection_mode": "all_prompt_tokens",
+        "map_individual_token_colors": False,
         "map_annotation_selected_group": "",
         "map_annotation_selected_group_widget": "",
         "map_annotation_selected_group_widget_pending": "",
+        "map_component_last_selection_event": "",
         "map_steering_selected_target": None,
         "map_batch_history": [],
         "map_batch_index": -1,
@@ -1342,8 +1373,9 @@ def reset_map_selection_for_new_run() -> None:
     st.session_state.map_selected_token = None
     st.session_state.map_selected_prompt_choice = "auto"
     st.session_state.map_selected_batch_choice = "auto"
-    st.session_state.map_selected_token_choice = "final_prompt_token"
-    st.session_state.map_token_selection_mode = "final_prompt_token"
+    st.session_state.map_selected_token_choice = "all_prompt_tokens"
+    st.session_state.map_token_selection_mode = "all_prompt_tokens"
+    st.session_state.map_individual_token_colors = False
 
 
 def _request_rerender_log(run_id: str, prompt_count: int, backend_url: str) -> None:
@@ -1894,7 +1926,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
         current_token = (
             f"token:{st.session_state.map_selected_token}"
             if st.session_state.get("map_selected_token") is not None
-            else str(st.session_state.get("map_token_selection_mode") or "final_prompt_token")
+            else str(st.session_state.get("map_token_selection_mode") or "all_prompt_tokens")
         )
         ensure_widget_choice("map_selected_token_choice", token_choices, current_token)
         selected_token_text = st.selectbox(
@@ -1912,7 +1944,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
     with map_cols[4]:
         st.slider("Top K", min_value=1, max_value=32, step=1, key="map_top_k")
 
-    settings_cols = st.columns([1, 1, 1, 1])
+    settings_cols = st.columns([1, 1, 1, 1, 1])
     with settings_cols[0]:
         st.slider("Background", min_value=0.0, max_value=1.0, step=0.05, key="map_background_opacity")
     with settings_cols[1]:
@@ -1921,6 +1953,8 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
         st.toggle("Aggregate heatmap", key="map_show_aggregate_heatmap")
     with settings_cols[3]:
         st.toggle("Secondary branches", key="map_show_secondary_branches")
+    with settings_cols[4]:
+        st.toggle("Individual tokens", key="map_individual_token_colors")
 
     ui.title_anchor("map_data_status", "Map Data Status")
     st.subheader("Map Data")
@@ -1968,6 +2002,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
         "edge_threshold": float(st.session_state.map_edge_threshold),
         "show_aggregate_heatmap": bool(st.session_state.map_show_aggregate_heatmap),
         "show_secondary_branches": bool(st.session_state.map_show_secondary_branches),
+        "individual_token_colors": bool(st.session_state.map_individual_token_colors),
     }
     payload = build_activation_map_payload(selected_map_artifact, summary, **map_payload_kwargs)
     diagnostics = payload.get("diagnostics", {}) if isinstance(payload.get("diagnostics"), dict) else {}

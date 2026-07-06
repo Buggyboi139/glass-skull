@@ -227,8 +227,15 @@ def test_primary_selectors_use_stable_widget_keys() -> None:
 def test_map_token_dropdown_has_final_and_all_token_modes() -> None:
     source = Path("main.py").read_text(encoding="utf-8")
 
-    assert '"map_token_selection_mode": "final_prompt_token"' in source
+    assert '"map_token_selection_mode": "all_prompt_tokens"' in source
+    assert '"map_individual_token_colors": False' in source
     assert "Final token per prompt" in source
     assert "First context token" in source
     assert "All prompt tokens" in source
+    assert 'st.toggle("Secondary branches", key="map_show_secondary_branches")' in source
+    assert 'st.toggle("Individual tokens", key="map_individual_token_colors")' in source
+    assert source.index('st.toggle("Secondary branches", key="map_show_secondary_branches")') < source.index(
+        'st.toggle("Individual tokens", key="map_individual_token_colors")'
+    )
     assert '"token_selection_mode": st.session_state.map_token_selection_mode' in source
+    assert '"individual_token_colors": bool(st.session_state.map_individual_token_colors)' in source

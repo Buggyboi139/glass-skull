@@ -11,7 +11,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from glass_skull.direct_activation_steering import selected_activation_target_from_group
+from glass_skull.direct_activation_steering import MAX_DIRECT_ACTIVATION_STEERING_TARGETS, selected_activation_target_from_group
 from glass_skull.prompt_loader import PromptItem
 from glass_skull.run_artifacts import build_run_artifact
 from glass_skull.ui_local import append_map_batch_history, batch_items_from_inputs
@@ -189,6 +189,7 @@ def base_namespace(st: FakeStreamlit, events: list[dict[str, Any]] | None = None
         "pd": pd,
         "time": time,
         "traceback": traceback,
+        "MAX_DIRECT_ACTIVATION_STEERING_TARGETS": MAX_DIRECT_ACTIVATION_STEERING_TARGETS,
         "st": st,
         "append_map_batch_history": append_map_batch_history,
         "active_model_label": lambda: "local",
@@ -307,6 +308,38 @@ def test_map_send_to_steering_fills_target_and_requests_rerun() -> None:
     assert st.session_state.direct_steering_targets == "L10-N1875"
 
 
+def test_map_send_to_steering_appends_once_and_ignores_replayed_component_event() -> None:
+    st = FakeStreamlit()
+    st.session_state.map_annotation_selected_group = ""
+    st.session_state.direct_steering_targets = "L1-N1\nL2-N2"
+    st.session_state.direct_steering_strength = 0.9
+    st.session_state.direct_steering_previous_strength = 0.9
+    namespace = base_namespace(st)
+    namespace["selected_activation_target_from_group"] = selected_activation_target_from_group
+    funcs = load_main_functions({"apply_map_component_selection", "handle_map_component_selection"}, namespace)
+    selection = {
+        "type": "glass-skull-map-node-send-to-steering",
+        "sourcePane": "box1-node",
+        "groupId": "L10-N1875",
+        "layerId": "L10",
+        "sequence": 4,
+    }
+    groups = [{"groupId": "L10-N1875", "nodeId": "L10-N1875", "layerId": "L10"}]
+
+    with pytest.raises(RerunSignal):
+        funcs["handle_map_component_selection"](selection, groups)
+
+    assert st.session_state.direct_steering_targets == "L1-N1\nL2-N2\nL10-N1875"
+    assert st.session_state.direct_steering_strength == 0.9
+    st.session_state.direct_steering_targets = "L1-N1\nL2-N2\nL10-N1875\nL11-N11"
+
+    changed = funcs["apply_map_component_selection"](selection, groups)
+
+    assert changed is False
+    assert st.session_state.direct_steering_targets == "L1-N1\nL2-N2\nL10-N1875\nL11-N11"
+    assert st.session_state.direct_steering_strength == 0.9
+
+
 def test_comparer_selection_does_not_mutate_instantiated_annotation_widget() -> None:
     state = WidgetLockedSessionState(
         map_annotation_selected_group="L0-N5",
@@ -365,6 +398,8 @@ def test_reset_map_selection_for_new_run_preserves_steering_selection_and_streng
     assert st.session_state.map_selected_prompt is None
     assert st.session_state.map_selected_batch is None
     assert st.session_state.map_selected_token is None
+    assert st.session_state.map_selected_token_choice == "all_prompt_tokens"
+    assert st.session_state.map_token_selection_mode == "all_prompt_tokens"
     assert st.session_state.map_annotation_selected_group == "L10-N1875"
     assert st.session_state.map_annotation_selected_group_widget == "L10-N1875"
     assert st.session_state.map_steering_selected_target["node_id"] == "L10-N1875"

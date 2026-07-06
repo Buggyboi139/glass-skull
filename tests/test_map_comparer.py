@@ -4,7 +4,7 @@ import copy
 from pathlib import Path
 
 from glass_skull.activation_map import build_activation_map_payload
-from glass_skull.activation_map_view import activation_map_html
+from glass_skull.activation_map_view import _legend_panel_html, activation_map_html
 from glass_skull.run_artifacts import build_run_artifact, normalize_llama_trace
 
 
@@ -190,8 +190,17 @@ def test_batch_overlay_can_show_all_prompt_tokens_or_a_manual_token() -> None:
         (path["promptId"], path["tokenIndex"])
         for path in all_tokens["activationPaths"]
     } == {(0, 0), (0, 2), (7, 0), (7, 3)}
+    colors_by_prompt = {}
+    for path in all_tokens["activationPaths"]:
+        colors_by_prompt.setdefault(path["promptId"], path["promptColor"])
+        assert path["promptColor"] == colors_by_prompt[path["promptId"]]
+    assert len(set(colors_by_prompt.values())) == 2
+    assert all(point["promptColor"] == path["promptColor"] for path in all_tokens["activationPaths"] for point in path["points"])
+    assert all(edge["promptColor"] == path["promptColor"] for path in all_tokens["activationPaths"] for edge in path["edges"])
     assert all_tokens["rendererOptions"]["selectedTokenId"] is None
     assert all_tokens["rendererOptions"]["tokenSelectionMode"] == "all_prompt_tokens"
+    assert all_tokens["rendererOptions"]["individualTokenColors"] is False
+    assert all_tokens["diagnostics"]["promptColorMode"] == "prompt_palette"
 
     token_zero = build_activation_map_payload(
         artifact,
@@ -205,6 +214,76 @@ def test_batch_overlay_can_show_all_prompt_tokens_or_a_manual_token() -> None:
     } == {(0, 0), (7, 0)}
     assert token_zero["rendererOptions"]["selectedTokenId"] == 0
     assert token_zero["rendererOptions"]["tokenSelectionMode"] == "specific_token"
+
+
+def test_individual_token_colors_are_opt_in_for_all_prompt_tokens() -> None:
+    artifact = _multi_token_batch_artifact()
+
+    batch_overlay = build_activation_map_payload(
+        artifact,
+        {"model_name": "local", "layers": 2, "d_model": 64},
+        visualization_mode="batch_overlay",
+        selected_token=None,
+        token_selection_mode="all_prompt_tokens",
+        individual_token_colors=True,
+    )
+
+    assert {
+        (path["promptId"], path["tokenIndex"])
+        for path in batch_overlay["activationPaths"]
+    } == {(0, 0), (0, 2), (7, 0), (7, 3)}
+    assert len({path["promptColor"] for path in batch_overlay["activationPaths"]}) == 4
+    assert batch_overlay["rendererOptions"]["individualTokenColors"] is True
+    assert batch_overlay["diagnostics"]["promptColorMode"] == "path_palette"
+    assert batch_overlay["promptLegendPanel"]["title"] == "Individual token colors"
+    assert {
+        (entry["promptId"], entry["tokenIndex"], entry["tokenText"])
+        for entry in batch_overlay["promptLegendPanel"]["entries"]
+    } == {
+        (0, 0, "p0-t0"),
+        (0, 2, "p0-t2"),
+        (7, 0, "p7-t0"),
+        (7, 3, "p7-t3"),
+    }
+
+    single_prompt = build_activation_map_payload(
+        artifact,
+        {"model_name": "local", "layers": 2, "d_model": 64},
+        visualization_mode="single_prompt",
+        selected_prompt=0,
+        selected_token=None,
+        token_selection_mode="all_prompt_tokens",
+        individual_token_colors=True,
+    )
+
+    assert {
+        (path["promptId"], path["tokenIndex"])
+        for path in single_prompt["activationPaths"]
+    } == {(0, 0), (0, 2)}
+    assert len({path["promptColor"] for path in single_prompt["activationPaths"]}) == 2
+    assert single_prompt["rendererOptions"]["individualTokenColors"] is True
+    assert single_prompt["diagnostics"]["promptColorMode"] == "path_palette"
+
+
+def test_individual_token_legend_displays_color_token_word_order() -> None:
+    payload = build_activation_map_payload(
+        _multi_token_batch_artifact(),
+        {"model_name": "local", "layers": 2, "d_model": 64},
+        visualization_mode="batch_overlay",
+        selected_token=None,
+        token_selection_mode="all_prompt_tokens",
+        individual_token_colors=True,
+    )
+
+    html = _legend_panel_html(payload)
+
+    assert "Individual token colors" in html
+    assert "data-token-index='2'" in html
+    row_start = html.index("data-token-index='2'")
+    swatch_at = html.index("gs-prompt-legend-swatch", row_start)
+    token_at = html.index("Token 2", row_start)
+    word_at = html.index("p0-t2", row_start)
+    assert swatch_at < token_at < word_at
 
 
 def test_all_prompt_tokens_caps_paths_and_removes_raw_vectors_from_path_nodes() -> None:
@@ -438,7 +517,8 @@ def test_main_map_section_has_dedicated_comparer_tab_controls() -> None:
     assert "compare_selection = render_activation_map(compare_payload" in main_source
     assert "handle_map_component_selection(compare_selection" in main_source
     assert '"glass-skull-map-node-send-to-steering"' in main_source
-    assert "st.session_state.direct_steering_targets = node_id" in main_source
+    assert "existing_targets.append(node_id)" in main_source
+    assert "st.session_state.direct_steering_targets = next_targets" in main_source
     assert "return changed or target_changed" in main_source
 
 

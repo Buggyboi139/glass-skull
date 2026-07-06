@@ -40,6 +40,7 @@ from glass_skull.config import (
     seed_missing_defaults,
 )
 from glass_skull.direct_activation_steering import (
+    MAX_DIRECT_ACTIVATION_STEERING_TARGETS,
     build_direct_activation_steering_payload,
     parse_activation_node_ids,
     selected_activation_target_from_group,
@@ -772,6 +773,7 @@ def _assert_qol_contracts(main_source: str) -> None:
     namespace = {
         "st": types.SimpleNamespace(session_state=state),
         "Any": Any,
+        "MAX_DIRECT_ACTIVATION_STEERING_TARGETS": MAX_DIRECT_ACTIVATION_STEERING_TARGETS,
         "selected_activation_target_from_group": selected_activation_target_from_group,
     }
     funcs = _load_main_functions({"apply_map_component_selection", "handle_map_component_selection"}, namespace)
