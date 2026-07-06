@@ -85,6 +85,7 @@ DEFAULT_DIRECT_STEERING_STRENGTH = 0.4
 SEND_LIFECYCLE_LOG = LOG_DIR / "send_lifecycle.jsonl"
 AUTO_LOAD_ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
 ROUTER_MODEL_REFRESH_TIMEOUT = 0.75
+ROUTER_MODEL_SELECTOR_KEYS = ("command_deck_model_selector", "settings_model_selector")
 
 
 def normalize_chat_backend(label: str) -> str:
@@ -93,6 +94,15 @@ def normalize_chat_backend(label: str) -> str:
 
 def chat_backend_display(canonical: str) -> str:
     return CHAT_BACKEND_LOCAL
+
+
+def ensure_widget_choice(key: str, options: list[Any], default: Any) -> Any:
+    if not options:
+        return default
+    selected_default = default if default in options else options[0]
+    if st.session_state.get(key) not in options:
+        st.session_state[key] = selected_default
+    return st.session_state[key]
 
 
 def log_send_event(event: str, **fields: Any) -> None:
@@ -134,11 +144,17 @@ def init_state() -> None:
         "router_model_items": [],
         "router_models_auto_refreshed": False,
         "router_models_refreshed_url": "",
+        "router_model_selector_sync_alias": "",
+        "command_deck_model_selector": "",
+        "settings_model_selector": "",
         "llama_model_alias": "",
         "llama_model_path": default_gguf_model_path_text(),
         "activeModelFingerprint": "",
         "modelArtifactsInvalidated": False,
         "llama_server_bin": str(DEFAULT_LLAMA_SERVER),
+        "max_new_tokens": 80,
+        "temperature": 0.8,
+        "trace_prompt": True,
         "direct_steering_enabled": True,
         "direct_steering_targets": "",
         "direct_steering_direction": "Toward",
@@ -175,6 +191,9 @@ def init_state() -> None:
         "map_selected_prompt": None,
         "map_selected_batch": None,
         "map_selected_token": None,
+        "map_selected_prompt_choice": "auto",
+        "map_selected_batch_choice": "auto",
+        "map_selected_token_choice": "final_prompt_token",
         "map_token_selection_mode": "final_prompt_token",
         "map_top_k": 8,
         "map_background_opacity": 0.24,
@@ -183,12 +202,16 @@ def init_state() -> None:
         "map_show_secondary_branches": True,
         "map_compare_prompt_a": "",
         "map_compare_prompt_b": "",
+        "map_compare_prompt_a_widget": "",
+        "map_compare_prompt_b_widget": "",
         "map_compare_activation_threshold": 0.20,
         "map_annotation_selected_group": "",
+        "map_annotation_selected_group_widget_pending": "",
         "map_annotation_new_tag": "",
         "map_annotation_status": "",
         "map_batch_history": [],
         "map_batch_index": -1,
+        "map_aggregate_group": "label",
         "selected_tag_filter": [],
         "last_report_path": "",
         "last_artifact_path": "",
@@ -461,6 +484,20 @@ def _group_layer(group: dict[str, Any]) -> int:
         return 0
 
 
+def sync_map_annotation_selected_group_widget(labels: dict[str, str], selected_key: str) -> None:
+    widget_key = "map_annotation_selected_group_widget"
+    pending_key = "map_annotation_selected_group_widget_pending"
+    pending_key_value = str(st.session_state.get(pending_key) or "").strip()
+    if pending_key_value:
+        if pending_key_value in labels:
+            st.session_state[widget_key] = pending_key_value
+            st.session_state[pending_key] = ""
+            return
+        st.session_state[pending_key] = ""
+    if st.session_state.get(widget_key) not in labels:
+        st.session_state[widget_key] = selected_key
+
+
 def apply_map_component_selection(selection: dict[str, Any] | None, groups: list[dict[str, Any]]) -> bool:
     if not isinstance(selection, dict):
         return False
@@ -473,7 +510,7 @@ def apply_map_component_selection(selection: dict[str, Any] | None, groups: list
     changed = st.session_state.get("map_annotation_selected_group") != selected_group
     if changed:
         st.session_state.map_annotation_selected_group = selected_group
-        st.session_state.map_annotation_selected_group_widget = selected_group
+        st.session_state.map_annotation_selected_group_widget_pending = selected_group
     if selection.get("type") == "glass-skull-map-node-send-to-steering":
         target = selected_activation_target_from_group(group)
         node_id = str(target["node_id"])
@@ -487,7 +524,10 @@ def apply_map_component_selection(selection: dict[str, Any] | None, groups: list
 
 def handle_map_component_selection(selection: dict[str, Any] | None, groups: list[dict[str, Any]]) -> bool:
     changed = apply_map_component_selection(selection, groups)
-    if changed and isinstance(selection, dict) and selection.get("type") == "glass-skull-map-node-send-to-steering":
+    if changed and isinstance(selection, dict) and (
+        selection.get("type") == "glass-skull-map-node-send-to-steering"
+        or selection.get("sourcePane") == "comparison"
+    ):
         st.rerun()
     return changed
 
@@ -508,13 +548,11 @@ def render_node_annotation_inspector(payload: dict, artifact: dict | None = None
     if selected_key not in labels:
         selected_key = next(iter(labels))
     widget_key = "map_annotation_selected_group_widget"
-    if st.session_state.get(widget_key) not in labels:
-        st.session_state[widget_key] = selected_key
+    sync_map_annotation_selected_group_widget(labels, selected_key)
     selected_group_id = st.selectbox(
         "Node/cluster",
         list(labels),
         format_func=lambda value: labels.get(value, str(value)),
-        index=list(labels).index(selected_key),
         key=widget_key,
     )
     if st.session_state.get("map_annotation_selected_group") != selected_group_id:
@@ -780,11 +818,20 @@ def clear_model_dependent_state(state) -> None:
         "map_selected_prompt": None,
         "map_selected_batch": None,
         "map_selected_token": None,
+        "map_selected_prompt_choice": "auto",
+        "map_selected_batch_choice": "auto",
+        "map_selected_token_choice": "final_prompt_token",
         "map_token_selection_mode": "final_prompt_token",
         "map_annotation_selected_group": "",
+        "map_annotation_selected_group_widget": "",
+        "map_annotation_selected_group_widget_pending": "",
         "map_steering_selected_target": None,
         "map_batch_history": [],
         "map_batch_index": -1,
+        "map_compare_prompt_a": "",
+        "map_compare_prompt_b": "",
+        "map_compare_prompt_a_widget": "",
+        "map_compare_prompt_b_widget": "",
     }
     for key, value in clear_values.items():
         state[key] = value() if callable(value) else value
@@ -1069,9 +1116,9 @@ def render_direct_activation_steering_panel(glass_info: dict | None, model_meta:
     else:
         st.caption("Tagged steering targets: no saved tags for this model.")
 
-    st.session_state.direct_steering_targets = st.text_area(
+    st.text_area(
         "Target Node IDs",
-        value=str(st.session_state.get("direct_steering_targets") or ""),
+        key="direct_steering_targets",
         height=104,
         placeholder="L36-N175\nL40-N18",
         help=steer_help("direct_steering_targets", steer_tooltips),
@@ -1081,21 +1128,21 @@ def render_direct_activation_steering_panel(glass_info: dict | None, model_meta:
     c1, c2, c3 = st.columns(3)
     with c1:
         direction_options = ["Toward", "Away"]
-        current_direction = str(st.session_state.get("direct_steering_direction") or "Toward")
-        st.session_state.direct_steering_direction = st.selectbox(
+        ensure_widget_choice("direct_steering_direction", direction_options, "Toward")
+        st.selectbox(
             "Direction",
             direction_options,
-            index=direction_options.index(current_direction) if current_direction in direction_options else 0,
+            key="direct_steering_direction",
             help=steer_help("direct_steering_direction", steer_tooltips),
         )
     with c2:
         previous_strength = _state_float("direct_steering_strength", DEFAULT_DIRECT_STEERING_STRENGTH)
-        st.session_state.direct_steering_strength = st.slider(
+        st.slider(
             "Direct steering strength",
-            0.0,
-            2.0,
-            previous_strength,
-            0.05,
+            min_value=0.0,
+            max_value=2.0,
+            step=0.05,
+            key="direct_steering_strength",
             help=steer_help("direct_steering_strength", steer_tooltips),
         )
         if st.session_state.direct_steering_strength > 0:
@@ -1108,11 +1155,11 @@ def render_direct_activation_steering_panel(glass_info: dict | None, model_meta:
     with c3:
         scope_options = ["all", "prompt", "generated"]
         scope_labels = {"all": "All tokens", "prompt": "Prompt tokens", "generated": "Generated tokens"}
-        current_scope = str(st.session_state.get("direct_steering_token_scope") or "all")
-        st.session_state.direct_steering_token_scope = st.selectbox(
+        ensure_widget_choice("direct_steering_token_scope", scope_options, "all")
+        st.selectbox(
             "Token Scope",
             scope_options,
-            index=scope_options.index(current_scope) if current_scope in scope_options else 0,
+            key="direct_steering_token_scope",
             format_func=lambda value: scope_labels.get(value, value),
             help=steer_help("direct_steering_token_scope", steer_tooltips),
         )
@@ -1182,12 +1229,14 @@ def render_activation_patch_panel(glass_info: dict | None) -> None:
 
     c1, c2, c3 = st.columns(3)
     with c1:
-        mode = st.selectbox(
+        patch_modes = ["zero", "scale", "add_delta", "replace", "blend"]
+        ensure_widget_choice("activation_patch_mode", patch_modes, "zero")
+        st.selectbox(
             "Patch mode",
-            ["zero", "scale", "add_delta", "replace", "blend"],
-            index=["zero", "scale", "add_delta", "replace", "blend"].index(str(st.session_state.get("activation_patch_mode") or "zero")),
+            patch_modes,
             key="activation_patch_mode",
         )
+        mode = str(st.session_state.get("activation_patch_mode") or "zero")
     with c2:
         st.number_input("Layer", min_value=0, step=1, key="activation_patch_layer")
     with c3:
@@ -1291,8 +1340,10 @@ def reset_map_selection_for_new_run() -> None:
     st.session_state.map_selected_prompt = None
     st.session_state.map_selected_batch = None
     st.session_state.map_selected_token = None
+    st.session_state.map_selected_prompt_choice = "auto"
+    st.session_state.map_selected_batch_choice = "auto"
+    st.session_state.map_selected_token_choice = "final_prompt_token"
     st.session_state.map_token_selection_mode = "final_prompt_token"
-    st.session_state.map_annotation_selected_group = ""
 
 
 def _request_rerender_log(run_id: str, prompt_count: int, backend_url: str) -> None:
@@ -1361,7 +1412,10 @@ def render_run_section(active_backend: str, summary: dict, local_glass_info: dic
     log_completed_rerender_if_pending()
     run_mode_col, steering_col = st.columns([2.2, 1])
     with run_mode_col:
-        mode = st.segmented_control("Mode", ["Single message", "Batch run"], default=st.session_state.active_run_mode)
+        run_mode_options = ["Single message", "Batch run"]
+        ensure_widget_choice("active_run_mode", run_mode_options, "Single message")
+        st.segmented_control("Mode", run_mode_options, key="active_run_mode")
+        mode = st.session_state.active_run_mode
     with steering_col:
         sync_direct_steering_quick_toggle()
         st.toggle(
@@ -1370,16 +1424,15 @@ def render_run_section(active_backend: str, summary: dict, local_glass_info: dic
             on_change=handle_direct_steering_quick_toggle,
             help="Off sets direct steering strength to 0. On restores the previous nonzero strength.",
         )
-    st.session_state.active_run_mode = mode
     chat_backend = normalize_chat_backend(active_backend)
     c1, c2 = st.columns(2)
     with c1:
-        max_new_tokens = st.slider("Max new tokens", 8, 512, 80, 8)
+        max_new_tokens = st.slider("Max new tokens", min_value=8, max_value=512, step=8, key="max_new_tokens")
     with c2:
-        temperature = st.slider("Temperature", 0.01, 1.5, 0.8, 0.05)
+        temperature = st.slider("Temperature", min_value=0.01, max_value=1.5, step=0.05, key="temperature")
     st.caption(f"Active server URL: {_active_backend_url(chat_backend)}")
 
-    auto_trace = st.toggle("Trace prompt", value=True, help="Calls the patched /glass-skull/trace endpoint after generation.")
+    auto_trace = st.toggle("Trace prompt", key="trace_prompt", help="Calls the patched /glass-skull/trace endpoint after generation.")
     steering_payload, steering_error = selected_direct_activation_steering_payload()
     if st.session_state.get("direct_steering_enabled") and steering_error:
         st.warning(steering_error)
@@ -1810,23 +1863,26 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
     map_cols = st.columns([1.2, 1, 1, 1, 1])
     with map_cols[0]:
         mode_options = ["auto", "single_prompt", "batch_overlay", "aggregate_heatmap", "compare_prompts"]
-        current_mode = st.session_state.get("map_visualization_mode") or "auto"
-        st.session_state.map_visualization_mode = st.selectbox(
+        ensure_widget_choice("map_visualization_mode", mode_options, "auto")
+        st.selectbox(
             "Map mode",
             mode_options,
-            index=mode_options.index(current_mode) if current_mode in mode_options else 0,
+            key="map_visualization_mode",
             format_func=format_mode_label,
         )
     with map_cols[1]:
         prompt_choices = ["auto"] + [str(item) for item in prompt_options]
         current_prompt = "auto" if st.session_state.get("map_selected_prompt") is None else str(st.session_state.map_selected_prompt)
-        selected_prompt_text = st.selectbox("Prompt", prompt_choices, index=prompt_choices.index(current_prompt) if current_prompt in prompt_choices else 0, key="map_selected_prompt_choice")
+        ensure_widget_choice("map_selected_prompt_choice", prompt_choices, current_prompt)
+        selected_prompt_text = st.selectbox("Prompt", prompt_choices, key="map_selected_prompt_choice")
         st.session_state.map_selected_prompt = None if selected_prompt_text == "auto" else selected_prompt_text
     with map_cols[2]:
         batch_choices = ["auto"] + batch_options
         current_batch = st.session_state.get("map_selected_batch") or "auto"
-        st.session_state.map_selected_batch = st.selectbox("Batch", batch_choices, index=batch_choices.index(current_batch) if current_batch in batch_choices else 0)
-        if st.session_state.map_selected_batch == "auto":
+        ensure_widget_choice("map_selected_batch_choice", batch_choices, current_batch)
+        selected_batch_text = st.selectbox("Batch", batch_choices, key="map_selected_batch_choice")
+        st.session_state.map_selected_batch = selected_batch_text
+        if selected_batch_text == "auto":
             st.session_state.map_selected_batch = None
     with map_cols[3]:
         token_labels = {
@@ -1840,10 +1896,11 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
             if st.session_state.get("map_selected_token") is not None
             else str(st.session_state.get("map_token_selection_mode") or "final_prompt_token")
         )
+        ensure_widget_choice("map_selected_token_choice", token_choices, current_token)
         selected_token_text = st.selectbox(
             "Token",
             token_choices,
-            index=token_choices.index(current_token) if current_token in token_choices else 0,
+            key="map_selected_token_choice",
             format_func=lambda value: token_labels.get(value, value.removeprefix("token:")),
         )
         if selected_token_text.startswith("token:"):
@@ -1853,17 +1910,17 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
             st.session_state.map_selected_token = None
             st.session_state.map_token_selection_mode = selected_token_text
     with map_cols[4]:
-        st.session_state.map_top_k = st.slider("Top K", 1, 32, int(st.session_state.get("map_top_k") or 8), 1)
+        st.slider("Top K", min_value=1, max_value=32, step=1, key="map_top_k")
 
     settings_cols = st.columns([1, 1, 1, 1])
     with settings_cols[0]:
-        st.session_state.map_background_opacity = st.slider("Background", 0.0, 1.0, float(st.session_state.map_background_opacity), 0.05)
+        st.slider("Background", min_value=0.0, max_value=1.0, step=0.05, key="map_background_opacity")
     with settings_cols[1]:
-        st.session_state.map_edge_threshold = st.slider("Edge threshold", 0.0, 1.0, float(st.session_state.map_edge_threshold), 0.05)
+        st.slider("Edge threshold", min_value=0.0, max_value=1.0, step=0.05, key="map_edge_threshold")
     with settings_cols[2]:
-        st.session_state.map_show_aggregate_heatmap = st.toggle("Aggregate heatmap", value=bool(st.session_state.map_show_aggregate_heatmap))
+        st.toggle("Aggregate heatmap", key="map_show_aggregate_heatmap")
     with settings_cols[3]:
-        st.session_state.map_show_secondary_branches = st.toggle("Secondary branches", value=bool(st.session_state.map_show_secondary_branches))
+        st.toggle("Secondary branches", key="map_show_secondary_branches")
 
     ui.title_anchor("map_data_status", "Map Data Status")
     st.subheader("Map Data")
@@ -1941,7 +1998,9 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
             if available.empty:
                 ui.empty_state("Activation map unavailable", "No activation summaries were captured for this run.")
             else:
-                group = st.segmented_control("Aggregate", ["prompt", "label", "all"], default="label")
+                aggregate_options = ["prompt", "label", "all"]
+                ensure_widget_choice("map_aggregate_group", aggregate_options, "label")
+                group = st.segmented_control("Aggregate", aggregate_options, key="map_aggregate_group")
                 heat_df = batch_heatmap_df(artifact, group_by=group)
                 plot_if_present(label_activation_heatmap(heat_df) if group == "label" else batch_activation_heatmap(heat_df), key_hint="map_heat")
                 plot_if_present(dim_frequency_fig(dimension_frequency_df(artifact)), key_hint="dims")
@@ -1953,10 +2012,10 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
             compare_a_default = st.session_state.get("map_compare_prompt_a") if st.session_state.get("map_compare_prompt_a") in compare_choices else compare_choices[0]
             compare_cols = st.columns([1, 1, 1, 1])
             with compare_cols[0]:
+                ensure_widget_choice("map_compare_prompt_a_widget", compare_choices, compare_a_default)
                 compare_prompt_a = st.selectbox(
                     "Prompt A",
                     compare_choices,
-                    index=compare_choices.index(compare_a_default),
                     key="map_compare_prompt_a_widget",
                 )
             st.session_state.map_compare_prompt_a = compare_prompt_a
@@ -1965,10 +2024,10 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
             if compare_b_default not in compare_b_choices:
                 compare_b_default = compare_b_choices[0]
             with compare_cols[1]:
+                ensure_widget_choice("map_compare_prompt_b_widget", compare_b_choices, compare_b_default)
                 compare_prompt_b = st.selectbox(
                     "Prompt B",
                     compare_b_choices,
-                    index=compare_b_choices.index(compare_b_default),
                     key="map_compare_prompt_b_widget",
                 )
             st.session_state.map_compare_prompt_b = compare_prompt_b
@@ -2078,6 +2137,7 @@ def ensure_router_model_alias_from_items(items: list[dict[str, Any]]) -> str:
     preferred_alias = select_router_model_id(usable)
     if preferred_alias and (not current_alias or current_alias not in option_ids):
         st.session_state.llama_model_alias = preferred_alias
+        st.session_state.router_model_selector_sync_alias = preferred_alias
         return preferred_alias
     return current_alias
 
@@ -2123,6 +2183,19 @@ def _router_model_selector_state(model_items: list[dict[str, Any]]) -> tuple[dic
     return labels, option_ids, current_alias, current_index
 
 
+def _sync_router_model_selector_keys(option_ids: list[str], current_alias: str, widget_key: str) -> None:
+    if not option_ids:
+        return
+    pending_alias = str(st.session_state.get("router_model_selector_sync_alias") or "").strip()
+    if pending_alias in option_ids:
+        for key in ROUTER_MODEL_SELECTOR_KEYS:
+            st.session_state[key] = pending_alias
+        st.session_state.router_model_selector_sync_alias = ""
+        return
+    default_alias = current_alias if current_alias in option_ids else option_ids[0]
+    ensure_widget_choice(widget_key, option_ids, default_alias)
+
+
 def _router_model_status(item: dict[str, Any]) -> str:
     status = item.get("status")
     if isinstance(status, dict):
@@ -2155,6 +2228,7 @@ def apply_router_model_selection(selected_model_alias: str) -> None:
     st.session_state.llama_model_path = next_model_path
     st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=selected_model_alias, timeout=10.0)
     cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
+    st.session_state.router_model_selector_sync_alias = selected_model_alias
 
 
 def render_command_deck_model_selector() -> None:
@@ -2162,8 +2236,9 @@ def render_command_deck_model_selector() -> None:
     selector_cols = st.columns([2.4, 1.6])
     with selector_cols[0]:
         if model_items:
-            labels, option_ids, current_alias, current_index = _router_model_selector_state(model_items)
-            selected_model_alias = st.selectbox("Active model", option_ids, index=current_index, format_func=lambda value: labels.get(value, value), key=f"command_deck_model_selector_{current_alias or 'unset'}")
+            labels, option_ids, current_alias, _ = _router_model_selector_state(model_items)
+            _sync_router_model_selector_keys(option_ids, current_alias, "command_deck_model_selector")
+            selected_model_alias = st.selectbox("Active model", option_ids, format_func=lambda value: labels.get(value, value), key="command_deck_model_selector")
             if selected_model_alias != current_alias:
                 try:
                     with st.spinner("Loading model metadata..."):
@@ -2186,11 +2261,12 @@ def render_settings_expander(local_context: dict) -> None:
         ui.section_header("Settings", "Local model, server, and default view configuration.")
         if st.session_state.get("settings_status"):
             st.info(st.session_state.settings_status)
-        st.session_state.llama_url = st.text_input("Server URL", value=st.session_state.llama_url)
+        st.text_input("Server URL", key="llama_url")
         model_items = router_model_dropdown_items()
         if model_items:
-            labels, option_ids, current_alias, current_index = _router_model_selector_state(model_items)
-            selected_model_alias = st.selectbox("Model", option_ids, index=current_index, format_func=lambda value: labels.get(value, value), key=f"settings_model_selector_{current_alias or 'unset'}")
+            labels, option_ids, current_alias, _ = _router_model_selector_state(model_items)
+            _sync_router_model_selector_keys(option_ids, current_alias, "settings_model_selector")
+            selected_model_alias = st.selectbox("Model", option_ids, format_func=lambda value: labels.get(value, value), key="settings_model_selector")
             if selected_model_alias != current_alias:
                 try:
                     with st.spinner("Loading model metadata..."):
@@ -2204,9 +2280,9 @@ def render_settings_expander(local_context: dict) -> None:
                 st.caption(f"GGUF path: {st.session_state.llama_model_path}")
         else:
             st.caption("Refresh models to load router model choices.")
-        st.session_state.llama_server_bin = st.text_input(
+        st.text_input(
             "Saved llama-server binary path",
-            value=st.session_state.llama_server_bin,
+            key="llama_server_bin",
             help="Saved for launcher configuration. Changing this field does not restart the currently running backend.",
         )
         if st.button("Refresh models", key="settings_check_server", width="stretch"):

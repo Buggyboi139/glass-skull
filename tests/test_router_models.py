@@ -207,6 +207,23 @@ def test_command_deck_has_top_model_dropdown() -> None:
     assert run_app_source.index("render_command_deck_model_selector()") < run_app_source.index("render_run_section(")
 
 
+def test_primary_selectors_use_stable_widget_keys() -> None:
+    source = Path("main.py").read_text(encoding="utf-8")
+
+    assert 'key=f"command_deck_model_selector_' not in source
+    assert 'key=f"settings_model_selector_' not in source
+    assert 'key="command_deck_model_selector"' in source
+    assert 'key="settings_model_selector"' in source
+    assert 'key="active_run_mode"' in source
+    assert 'key="direct_steering_direction"' in source
+    assert 'key="direct_steering_token_scope"' in source
+    assert 'key="map_visualization_mode"' in source
+    assert 'key="map_selected_batch_choice"' in source
+    assert 'key="map_selected_token_choice"' in source
+    assert "st.session_state.map_visualization_mode = st.selectbox(" not in source
+    assert "st.session_state.map_top_k = st.slider(" not in source
+
+
 def test_map_token_dropdown_has_final_and_all_token_modes() -> None:
     source = Path("main.py").read_text(encoding="utf-8")
 

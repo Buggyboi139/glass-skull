@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import time
 import traceback
+import types
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,17 @@ class SessionState(dict):
 
     def __setattr__(self, key: str, value: Any) -> None:
         self[key] = value
+
+
+class WidgetLockedSessionState(SessionState):
+    def __init__(self, *args: Any, locked_keys: set[str] | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.locked_keys = locked_keys or set()
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if key in self.get("locked_keys", set()):
+            raise RuntimeError(f"st.session_state.{key} cannot be modified after widget instantiation")
+        super().__setitem__(key, value)
 
 
 class FakeStatus:
@@ -293,6 +305,72 @@ def test_map_send_to_steering_fills_target_and_requests_rerun() -> None:
 
     assert st.session_state.map_annotation_selected_group == "L10-N1875"
     assert st.session_state.direct_steering_targets == "L10-N1875"
+
+
+def test_comparer_selection_does_not_mutate_instantiated_annotation_widget() -> None:
+    state = WidgetLockedSessionState(
+        map_annotation_selected_group="L0-N5",
+        map_annotation_selected_group_widget="L0-N5",
+        locked_keys={"map_annotation_selected_group_widget"},
+    )
+    namespace = {
+        "st": types.SimpleNamespace(session_state=state),
+        "Any": Any,
+        "selected_activation_target_from_group": selected_activation_target_from_group,
+    }
+    funcs = load_main_functions({"apply_map_component_selection"}, namespace)
+
+    changed = funcs["apply_map_component_selection"](
+        {"type": "glass-skull-map-node-selected", "sourcePane": "comparison", "groupId": "L0-N7", "layerId": "L0"},
+        [{"groupId": "L0-N5", "layerId": "L0"}, {"groupId": "L0-N7", "layerId": "L0"}],
+    )
+
+    assert changed is True
+    assert state["map_annotation_selected_group"] == "L0-N7"
+    assert state["map_annotation_selected_group_widget"] == "L0-N5"
+    assert state["map_annotation_selected_group_widget_pending"] == "L0-N7"
+
+
+def test_pending_annotation_widget_sync_applies_before_selectbox_render() -> None:
+    state = SessionState(
+        map_annotation_selected_group="L0-N7",
+        map_annotation_selected_group_widget="L0-N5",
+        map_annotation_selected_group_widget_pending="L0-N7",
+    )
+    namespace = {"st": types.SimpleNamespace(session_state=state), "Any": Any}
+    funcs = load_main_functions({"sync_map_annotation_selected_group_widget"}, namespace)
+
+    funcs["sync_map_annotation_selected_group_widget"]({"L0-N5": "old", "L0-N7": "new"}, "L0-N5")
+
+    assert state["map_annotation_selected_group_widget"] == "L0-N7"
+    assert state["map_annotation_selected_group_widget_pending"] == ""
+
+
+def test_reset_map_selection_for_new_run_preserves_steering_selection_and_strength() -> None:
+    st = FakeStreamlit()
+    st.session_state.map_selected_prompt = "1"
+    st.session_state.map_selected_batch = "batch-1"
+    st.session_state.map_selected_token = 4
+    st.session_state.map_annotation_selected_group = "L10-N1875"
+    st.session_state.map_annotation_selected_group_widget = "L10-N1875"
+    st.session_state.map_steering_selected_target = {"node_id": "L10-N1875", "layer": 10, "node": 1875}
+    st.session_state.direct_steering_targets = "L10-N1875"
+    st.session_state.direct_steering_strength = 0.65
+    st.session_state.direct_steering_previous_strength = 0.65
+    namespace = base_namespace(st)
+    funcs = load_main_functions({"reset_map_selection_for_new_run"}, namespace)
+
+    funcs["reset_map_selection_for_new_run"]()
+
+    assert st.session_state.map_selected_prompt is None
+    assert st.session_state.map_selected_batch is None
+    assert st.session_state.map_selected_token is None
+    assert st.session_state.map_annotation_selected_group == "L10-N1875"
+    assert st.session_state.map_annotation_selected_group_widget == "L10-N1875"
+    assert st.session_state.map_steering_selected_target["node_id"] == "L10-N1875"
+    assert st.session_state.direct_steering_targets == "L10-N1875"
+    assert st.session_state.direct_steering_strength == 0.65
+    assert st.session_state.direct_steering_previous_strength == 0.65
 
 
 def test_single_send_updates_state_and_clears_busy_on_success() -> None:
