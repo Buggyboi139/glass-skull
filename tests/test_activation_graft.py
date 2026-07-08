@@ -75,6 +75,27 @@ def test_steering_payload_modes_scale_per_target_deltas() -> None:
     assert 0 < strong["norm_coverage"] <= 1.0
 
 
+def test_baseline_responses_and_reuse_in_run_steering() -> None:
+    calls = []
+
+    def fake_chat(base_url, prompt, direct_activation_steering=None, **kwargs):
+        calls.append(bool(direct_activation_steering))
+        return "steered" if direct_activation_steering else f"baseline for {prompt}"
+
+    baselines = graft.baseline_responses("http://local", ["p1", "p2"], chat_fn=fake_chat)
+    assert baselines == {"p1": "baseline for p1", "p2": "baseline for p2"}
+    assert calls == [False, False]
+
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+    calls.clear()
+    run = graft.run_steering("http://local", concept, ["p1", "p2"], "difference",
+                             chat_fn=fake_chat, baselines=baselines)
+    # cached baselines reused: only the two steered generations hit the model
+    assert calls == [True, True]
+    assert run["results"][0]["baseline"] == "baseline for p1"
+    assert run["results"][0]["steered"] == "steered"
+
+
 def test_run_steering_produces_baseline_steered_and_diff_summary() -> None:
     concept = {"id": "c1", "name": "sarcasm", "concept_vectors": {"5": [1.0, 0.0]}}
 

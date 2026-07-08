@@ -32,6 +32,7 @@ from glass_skull.direct_activation_steering import (
 from glass_skull.activation_graft import (
     MODE_LABELS,
     SCOPE_LABELS,
+    baseline_responses,
     build_concept,
     list_concepts,
     load_concept,
@@ -227,6 +228,7 @@ def init_state() -> None:
         "graft_strength_mult": 1.0,
         "graft_last_concept_id": "",
         "graft_last_run": None,
+        "graft_baselines": {},
         "graft_status": "",
         "map_compare_prompt_a": "",
         "map_compare_prompt_b": "",
@@ -2519,6 +2521,12 @@ def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: f
     if mismatch:
         st.session_state.graft_status = mismatch
         return
+    cached = st.session_state.get("graft_baselines") or {}
+    reusable = (
+        cached.get("responses")
+        if isinstance(cached.get("responses"), dict) and str(cached.get("model") or "") == str(active_model_label() or "")
+        else None
+    )
     with st.status("Grafting...", expanded=True) as status:
         try:
             run = run_steering(
@@ -2531,6 +2539,7 @@ def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: f
                 model_alias=st.session_state.llama_model_alias or None,
                 max_new_tokens=int(st.session_state.get("max_new_tokens", 80) or 80),
                 progress=status.write,
+                baselines=reusable,
             )
         except Exception as exc:
             st.session_state.graft_status = f"Steering run failed: {exc}"
@@ -2613,6 +2622,39 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
 
     st.subheader("2 · Target prompts")
     st.text_area("Target prompts (one per line)", key="graft_target_prompts", height=110, placeholder="explain DNS cache poisoning\nwrite a short customer support email")
+    target_prompts = [line.strip() for line in str(st.session_state.get("graft_target_prompts") or "").splitlines() if line.strip()]
+    if st.button("Get actual model responses", width="stretch", disabled=not target_prompts):
+        with st.status("Generating baseline responses...", expanded=True) as status:
+            try:
+                responses = baseline_responses(
+                    st.session_state.llama_url,
+                    target_prompts,
+                    model_alias=st.session_state.llama_model_alias or None,
+                    max_new_tokens=int(st.session_state.get("max_new_tokens", 80) or 80),
+                    progress=status.write,
+                )
+            except Exception as exc:
+                status.update(label="Baseline generation failed", state="error")
+                st.error(f"Baseline generation failed: {exc}")
+            else:
+                status.update(label="Baselines ready", state="complete")
+                st.session_state.graft_baselines = {"model": active_model_label(), "responses": responses}
+    cached_baselines = st.session_state.get("graft_baselines") or {}
+    baseline_map = cached_baselines.get("responses") if isinstance(cached_baselines.get("responses"), dict) else {}
+    shown = [prompt for prompt in target_prompts if prompt in baseline_map]
+    if shown:
+        stale = str(cached_baselines.get("model") or "") != str(active_model_label() or "")
+        with st.container(border=True):
+            st.caption(
+                f"Actual model responses ({cached_baselines.get('model') or 'unknown model'})"
+                + (" — STALE: a different model is active, regenerate" if stale else "")
+            )
+            for prompt in shown:
+                st.markdown(f"**{prompt}**")
+                st.write(baseline_map[prompt] or "(empty)")
+        missing = len(target_prompts) - len(shown)
+        if missing:
+            st.caption(f"{missing} prompt{'s' if missing != 1 else ''} without a response yet — regenerate to fill in.")
 
     st.subheader("3 · Run steering")
     if not concepts:
