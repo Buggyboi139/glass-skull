@@ -274,24 +274,6 @@ def _diff_summary(baseline: str, steered: str) -> dict[str, Any]:
     }
 
 
-def baseline_responses(
-    base_url: str,
-    prompts: list[str],
-    model_alias: str | None = None,
-    max_new_tokens: int = 96,
-    progress: Callable[[str], None] | None = None,
-    chat_fn: Callable[..., str] = chat_completion,
-) -> dict[str, str]:
-    """Unsteered responses per prompt (temperature 0 so steering runs can
-    reuse them as the comparison baseline)."""
-    note = progress or (lambda message: None)
-    responses: dict[str, str] = {}
-    for index, prompt in enumerate(prompts):
-        note(f"Baseline {index + 1}/{len(prompts)}...")
-        responses[prompt] = chat_fn(base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias)
-    return responses
-
-
 def run_steering(
     base_url: str,
     concept: dict[str, Any],
@@ -303,19 +285,14 @@ def run_steering(
     max_new_tokens: int = 96,
     progress: Callable[[str], None] | None = None,
     chat_fn: Callable[..., str] = chat_completion,
-    baselines: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     note = progress or (lambda message: None)
     plan = steering_payload_from_concept(concept, mode, token_scope=token_scope, strength_multiplier=strength_multiplier)
-    baselines = baselines or {}
 
     results = []
     for index, prompt in enumerate(prompts):
-        if prompt in baselines and str(baselines[prompt]).strip():
-            baseline = baselines[prompt]
-        else:
-            note(f"Prompt {index + 1}/{len(prompts)}: baseline...")
-            baseline = chat_fn(base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias)
+        note(f"Prompt {index + 1}/{len(prompts)}: baseline...")
+        baseline = chat_fn(base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias)
         note(f"Prompt {index + 1}/{len(prompts)}: steered...")
         steered = chat_fn(
             base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias,
