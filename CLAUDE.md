@@ -7,6 +7,11 @@ patched llama.cpp server. It captures `/glass-skull/trace` data, visualizes
 activation paths, stores local run artifacts, and sends direct activation
 steering or activation patch payloads back to the same local server.
 
+The Command Deck has two workspace tabs behind a persisted segmented control:
+"Micro - Node Mapping" (the original Run/Map/Steer/Reports flow) and
+"Activation Graft" (contrast-pair concept steering). Keep them separate; the
+graft workflow must not leak controls into or alter the micro workflow.
+
 The app intentionally avoids hosted model APIs. Chat, trace data, model
 metadata, steering, reports, annotations, logs, and run artifacts
 are local.
@@ -46,6 +51,14 @@ contract changes, but verify claims against source when behavior matters.
   activation steering payload construction.
 - `glass_skull/activation_patch.py`: activation patch recipe validation and
   backend payload construction.
+- `glass_skull/activation_graft.py`: contrast-pair concept vectors (trace
+  positive/negative pairs, average per-layer deltas, apply as per-target-delta
+  steering) plus concept/run persistence for the Activation Graft tab.
+- `glass_skull/ui_settings.py`: persisted UI settings (`data/ui_settings.json`)
+  and the keep-alive that stops Streamlit widget cleanup from wiping settings
+  when an early `st.rerun()` or a hidden workspace tab skips their widgets.
+- `glass_skull/experiment_store.py`: run directories, experiments disk cap
+  (`prune_experiments`), and pinned-run exemptions.
 - `glass_skull/router_models.py`: local GGUF discovery and llama.cpp router
   preset generation.
 - `glass_skull/config.py` and `glass_skull/llama_paths.py`: local path defaults,
@@ -119,6 +132,11 @@ Preserve the `L<layer>-N<node>` identity mapping to `resid_pre` layer inputs.
 Empty steering target text is a no-op payload. Invalid nonempty targets should
 block generation client-side.
 
+Steering target objects may carry an optional per-target `delta` that
+overrides the request-level strength verbatim (advertised as
+`capabilities.direct_activation_steering.per_target_delta`). Activation Graft
+depends on this to apply concept vectors dim-by-dim; preserve it.
+
 Activation patch recipes are a separate vector-dependent workflow. Do not
 conflate them with direct activation steering.
 
@@ -163,16 +181,34 @@ Important environment variables:
 
 ## UI Guidance
 
-The current app shape is local GGUF server first, with tabs from
-`glass_skull/ui_local.py`:
+The Command Deck opens with a "Workspace" segmented control (key
+`command_deck_tab`, persisted) that switches between the two top-level tabs:
 
-- `Run`
-- `Map`
-- `Steer`
-- `Reports`
+- `Micro - Node Mapping`: the original flow with sections from
+  `glass_skull/ui_local.py` (`Run`, `Map`, `Steer`, `Reports`) plus Settings.
+- `Activation Graft`: Build Concept -> Target Prompts -> Run Steering ->
+  Results -> Map -> Tweaks, plus Settings.
 
-Keep the prompt-to-map-to-steer workflow intact. The activation map is the main
-operating surface, and `Steer` should consume selected or tagged map node IDs.
+A keyed segmented control is used instead of `st.tabs` because `st.tabs`
+resets to the first tab on every rerun. Only the active tab renders, so any
+setting that must survive tab switches (or the early `st.rerun()` in the run
+lifecycle) must be listed in `PERSISTED_UI_KEYS` in
+`glass_skull/ui_settings.py`.
+
+Within Micro, keep the prompt-to-map-to-steer workflow intact. The activation
+map is the main operating surface, and `Steer` should consume selected or
+tagged map node IDs.
+
+Activation Graft guidance:
+
+- Keep it minimal: no layer/token/dimension controls, no vector editors, no
+  neuron-level charts. High-level modes and one-click tweaks only.
+- `BASE_APPLY_SCALE` (0.3) in `glass_skull/activation_graft.py` is
+  live-calibrated: 1.0x of the raw measured delta across ~10 middle layers
+  produces gibberish. Do not raise it without re-testing against a real model.
+- Graft applies concepts through the per-target-delta steering contract and
+  bypasses the manual-UI 64-target cap by constructing its payload directly;
+  that is intentional (top 64 dims per layer across ~10 layers).
 
 Map interactions to preserve:
 
@@ -233,8 +269,16 @@ Default runtime data lives under `data/`:
 - `data/logs/`
 - `data/prompt_sets/`
 - `data/activation_patch_recipes/`
+- `data/activation_graft/` (concepts and steering runs, small JSON)
 - `data/tooltips/`
 - `data/node_annotations/`
+- `data/ui_settings.json` (persisted UI settings)
+- `data/experiments_pins.json` (runs exempt from the disk cap)
+
+Experiments retention: after every run, `prune_experiments()` deletes the
+oldest run directories until `data/experiments/` fits under the configurable
+cap (default 20 GB, Settings expander, 0 disables). The 3 newest runs and any
+pinned runs are never deleted.
 
 Do not remove or rewrite local runtime artifacts as part of normal code changes.
 When tests need writeable data, prefer temp directories through
