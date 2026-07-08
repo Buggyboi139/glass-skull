@@ -203,9 +203,10 @@ Activation Graft guidance:
 
 - Keep it minimal: no layer/token/dimension controls, no vector editors, no
   neuron-level charts. High-level modes and one-click tweaks only.
-- `BASE_APPLY_SCALE` (0.3) in `glass_skull/activation_graft.py` is
-  live-calibrated: 1.0x of the raw measured delta across ~10 middle layers
-  produces gibberish. Do not raise it without re-testing against a real model.
+- `TARGET_APPLY_NORM` (34.0) in `glass_skull/activation_graft.py` is
+  live-calibrated: concepts are rescaled to this mean per-layer norm at apply
+  time so strength does not depend on pair count. ~2x this starts producing
+  gibberish. Do not raise it without re-testing against a real model.
 - Graft applies concepts through the per-target-delta steering contract and
   bypasses the manual-UI 64-target cap by constructing its payload directly;
   that is intentional (top 64 dims per layer across ~10 layers).

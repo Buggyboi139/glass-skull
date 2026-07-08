@@ -26,11 +26,12 @@ RUN_DIR = GRAFT_DIR / "runs"
 
 TOP_DIMS_PER_LAYER = 64
 
-# Live-calibrated on gemma-4 26B: the raw last-token contrast delta applied
-# across ~10 middle layers compounds hard. 1.0x of the measured delta produces
-# gibberish; ~0.3x changes tone while staying coherent; ~0.5x starts breaking
-# down. Mode multipliers below are scaled by this base.
-BASE_APPLY_SCALE = 0.3
+# Live-calibrated on gemma-4 26B: applying the concept at a mean per-layer
+# norm of ~34 shifts tone while staying coherent (~113 * 0.3 from the sweep;
+# ~2x that starts breaking down). Concepts are rescaled to this norm at apply
+# time so strength does not depend on how many pairs were averaged (averaging
+# varied pairs shrinks the raw norm and was silently diluting steering).
+TARGET_APPLY_NORM = 34.0
 
 STEERING_MODES = {
     "difference": 1.0,
@@ -205,11 +206,15 @@ def steering_payload_from_concept(
     top_dims: int = TOP_DIMS_PER_LAYER,
 ) -> dict[str, Any]:
     """Top-K dims per layer of the averaged delta as per-target-delta steering."""
-    multiplier = STEERING_MODES[mode] * BASE_APPLY_SCALE * float(strength_multiplier)
+    vectors = concept.get("concept_vectors") or {}
+    norms = [sum(v * v for v in values) ** 0.5 for values in vectors.values()]
+    mean_norm = sum(norms) / len(norms) if norms else 0.0
+    norm_scale = (TARGET_APPLY_NORM / mean_norm) if mean_norm > 0 else 1.0
+    multiplier = STEERING_MODES[mode] * norm_scale * float(strength_multiplier)
     targets = []
     covered = 0.0
     total = 0.0
-    for layer_text, values in (concept.get("concept_vectors") or {}).items():
+    for layer_text, values in vectors.items():
         layer = int(layer_text)
         ranked = sorted(range(len(values)), key=lambda i: -abs(values[i]))[: max(1, top_dims)]
         total += sum(v * v for v in values)

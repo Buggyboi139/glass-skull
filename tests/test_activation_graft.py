@@ -61,10 +61,11 @@ def test_build_concept_averages_pair_deltas_and_persists() -> None:
 
 def test_steering_payload_modes_scale_per_target_deltas() -> None:
     concept = {"concept_vectors": {"10": [0.0, 3.0, -1.0, 0.0]}, "name": "c"}
+    norm = (3.0**2 + 1.0**2) ** 0.5
+    scale = graft.TARGET_APPLY_NORM / norm
     plan = graft.steering_payload_from_concept(concept, "difference", token_scope="generated", top_dims=2)
     payload = plan["payload"]
     assert payload["token_scope"] == "generated"
-    scale = graft.BASE_APPLY_SCALE
     by_node = {t["node_id"]: t["delta"] for t in payload["targets"]}
     assert by_node == {"L10-N1": pytest.approx(3.0 * scale), "L10-N2": pytest.approx(-1.0 * scale)}
     inverse = graft.steering_payload_from_concept(concept, "inverse", top_dims=2)["payload"]
@@ -73,6 +74,17 @@ def test_steering_payload_modes_scale_per_target_deltas() -> None:
     strong = graft.steering_payload_from_concept(concept, "strong_blend", top_dims=1)
     assert strong["payload"]["targets"][0]["delta"] == pytest.approx(3.0 * 1.5 * scale)
     assert 0 < strong["norm_coverage"] <= 1.0
+
+
+def test_apply_norm_is_independent_of_pair_dilution() -> None:
+    # same direction, 4x weaker raw norm (as if averaging diluted it):
+    # applied deltas must be identical
+    strong_concept = {"concept_vectors": {"10": [4.0, 0.0]}, "name": "a"}
+    diluted_concept = {"concept_vectors": {"10": [1.0, 0.0]}, "name": "b"}
+    strong_delta = graft.steering_payload_from_concept(strong_concept, "difference", top_dims=1)["payload"]["targets"][0]["delta"]
+    diluted_delta = graft.steering_payload_from_concept(diluted_concept, "difference", top_dims=1)["payload"]["targets"][0]["delta"]
+    assert strong_delta == pytest.approx(diluted_delta)
+    assert strong_delta == pytest.approx(graft.TARGET_APPLY_NORM)
 
 
 def test_run_steering_produces_baseline_steered_and_diff_summary() -> None:
