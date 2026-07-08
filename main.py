@@ -2542,9 +2542,53 @@ def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: f
     st.session_state.graft_status = ""
 
 
+def render_micro_help() -> None:
+    with st.expander("❓ How to use this tab", expanded=False):
+        st.markdown(
+            "**Micro is the prompt → map → steer loop at single-node resolution.**\n\n"
+            "1. **Run** — send a single message or a batch (one prompt per line) with tracing on. "
+            "Tracing captures each layer's input activations (`resid_pre`) for every prompt token.\n"
+            "2. **Map** — the canvas shows the strongest activation nodes per layer (rank layout puts the "
+            "strongest on top). Hover for details. **Ctrl/Cmd+click** or **Shift+drag** multi-selects nodes "
+            "and auto-fills the Steer target list (replaces it). **Right-click** a node to copy its ID, tag it, "
+            "or append it to steering. Escape clears the highlight. Use the Comparer sub-tab to see which nodes "
+            "fire for one prompt but not another (shared nodes are hidden by default).\n"
+            "3. **Steer** — targets are `L<layer>-N<node>` IDs (up to 64). Direction Toward adds the strength "
+            "to those dimensions, Away subtracts it. **Size strength against the activation values shown on the "
+            "map** — values far below them do nothing. Token scope picks which tokens get steered.\n"
+            "4. **Run again** — the next run applies your steering; compare the output and map, then adjust.\n\n"
+            "Housekeeping: runs auto-prune past the disk cap (Settings). Pin a run with **📌 Keep** in the map's "
+            "batch navigation to protect it. Node tags are permanent and survive pruning."
+        )
+
+
+def render_graft_help() -> None:
+    with st.expander("❓ How to use this tab", expanded=False):
+        st.markdown(
+            "**Graft steers with whole concepts instead of individual nodes.** You teach it a concept by "
+            "contrast, then apply that concept to unrelated prompts.\n\n"
+            "1. **Build concept** — enter prompt pairs, one pair per line across the two boxes. The positive "
+            "line contains the concept, the matched negative line is the same prompt without it "
+            "(e.g. positive `convert 72f to c sarcastically`, negative `convert 72f to c`). The difference "
+            "between their activations isolates the concept and cancels everything shared. **More pairs with "
+            "varied subjects = a cleaner concept.** Label it and build (a couple of traces per pair).\n"
+            "2. **Target prompts** — the *new, unrelated* prompts you want the concept applied to, one per line. "
+            "These are not steered yet — the run generates both a plain baseline and a steered response for each.\n"
+            "3. **Run steering** — pick a concept (it must match the active model), a mode "
+            "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), and scope "
+            "(Generation only steers just the reply). Run.\n"
+            "4. **Results** — baseline vs steered side by side, with a change score and degradation flags.\n"
+            "5. **Map** — which prompts moved most.\n"
+            "6. **Tweaks** — Stronger / Weaker / Invert / scope buttons rerun instantly. If output turns to "
+            "symbol soup, go Weaker; if nothing changed, go Stronger.\n\n"
+            "Concepts are saved per model under a label and reusable across sessions."
+        )
+
+
 def render_activation_graft_section(model_meta: dict | None, local_glass_info: dict | None) -> None:
     ui.title_anchor("activation_graft", "Activation Graft")
     ui.section_header("Activation Graft", "Contrast prompt pairs into a concept vector, then graft it onto new prompts. Separate from the node-mapping workflow.")
+    render_graft_help()
     steering_caps = ((local_glass_info or {}).get("capabilities") or {}).get("direct_activation_steering") or {}
     if not steering_caps.get("per_target_delta"):
         st.warning("This server does not advertise per-target delta steering. Rebuild/restart the managed llama.cpp server to use Activation Graft.")
@@ -2818,6 +2862,7 @@ def run_app() -> None:
         render_activation_graft_section(model_meta, local_glass_info)
         render_settings_expander(local_context)
     else:
+        render_micro_help()
         render_run_section(active_backend, summary, local_glass_info, local_steering_supported, include_trace_vectors)
         render_tokenization_panel(active_backend)
         try:
