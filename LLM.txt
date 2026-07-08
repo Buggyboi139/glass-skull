@@ -6,7 +6,7 @@ This file is rebuilt from the working files in this repository. Do not treat old
 
 Glass Skull is a local-only Streamlit cockpit for running GGUF models through llama.cpp, capturing patched llama.cpp trace data, visualizing activation paths, tagging activation-map nodes, and sending hook-level direct activation steering requests back to the same local server.
 
-The app intentionally avoids hosted model APIs. Chat, trace, model metadata, steering, logs, run artifacts, reports, annotations, and workspaces are local.
+The app intentionally avoids hosted model APIs. Chat, trace, model metadata, steering, logs, run artifacts, reports, and annotations are local.
 
 Primary entry points:
 
@@ -348,8 +348,6 @@ Configured directories are in `glass_skull/config.py`:
 - `data/logs/`: SQLite log database and llama.cpp logs.
 - `data/prompt_sets/`: sample and uploaded prompt-set handling.
 - `data/activation_patch_recipes/`: saved activation patch recipes.
-- `data/workspaces/global/`: global workspace state.
-- `data/workspaces/tabs/`: per-tab state.
 - `data/tooltips/`: generated or cached UI tooltips.
 - `data/node_annotations/annotations.json`: node tags and notes.
 
@@ -359,7 +357,7 @@ Configured directories are in `glass_skull/config.py`:
 
 `glass_skull/logger.py` writes SQLite run/observation/edge logs.
 
-`glass_skull/workspaces.py` persists selected session state globally or per tab. It intentionally has clear defaults for direct steering, model/settings, batch prompts, map options, activation patch controls, and behavior profile.
+The workspace save/load feature was removed along with `glass_skull/workspaces.py`; any remaining `data/workspaces/` directory is orphaned user data, and smoke_check guards that the workspace UI stays out of `main.py`.
 
 ## Node Annotations And Tags
 
@@ -528,7 +526,6 @@ The smoke check stubs llama.cpp HTTP calls and covers:
 - model/backend identity invalidation.
 - single-run trace failure reason preservation.
 - behavior scoring and timelines.
-- workspace round trips.
 - tooltip contracts.
 - direct activation steering parsing/capability detection/request payloads.
 - absence of visible legacy steering workflow.

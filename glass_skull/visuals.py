@@ -126,34 +126,6 @@ def behavior_delta_bar_fig(df: pd.DataFrame, *, baseline_run_id: str, comparison
     return fig
 
 
-def path_rank_bar_fig(df: pd.DataFrame, limit: int = 12):
-    if df is None or df.empty:
-        return None
-    required = {"layer", "stream", "score", "delta"}
-    if not required.issubset(df.columns):
-        return None
-    plot_df = df.head(limit).copy()
-    plot_df["score"] = pd.to_numeric(plot_df["score"], errors="coerce")
-    plot_df["delta"] = pd.to_numeric(plot_df["delta"], errors="coerce")
-    plot_df = plot_df.dropna(subset=["score", "delta"])
-    if plot_df.empty:
-        return None
-    plot_df["path"] = "L" + plot_df["layer"].astype(int).astype(str) + " " + plot_df["stream"].astype(str)
-    fig = px.bar(
-        plot_df.sort_values("score"),
-        x="score",
-        y="path",
-        orientation="h",
-        color="delta",
-        color_continuous_scale=DIVERGING_SCALE,
-        color_continuous_midpoint=0,
-        title="Ranked activation paths",
-        labels={"score": "Separation score", "path": "Layer and stream", "delta": "Positive - negative"},
-    )
-    fig.update_layout(height=340, margin=dict(l=10, r=10, t=45, b=10))
-    return fig
-
-
 def dim_frequency_fig(df: pd.DataFrame):
     if df is None or df.empty:
         return None

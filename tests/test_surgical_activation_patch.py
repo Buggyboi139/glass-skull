@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -13,68 +12,6 @@ from glass_skull.activation_patch import (
 )
 from glass_skull.reports import render_run_report_markdown
 from glass_skull.run_artifacts import build_run_artifact, normalize_llama_trace
-
-
-def test_surgical_trace_spec_forces_resid_pre_vectors_and_normalizes_rows() -> None:
-    from glass_skull.surgical_trace import TraceSpec, run_surgical_trace
-
-    captured: list[dict[str, Any]] = []
-
-    def fake_trace(base_url: str, prompt: str, **kwargs: Any) -> dict[str, Any]:
-        captured.append({"base_url": base_url, "prompt": prompt, **kwargs})
-        return {
-            "activations": {"supported": True, "vectors": True, "n_embd": 3},
-            "layer_inputs": [
-                {
-                    "layer": 2,
-                    "stream": "resid_pre",
-                    "token_index": 0,
-                    "token": "hello",
-                    "activation_norm": 2.0,
-                    "top_dims": [{"dimension": 1, "activation": 1.5}],
-                    "vector": [0.1, 1.5, -0.2],
-                }
-            ],
-        }
-
-    result = run_surgical_trace(
-        "http://local",
-        TraceSpec(prompts=["hello"], layers=[2], top_k=5),
-        run_id="trace-run",
-        trace_fn=fake_trace,
-    )
-
-    assert captured == [
-        {
-            "base_url": "http://local",
-            "prompt": "hello",
-            "model_alias": None,
-            "layers": [2],
-            "streams": ["resid_pre"],
-            "max_new_tokens": None,
-            "top_k": 5,
-            "with_pieces": True,
-            "include_vectors": True,
-            "timeout": 300.0,
-        }
-    ]
-    assert result.artifact["run_id"] == "trace-run"
-    row = result.rows[0]
-    assert row["layer"] == 2
-    assert row["token_index"] == 0
-    assert row["stream"] == "resid_pre"
-    assert row["vector"] == [0.1, 1.5, -0.2]
-    assert row["top_dims"] == [{"dimension": 1, "activation": 1.5}]
-    assert row["n_embd"] == 3
-    assert row["trace_source"] == "llama.cpp"
-    assert row["include_vectors_response"] is True
-
-
-def test_surgical_trace_rejects_non_resid_pre_stream() -> None:
-    from glass_skull.surgical_trace import TraceSpec
-
-    with pytest.raises(ValueError, match="resid_pre"):
-        TraceSpec(prompts=["hello"], layers=[0], stream="resid_post")
 
 
 def test_activation_map_marks_vector_backed_nodes_as_high_confidence_real_vectors() -> None:

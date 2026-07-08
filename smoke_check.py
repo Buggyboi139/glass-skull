@@ -72,7 +72,6 @@ from glass_skull.llama_client import (
     trace_glass_prompt,
 )
 from glass_skull.llama_paths import DEFAULT_LLAMA_SERVER
-from glass_skull.path_mapping import rank_activation_paths, recommended_steering_targets
 from glass_skull.prompt_loader import load_jsonl, load_txt
 from glass_skull.run_artifacts import (
     TRACE_COLUMNS,
@@ -92,20 +91,6 @@ from glass_skull.visuals import (
     behavior_score_timeline_fig,
     gguf_tensor_shape_scatter_fig,
     label_activation_heatmap,
-    path_rank_bar_fig,
-)
-from glass_skull.workspaces import (
-    apply_workspace_state,
-    apply_tab_state,
-    clear_tab_state,
-    clear_workspace,
-    collect_tab_state,
-    load_tab_state,
-    load_workspace,
-    save_tab_state,
-    save_tab_state_as,
-    save_workspace,
-    save_workspace_as,
 )
 from glass_skull.tooltip_generator import ensure_tooltips, tooltip_text
 
@@ -1002,140 +987,6 @@ def _assert_managed_llama_defaults() -> None:
     assert '--server.headless "$STREAMLIT_SERVER_HEADLESS"' in launcher_source
 
 
-def _assert_workspace_round_trip() -> None:
-    state = {
-        "active_run_id": "run-a",
-        "llama_model_alias": "local",
-        "llama_model_path": default_gguf_model_path_text(),
-        "active_run_mode": "Batch run",
-        "batch_pasted_prompts": "edited\nbatch\nprompts",
-        "behavior_profile": "concise_helpfulness",
-        "map_visualization_mode": "batch_overlay",
-        "map_selected_prompt": 2,
-        "map_selected_batch": "batch-2",
-        "map_selected_token": 0,
-        "map_top_k": 8,
-        "map_background_opacity": 0.24,
-        "map_edge_threshold": 0.0,
-        "direct_steering_enabled": True,
-        "direct_steering_targets": "L36-N175",
-        "direct_steering_direction": "Toward",
-        "direct_steering_strength": 0.4,
-        "direct_steering_token_scope": "all",
-        "map_steering_selected_target": {"node_id": "L36-N175", "layer": 36, "node": 175},
-        "loaded_activation_patch_recipe": {"name": "patch-a"},
-        "tab_state": {"Map": {"selected_group": "L0-N1"}, "Run": {"draft": "hello"}},
-    }
-    saved = save_workspace(state, name="smoke_global")
-    assert saved.path.name == "smoke_global.json"
-    assert saved.path.exists()
-    data = json.loads(saved.path.read_text(encoding="utf-8"))
-    assert data["scope"] == "global"
-    assert data["state"]["active_run_id"] == "run-a"
-    assert data["state"]["batch_pasted_prompts"] == "edited\nbatch\nprompts"
-    assert data["state"]["model"]["alias"] == "local"
-    assert data["state"]["map"]["selected_prompt"] == 2
-    assert data["state"]["steering"]["targets"] == "L36-N175"
-    assert data["state"]["steering"]["direction"] == "Toward"
-    assert data["state"]["tab_state"]["Map"]["selected_group"] == "L0-N1"
-    assert data["state"]["annotations"]["path"].endswith("node_annotations/annotations.json")
-    assert "annotations" not in data["state"]["annotations"]
-
-    state["active_run_id"] = "run-b"
-    renamed = save_workspace_as(state, "smoke_global_as")
-    assert renamed.name == "smoke_global_as"
-    loaded = load_workspace("smoke_global")
-    assert loaded.state["active_run_id"] == "run-a"
-    assert loaded.state["batch_pasted_prompts"] == "edited\nbatch\nprompts"
-    assert loaded.error is None
-    assert load_workspace("missing-workspace").warning
-
-    corrupt_path = saved.path.parent / "smoke_corrupt.json"
-    corrupt_path.write_text("{not-json", encoding="utf-8")
-    corrupt = load_workspace("smoke_corrupt")
-    assert corrupt.error and "Invalid workspace JSON" in corrupt.error
-
-    clear_workspace(state)
-    assert state["active_run_id"] is None
-    assert state["active_run_mode"] == "Single message"
-    assert state["batch_pasted_prompts"] == DEFAULT_BATCH_MESSAGES
-    assert state["llama_model_path"] == default_gguf_model_path_text()
-    assert state["last_behavior_artifact"] is None
-    assert state["tab_state"] == {}
-    assert saved.path.exists()
-
-    legacy_target = {
-        "direct_steering_enabled": True,
-        "direct_steering_targets": "L99-N99",
-        "direct_steering_direction": "Away",
-        "direct_steering_strength": 9.0,
-        "direct_steering_token_scope": "generated",
-        "map_steering_selected_target": {"node_id": "L99-N99"},
-    }
-    apply_workspace_state(
-        legacy_target,
-        {"steering": {"control_vector": "/tmp/legacy.gguf", "strength": 8.0, "patch_recipe": {"name": "kept"}}},
-    )
-    assert legacy_target["direct_steering_enabled"] is True
-    assert legacy_target["direct_steering_targets"] == ""
-    assert legacy_target["direct_steering_direction"] == "Toward"
-    assert legacy_target["direct_steering_strength"] == 0.4
-    assert legacy_target["direct_steering_token_scope"] == "all"
-    assert legacy_target["map_steering_selected_target"] is None
-    assert legacy_target["loaded_activation_patch_recipe"] == {"name": "kept"}
-
-    tab_state = {"global_marker": "keep", "tab_state": {"Map": {"selected_group": "old"}, "Run": {"draft": "keep"}}}
-    tab_saved = save_tab_state("Map", {"selected_group": "L1-N2", "zoom": 2}, name="smoke_map")
-    assert "tabs/Map" in tab_saved.path.as_posix()
-    tab_data = json.loads(tab_saved.path.read_text(encoding="utf-8"))
-    assert tab_data["scope"] == "tab"
-    assert tab_data["tab_name"] == "Map"
-    assert tab_data["state"] == {"selected_group": "L1-N2", "zoom": 2}
-    run_tab_saved = save_tab_state_as("Run", {"draft": "run-only", "batch_pasted_prompts": ""}, "smoke_run")
-    loaded_tab = load_tab_state("Map", "smoke_map")
-    assert loaded_tab.state == {"selected_group": "L1-N2", "zoom": 2}
-    loaded_run_tab = load_tab_state("Run", "smoke_run")
-    assert loaded_run_tab.state["batch_pasted_prompts"] == ""
-    tab_state["tab_state"]["Map"] = loaded_tab.state
-    assert tab_state["tab_state"]["Run"] == {"draft": "keep"}
-    clear_tab_state(tab_state, "Map")
-    assert tab_state["global_marker"] == "keep"
-    assert tab_state["tab_state"]["Map"] == {}
-    assert tab_state["tab_state"]["Run"] == {"draft": "keep"}
-
-    app_state = {
-        "direct_steering_enabled": True,
-        "direct_steering_targets": "L36-N175",
-        "direct_steering_direction": "Away",
-        "direct_steering_strength": 0.5,
-        "direct_steering_token_scope": "generated",
-        "tab_state": {"Steer": {"workspace_name": "old"}},
-    }
-    steer_state = collect_tab_state("Steer", app_state)
-    assert steer_state["direct_steering_targets"] == "L36-N175"
-    apply_tab_state(app_state, "Steer", {"direct_steering_strength": 0.75, "direct_steering_targets": "L40-N18"})
-    assert app_state["direct_steering_strength"] == 0.75
-    assert app_state["direct_steering_targets"] == "L40-N18"
-    clear_tab_state(app_state, "Steer")
-    assert app_state["direct_steering_enabled"] is True
-    assert app_state["direct_steering_targets"] == ""
-    assert app_state["tab_state"]["Steer"] == {}
-    settings_state = {
-        "llama_model_alias": "changed",
-        "llama_model_path": "/tmp/changed.gguf",
-        "llama_url": "http://127.0.0.1:9999",
-        "direct_steering_strength": 0.9,
-        "tab_state": {"Settings": {"workspace_name": "old"}},
-    }
-    clear_tab_state(settings_state, "Settings")
-    assert settings_state["llama_model_alias"] == ""
-    assert settings_state["llama_model_path"] == default_gguf_model_path_text()
-    assert settings_state["direct_steering_strength"] == 0.9
-    assert settings_state["tab_state"]["Settings"] == {}
-    for path in [saved.path, renamed.path, corrupt_path, tab_saved.path, run_tab_saved.path]:
-        path.unlink(missing_ok=True)
-
-
 def _assert_steer_tooltips() -> None:
     metadata = [
         {
@@ -1960,7 +1811,6 @@ def main() -> None:
     assert 'key="batch_pasted_prompts_widget"' in main_source
     assert "sync_batch_prompt_widget_state()" in main_source
     assert "update_batch_prompts_from_widget" in main_source
-    assert '"batch_pasted_prompts"' in Path("glass_skull/workspaces.py").read_text()
     assert 'st.expander("Settings"' in main_source
     run_app_source = main_source.split("def run_app() -> None:", 1)[1]
     assert "render_global_workspace_controls()" not in run_app_source
@@ -2019,22 +1869,6 @@ def main() -> None:
     seed_missing_defaults(user_cleared_batch_state, {"batch_pasted_prompts": DEFAULT_BATCH_MESSAGES})
     seed_batch_prompt_default(user_cleared_batch_state)
     assert user_cleared_batch_state["batch_pasted_prompts"] == ""
-    saved_batch_state = {"batch_pasted_prompts": "loaded workspace prompt"}
-    target_batch_state = {"batch_pasted_prompts": DEFAULT_BATCH_MESSAGES}
-    apply_workspace_state(target_batch_state, saved_batch_state)
-    assert target_batch_state["batch_pasted_prompts"] == "loaded workspace prompt"
-    loaded_empty_batch_state = {"batch_pasted_prompts": DEFAULT_BATCH_MESSAGES}
-    apply_workspace_state(loaded_empty_batch_state, {"batch_pasted_prompts": ""})
-    seed_batch_prompt_default(loaded_empty_batch_state)
-    assert loaded_empty_batch_state["batch_pasted_prompts"] == ""
-    assert loaded_empty_batch_state["batch_pasted_prompts_user_set"] is True
-    assert loaded_empty_batch_state["batch_pasted_prompts_source"] == "loaded"
-    loaded_empty_tab_state = {"batch_pasted_prompts": DEFAULT_BATCH_MESSAGES, "tab_state": {}}
-    apply_tab_state(loaded_empty_tab_state, "Run", {"batch_pasted_prompts": ""})
-    seed_batch_prompt_default(loaded_empty_tab_state)
-    assert loaded_empty_tab_state["batch_pasted_prompts"] == ""
-    assert loaded_empty_tab_state["batch_pasted_prompts_user_set"] is True
-    assert loaded_empty_tab_state["batch_pasted_prompts_source"] == "loaded"
     widget_state = _SessionState(
         batch_pasted_prompts="",
         batch_pasted_prompts_user_set=True,
@@ -2058,7 +1892,6 @@ def main() -> None:
     assert widget_state["batch_pasted_prompts_source"] == "user"
     assert dashboard_context("Batch run", "abc") == {"mode": "Batch run", "run_id": "abc"}
     assert new_run_id("unit").startswith("unit_")
-    _assert_workspace_round_trip()
     _assert_steer_tooltips()
     _assert_direct_activation_steering_model()
     _assert_direct_activation_capability_detection()
@@ -2611,16 +2444,11 @@ def main() -> None:
     scored = score_run_artifact(artifact, profile=profile)
     timeline = behavior_timeline_df([scored.assign(run_id="run1"), scored.assign(run_id="run2", score=scored["score"] + 1)])
     assert not timeline.empty
-    ranked = rank_activation_paths(path_df, positive_label="single", negative_label="x")
-    assert ranked.empty
-    assert recommended_steering_targets(pd.DataFrame()) == []
-
     assert activation_path_graph(path_df) is not None
     assert batch_activation_heatmap(batch_heatmap_df(artifact)) is not None
     assert label_activation_heatmap(label_heatmap_df(artifact)) is not None
     assert behavior_score_timeline_fig(timeline) is not None
     assert behavior_delta_bar_fig(timeline, baseline_run_id="run1", comparison_run_id="run2") is not None
-    assert path_rank_bar_fig(pd.DataFrame([{"layer": 0, "stream": "resid_pre", "score": 1.0, "delta": 0.5, "positive_mean": 1, "negative_mean": 0, "positive_count": 1, "negative_count": 1}])) is not None
 
     fake_gguf = Path("/tmp/glass_skull_smoke_fake.gguf")
     try:

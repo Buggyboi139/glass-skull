@@ -12,9 +12,6 @@ PROMPT_SET_DIR = DATA_DIR / "prompt_sets"
 CHAT_DIR = DATA_DIR / "chats"
 EXPERIMENT_DIR = DATA_DIR / "experiments"
 ACTIVATION_PATCH_RECIPE_DIR = DATA_DIR / "activation_patch_recipes"
-WORKSPACE_DIR = DATA_DIR / "workspaces"
-GLOBAL_WORKSPACE_DIR = WORKSPACE_DIR / "global"
-TAB_WORKSPACE_DIR = WORKSPACE_DIR / "tabs"
 TOOLTIP_DIR = DATA_DIR / "tooltips"
 NODE_ANNOTATION_DIR = DATA_DIR / "node_annotations"
 NODE_ANNOTATION_PATH = NODE_ANNOTATION_DIR / "annotations.json"
@@ -65,8 +62,6 @@ def ensure_dirs() -> None:
         CHAT_DIR,
         EXPERIMENT_DIR,
         ACTIVATION_PATCH_RECIPE_DIR,
-        GLOBAL_WORKSPACE_DIR,
-        TAB_WORKSPACE_DIR,
         TOOLTIP_DIR,
         NODE_ANNOTATION_DIR,
     ]:

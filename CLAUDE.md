@@ -8,7 +8,7 @@ activation paths, stores local run artifacts, and sends direct activation
 steering or activation patch payloads back to the same local server.
 
 The app intentionally avoids hosted model APIs. Chat, trace data, model
-metadata, steering, reports, annotations, workspaces, logs, and run artifacts
+metadata, steering, reports, annotations, logs, and run artifacts
 are local.
 
 `LLM.txt` is the deeper handoff document. Read it before broad feature work or
@@ -233,7 +233,6 @@ Default runtime data lives under `data/`:
 - `data/logs/`
 - `data/prompt_sets/`
 - `data/activation_patch_recipes/`
-- `data/workspaces/`
 - `data/tooltips/`
 - `data/node_annotations/`
 

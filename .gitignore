@@ -8,6 +8,10 @@ env/
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+
+# tool output
+output/
 
 # app/runtime data
 data/experiments/
