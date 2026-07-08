@@ -207,6 +207,7 @@ def init_state() -> None:
         "map_show_secondary_branches": True,
         "map_individual_token_colors": False,
         "map_rank_layout": True,
+        "map_compare_hide_common": True,
         "map_compare_prompt_a": "",
         "map_compare_prompt_b": "",
         "map_compare_prompt_a_widget": "",
@@ -2208,6 +2209,11 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
                 )
             st.session_state.map_compare_prompt_b = compare_prompt_b
             with compare_cols[2]:
+                st.toggle(
+                    "Hide shared nodes",
+                    key="map_compare_hide_common",
+                    help="Remove nodes that fire for both prompts so only the differences remain. Turn off to show overlap nodes again.",
+                )
                 st.caption("Same batch artifact only. Cross-batch comparison is intentionally out of scope for this view.")
             with compare_cols[3]:
                 compare_activation_threshold = st.slider(
@@ -2225,6 +2231,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
                 "selected_prompt": compare_prompt_a,
                 "compare_prompt": compare_prompt_b,
                 "compare_activation_threshold": compare_activation_threshold,
+                "compare_hide_common": bool(st.session_state.get("map_compare_hide_common", True)),
                 "selected_batch": None,
                 "selected_group": None,
                 "show_aggregate_heatmap": False,

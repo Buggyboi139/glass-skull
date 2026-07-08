@@ -37,6 +37,7 @@ PERSISTED_UI_KEYS = [
     "map_show_secondary_branches",
     "map_rank_layout",
     "map_visualization_mode",
+    "map_compare_hide_common",
     # generation settings
     "max_new_tokens",
     "temperature",

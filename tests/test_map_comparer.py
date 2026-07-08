@@ -473,6 +473,7 @@ def test_compare_prompt_payload_marks_unique_a_red_and_unique_b_purple_without_m
         compare_prompt=7,
         top_k=5,
         compare_activation_threshold=0.20,
+        compare_hide_common=False,
     )
 
     assert artifact == original
@@ -595,6 +596,29 @@ def test_compare_prompt_renderer_has_non_overlapping_box4_third_row_and_copy_mar
     assert "event.clientY - rect.top - tooltip.offsetHeight - 14" in html
 
 
+def test_compare_hide_common_default_removes_all_shared_nodes_from_view() -> None:
+    payload = build_activation_map_payload(
+        _same_batch_compare_artifact(),
+        {"model_name": "local", "layers": 2, "d_model": 16},
+        visualization_mode="compare_prompts",
+        selected_prompt=0,
+        compare_prompt=7,
+        top_k=5,
+        compare_activation_threshold=0.20,
+    )
+
+    compare = payload["comparePrompts"]
+    assert compare["hideCommon"] is True
+    assert compare["visibleCommonNodeIds"] == []  # nothing shared is rendered
+    assert "L0-N1" in {node["nodeId"] for node in compare["overlapNodes"]}  # counts still reported
+    assert compare["counts"]["overlap"] > 0
+    assert {row["relation"] for row in compare["legend"]} == {"unique_to_a", "unique_to_b"}
+    # unique markers untouched by the toggle
+    markers = compare["comparisonMarkers"]
+    assert {marker["nodeId"] for marker in markers if marker["relation"] == "unique_to_a"} >= {"L0-N2", "L1-N3"}
+    assert {marker["nodeId"] for marker in markers if marker["relation"] == "unique_to_b"} >= {"L0-N4", "L1-N5"}
+
+
 def test_compare_prompt_threshold_filters_visible_unique_markers_and_common_background() -> None:
     payload = build_activation_map_payload(
         _same_batch_compare_artifact(),
@@ -604,6 +628,7 @@ def test_compare_prompt_threshold_filters_visible_unique_markers_and_common_back
         compare_prompt=7,
         top_k=5,
         compare_activation_threshold=0.70,
+        compare_hide_common=False,
     )
 
     compare = payload["comparePrompts"]

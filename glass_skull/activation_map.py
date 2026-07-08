@@ -2541,6 +2541,7 @@ def _compare_prompts(
     hidden_size: int = 0,
     top_k: int = DEFAULT_TOP_K,
     compare_activation_threshold: float = COMPARE_DEFAULT_NORMALIZED_THRESHOLD,
+    hide_common: bool = False,
     annotations: dict[str, Any] | None = None,
     model_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -2560,8 +2561,10 @@ def _compare_prompts(
         "legend": [
             {"label": "Unique to Prompt A", "color": COMPARE_UNIQUE_A_COLOR, "relation": "unique_to_a"},
             {"label": "Unique to Prompt B", "color": COMPARE_UNIQUE_B_COLOR, "relation": "unique_to_b"},
+        ] + ([] if hide_common else [
             {"label": "Overlap", "color": COMPARE_OVERLAP_COLOR, "relation": "overlap"},
-        ],
+        ]),
+        "hideCommon": hide_common,
         "thresholdsUsed": {
             "normalizedActivation": threshold,
             "minorNormalizedActivation": COMPARE_MINOR_NORMALIZED_THRESHOLD,
@@ -2627,7 +2630,7 @@ def _compare_prompts(
         row = _compare_node_row(left_node, norm)
         row["mainPath"] = left_node.node_id in main_path_node_ids
         overlap_nodes.append(row)
-        if row["mainPath"] or norm >= threshold:
+        if not hide_common and (row["mainPath"] or norm >= threshold):
             visible_common_node_ids.add(left_node.node_id)
         else:
             hidden_common_below_threshold.append(row)
@@ -2839,6 +2842,7 @@ def build_activation_map_payload(
     compare_prompt: Any = None,
     top_k: int = DEFAULT_TOP_K,
     compare_activation_threshold: float = COMPARE_DEFAULT_NORMALIZED_THRESHOLD,
+    compare_hide_common: bool = True,
     background_opacity: float = 0.24,
     edge_threshold: float = 0.0,
     show_aggregate_heatmap: bool = False,
@@ -2925,6 +2929,7 @@ def build_activation_map_payload(
         hidden_size=hidden_size,
         top_k=top_k,
         compare_activation_threshold=compare_activation_threshold,
+        hide_common=compare_hide_common,
         annotations=annotations,
         model_meta=model_meta,
     ) if activation_map.mode == "compare_prompts" else {"deltas": [], "comparisonMarkers": []}
