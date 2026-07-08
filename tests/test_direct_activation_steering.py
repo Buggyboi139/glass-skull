@@ -3,10 +3,11 @@ from __future__ import annotations
 import pytest
 
 from glass_skull.direct_activation_steering import (
+    MAX_DIRECT_ACTIVATION_STEERING_TARGETS,
     build_direct_activation_steering_payload,
 )
 
-MAX_TEST_TARGETS = 10
+MAX_TEST_TARGETS = MAX_DIRECT_ACTIVATION_STEERING_TARGETS
 
 
 def _target_lines(count: int) -> str:

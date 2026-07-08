@@ -11,7 +11,11 @@ TOKEN_SCOPE_ALIASES = {
     "prompt tokens": "prompt",
     "generated tokens": "generated",
 }
-MAX_DIRECT_ACTIVATION_STEERING_TARGETS = 10
+# The patched llama.cpp backend has no per-target cap: steering costs a fixed
+# ~4 graph nodes per *layer* (budgeted at 6/layer) and one bias-buffer write
+# per target, so target count only grows the ignored hit metadata linearly.
+# 64 keeps request/response payloads sane while unblocking multi-select.
+MAX_DIRECT_ACTIVATION_STEERING_TARGETS = 64
 
 
 def _node_validation_error(value: str) -> ValueError:

@@ -340,6 +340,94 @@ def test_map_send_to_steering_appends_once_and_ignores_replayed_component_event(
     assert st.session_state.direct_steering_strength == 0.9
 
 
+def test_map_multi_select_replaces_steering_targets_and_reruns() -> None:
+    st = FakeStreamlit()
+    st.session_state.map_annotation_selected_group = ""
+    st.session_state.direct_steering_targets = "L9-N9"
+    namespace = base_namespace(st)
+    namespace["selected_activation_target_from_group"] = selected_activation_target_from_group
+    funcs = load_main_functions(
+        {"apply_map_component_selection", "apply_map_multi_selection", "handle_map_component_selection"},
+        namespace,
+    )
+    groups = [
+        {"groupId": f"L{layer}-N{node}", "nodeId": f"L{layer}-N{node}", "layerId": f"L{layer}"}
+        for layer, node in [(1, 10), (2, 20), (3, 30)]
+    ]
+
+    with pytest.raises(RerunSignal):
+        funcs["handle_map_component_selection"](
+            {
+                "type": "glass-skull-map-nodes-multi-selected",
+                "sourcePane": "box1",
+                "groupIds": ["L1-N10", "L2-N20", "L3-N30"],
+                "sequence": 7,
+            },
+            groups,
+        )
+
+    assert st.session_state.direct_steering_targets == "L1-N10\nL2-N20\nL3-N30"
+    assert st.session_state.map_annotation_selected_group == "L1-N10"
+    assert "3 nodes" in st.session_state.map_annotation_status
+
+
+def test_map_multi_select_dedupes_truncates_and_ignores_replayed_event() -> None:
+    st = FakeStreamlit()
+    st.session_state.map_annotation_selected_group = ""
+    st.session_state.direct_steering_targets = ""
+    namespace = base_namespace(st)
+    namespace["selected_activation_target_from_group"] = selected_activation_target_from_group
+    funcs = load_main_functions(
+        {"apply_map_component_selection", "apply_map_multi_selection"},
+        namespace,
+    )
+    count = MAX_DIRECT_ACTIVATION_STEERING_TARGETS + 5
+    group_ids = [f"L1-N{node}" for node in range(count)] + ["L1-N0", "unknown-group"]
+    groups = [{"groupId": f"L1-N{node}", "nodeId": f"L1-N{node}", "layerId": "L1"} for node in range(count)]
+    selection = {
+        "type": "glass-skull-map-nodes-multi-selected",
+        "sourcePane": "box1",
+        "groupIds": group_ids,
+        "sequence": 3,
+    }
+
+    changed = funcs["apply_map_component_selection"](selection, groups)
+
+    assert changed is True
+    targets = st.session_state.direct_steering_targets.split("\n")
+    assert len(targets) == MAX_DIRECT_ACTIVATION_STEERING_TARGETS
+    assert len(set(targets)) == MAX_DIRECT_ACTIVATION_STEERING_TARGETS
+    assert "Truncated" in st.session_state.map_annotation_status
+
+    st.session_state.direct_steering_targets = "L5-N5"
+    assert funcs["apply_map_component_selection"](selection, groups) is False
+    assert st.session_state.direct_steering_targets == "L5-N5"
+
+
+def test_steering_payload_supports_more_than_ten_targets() -> None:
+    from glass_skull.direct_activation_steering import build_direct_activation_steering_payload
+
+    targets = "\n".join(f"L{layer}-N{node}" for layer in range(4) for node in range(8))
+    payload = build_direct_activation_steering_payload(
+        enabled=True,
+        targets=targets,
+        direction="Toward",
+        strength=4.0,
+        token_scope="all",
+    )
+    assert payload is not None and len(payload["targets"]) == 32
+
+    too_many = "\n".join(f"L1-N{node}" for node in range(MAX_DIRECT_ACTIVATION_STEERING_TARGETS + 1))
+    with pytest.raises(ValueError):
+        build_direct_activation_steering_payload(
+            enabled=True,
+            targets=too_many,
+            direction="Toward",
+            strength=4.0,
+            token_scope="all",
+        )
+
+
 def test_comparer_selection_does_not_mutate_instantiated_annotation_widget() -> None:
     state = WidgetLockedSessionState(
         map_annotation_selected_group="L0-N5",

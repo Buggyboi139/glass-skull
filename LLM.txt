@@ -61,11 +61,15 @@ Important UI functions in `main.py`:
 - `_run_single_prompt()`: trace then generate, persist artifact/report/log, update chat.
 - `_run_batch()`: run multiple prompts through `run_fuzz_experiment()`, persist artifact/report.
 - `render_map_section()`: build and render activation-map payload from the latest artifact.
+- `cached_map_payload_and_html()`: session-state memo for the map payload+HTML keyed by artifact identity, settings, and annotations mtime. Reruns that do not change map inputs skip the payload build entirely, and byte-identical HTML lets the component skip re-rendering the iframe. Route all map payload builds through this, not `build_activation_map_payload()` directly.
+- `apply_map_multi_selection()`: handles `glass-skull-map-nodes-multi-selected` component events. REPLACES `direct_steering_targets` with the multi-selection (deduped, capped at `MAX_DIRECT_ACTIVATION_STEERING_TARGETS`), unlike single "send to steering" which appends.
 - `render_direct_activation_steering_panel()`: target-node text area, tag-based target selection, direction, strength, token scope, preview.
 - `render_reports_section()`: list saved reports.
 - `render_settings_expander()`: local server/model configuration and manual model-list refresh.
 
 The visual style is custom CSS in `glass_skull/ui_theme.py`; the activation-map renderer is a large HTML/JS payload in `glass_skull/activation_map_view.py`.
+
+Map batch history (`glass_skull/ui_local.py`) is lazy: entries store `artifact_path` plus display metadata, only the currently viewed batch keeps its artifact in memory, and navigation reloads other batches from disk (validating run_id). Entries without a path fall back to a deepcopy snapshot. `behavior_run_history` stores run_id and scores only, never full artifacts.
 
 ## llama.cpp HTTP Contracts
 
@@ -119,6 +123,7 @@ Supported target syntax:
 - Duplicate target IDs are rejected.
 - Overlapping node ranges on the same layer are rejected.
 - `node_range` must be `[start, end]`, nonnegative, and start at the node named by `node_id`.
+- At most `MAX_DIRECT_ACTIVATION_STEERING_TARGETS` (64) targets per request. This cap is client-side only; the patched backend has no per-target cost (the hook adds a fixed ~4 graph nodes per steered layer, budgeted at 6 per layer) and was live-verified with 64 targets.
 
 Payload shape from `build_direct_activation_steering_payload()`:
 
@@ -127,12 +132,14 @@ Payload shape from `build_direct_activation_steering_payload()`:
   "enabled": true,
   "targets": [{"node_id": "L36-N175", "layer": 36, "node": 175, "node_range": [175, 175]}],
   "direction": "toward",
-  "strength": 0.4,
+  "strength": 4.0,
   "token_scope": "all"
 }
 ```
 
 Direction is normalized to `toward` or `away`. `away` converts the sent strength to a negative signed value. Token scope is normalized to `all`, `prompt`, or `generated`, with UI aliases accepted.
+
+Strength scale (live-verified on gemma-4 26B): resid_pre activations at map nodes commonly run |10-25|+, so deltas far below that are mathematically applied but behaviorally inert. The UI slider spans 0-50 with default 4.0; size strength against the activation values shown on the map.
 
 Important behavior: the app keeps direct steering enabled by default. Empty target text is a no-op payload with an empty target set. Nonempty invalid targets block generation.
 
@@ -140,6 +147,7 @@ Map-to-steer bridge:
 
 - `selected_activation_target_from_group()` converts an Activation Map node group into a direct steering target.
 - Map UI can set `map_steering_selected_target`; the Steer tab pre-fills the node ID when target text is empty.
+- Map multi-select (ctrl/cmd+click, shift+drag box) auto-submits: `apply_map_multi_selection()` replaces the whole target list. Right-click "Send to steering" appends a single node.
 - Saved annotation tags can be resolved to node targets through `resolve_tagged_nodes()`.
 
 ## Patched llama.cpp Contract
@@ -178,6 +186,14 @@ The patch adds llama.cpp C API/runtime pieces including:
 - graph input nodes named `glass_skull_activation_delta`
 
 Hook hit metadata is returned in generation settings when hits occur.
+
+Live-verified patch behavior (tested against the managed server with gemma-4 26B):
+
+- The hook runs `inpL = build_activation_delta(inpL, il)` immediately before `res->t_layer_inp[il] = inpL`, so steering targets and trace/map coordinates are the same resid_pre tensor space by construction.
+- Hit metadata (`hook.events`, `total_hit_count`) appears only in the legacy `/completion` response under `generation_settings.glass_skull.direct_activation_steering.hook`. The OpenAI-compatible `/v1/chat/completions` response does not carry it. The Python client ignores hits either way.
+- The final predicted token is sampled from the previous forward pass and never runs through the model, so generated-scope steering records `n_predict - 1` hit events.
+- Only these architecture graphs carry the hook: gemma4, llama, openai-moe, qwen3, qwen35, qwen35moe, qwen3moe. Other architectures accept the request and log "enabled" but steering silently has no effect.
+- There is no backend cap on target count; graph-node headroom is per layer (6 per layer budgeted, ~4 used), and per-target cost is only a bias-buffer write plus hit-log entries.
 
 The patch also retains legacy control-vector steering support under `glass_skull.steering`, but the app UI is centered on direct activation steering.
 
@@ -265,6 +281,21 @@ Layer resolution is deliberately conservative:
 This prevents rendering fake empty tail layers when a trace only returned part of the model. Diagnostics include requested/returned/rendered layer ranges, backend/model layer counts, model identity mismatches, and stale-cache suspicion.
 
 Activation nodes are derived from vectors when possible; otherwise from `top_dims`. Edges use cosine similarity for real vectors and activation similarity otherwise. Aggregated node groups include prompt observations and annotation metadata.
+
+Node layout (`node_layout` payload kwarg, "Rank layout" map toggle):
+
+- `activation_rank` (default): per layer, nodes are ordered by peak |activation| across all payload structures, strongest at the top, evenly spaced. Applied as a payload post-pass keyed by node ID so node groups, path points, branches, heatmap cells, and compare markers stay consistent; projected (non-cosine) edge weights are recomputed from the new positions before edge-threshold filtering.
+- `dimension`: legacy y = dimension index / hidden size. Raw dimension indices carry no semantic meaning as positions.
+
+Map multi-select (canvas JS in `activation_map_view.py` + component host `components/activation_map/index.html`):
+
+- Ctrl/Cmd+click toggles a node in the multi-selection (green highlight ring).
+- Shift+drag draws a box; nodes whose centers fall inside are added.
+- Escape clears the highlight only, never already-submitted steering text.
+- Every selection change posts `glass-skull-map-nodes-multi-selected` with `groupIds`/`nodeIds`; the host forwards it to Streamlit and `apply_map_multi_selection()` replaces the steering target list (auto-submission).
+- Single-node messages (`glass-skull-map-node-selected`, `glass-skull-map-node-send-to-steering`) are unchanged.
+
+Payload serialization (`_json_script_payload`) rounds floats to 4 decimals and uses compact separators. The dead `heatmapStats` section was removed; nothing consumes it.
 
 The map payload includes:
 

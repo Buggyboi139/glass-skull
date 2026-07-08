@@ -9,6 +9,7 @@ from math import ceil, sqrt
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from .experiment_store import latest_run_artifacts, load_run_artifact
@@ -83,7 +84,7 @@ class ActivationNode:
     prompt_preview_list: list[str] = field(default_factory=list)
     prompt_observations: list[dict[str, Any]] = field(default_factory=list)
     source_row_index: int | None = None
-    vector: list[float] | None = None
+    vector: np.ndarray | list[float] | None = None
     real: bool = True
     trace_source: str = ""
 
@@ -147,9 +148,14 @@ class RenderLayerBounds:
 
 
 def _int_or_none(value: Any) -> int | None:
+    # pd.isna is far too slow for the per-element call volume here; a NaN is
+    # the only "missing" scalar that survives float()/int() conversion.
     try:
-        if pd.isna(value):
+        if value != value:
             return None
+    except Exception:
+        pass
+    try:
         return int(value)
     except Exception:
         return None
@@ -157,11 +163,10 @@ def _int_or_none(value: Any) -> int | None:
 
 def _float_or_zero(value: Any) -> float:
     try:
-        if pd.isna(value):
-            return 0.0
-        return float(value)
+        result = float(value)
     except Exception:
         return 0.0
+    return result if result == result else 0.0
 
 
 def _preview(value: Any, limit: int = 72) -> str:
@@ -611,11 +616,42 @@ def _top_dims(row: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)]
 
 
-def _vector(row: dict[str, Any]) -> list[float]:
+# Per-build cache of converted trace vectors keyed by id(row). Cleared at the
+# start of each payload build; trace rows live in session state so their ids
+# are stable for the duration of a build.
+_VECTOR_CACHE: dict[int, np.ndarray] = {}
+
+
+def _raw_vector(row: dict[str, Any]) -> list[Any] | None:
     value = row.get("vector") or row.get("activation_vector")
-    if not isinstance(value, list):
-        return []
-    return [_float_or_zero(item) for item in value if isinstance(item, (int, float))]
+    return value if isinstance(value, list) else None
+
+
+def _has_vector(row: dict[str, Any]) -> bool:
+    value = _raw_vector(row)
+    return bool(value) and any(isinstance(item, (int, float)) for item in value)
+
+
+def _vector(row: dict[str, Any]) -> np.ndarray:
+    key = id(row)
+    cached = _VECTOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    value = _raw_vector(row)
+    if not value:
+        result = np.empty(0, dtype=np.float64)
+    else:
+        try:
+            result = np.asarray(value, dtype=np.float64)
+            if np.isnan(result).any():
+                result = np.nan_to_num(result, nan=0.0, posinf=np.inf, neginf=-np.inf)
+        except (TypeError, ValueError):
+            result = np.asarray(
+                [_float_or_zero(item) for item in value if isinstance(item, (int, float))],
+                dtype=np.float64,
+            )
+    _VECTOR_CACHE[key] = result
+    return result
 
 
 def _hidden_size(rows: list[dict[str, Any]], model_meta: dict[str, Any]) -> int:
@@ -624,7 +660,7 @@ def _hidden_size(rows: list[dict[str, Any]], model_meta: dict[str, Any]) -> int:
         n_embd = _int_or_none(row.get("n_embd"))
         if n_embd:
             hidden_size = max(hidden_size, n_embd)
-        vector = _vector(row)
+        vector = _raw_vector(row)
         if vector:
             hidden_size = max(hidden_size, len(vector))
         for item in _top_dims(row):
@@ -971,7 +1007,7 @@ def _data_mode(rows: list[dict[str, Any]]) -> str:
         return "unavailable"
     if all(_is_aggregated(row) for row in rows):
         return "aggregated"
-    if any(_vector(row) for row in rows):
+    if any(_has_vector(row) for row in rows):
         return "real_vectors"
     if any(_top_dims(row) or row.get("nodes") for row in rows):
         return "top_dims_approx"
@@ -1068,22 +1104,21 @@ def _row_nodes(row: dict[str, Any], data_mode: str, hidden_size: int, top_k: int
     if layer is None:
         return []
     vector = _vector(row)
-    if data_mode == "real_vectors" and vector:
-        if vector:
-            ranked = sorted(range(len(vector)), key=lambda i: abs(vector[i]), reverse=True)[: max(1, top_k)]
-            return [
-                _node_from_dimension(
-                    row,
-                    dimension=dimension,
-                    activation=vector[dimension],
-                    source_fields=["vector", "activation_norm"],
-                    confidence=0.90,
-                    mode="real_vectors",
-                    hidden_size=max(hidden_size, len(vector)),
-                    vector=vector,
-                )
-                for dimension in ranked
-            ]
+    if data_mode == "real_vectors" and vector.size:
+        ranked = _top_abs_indices(vector, max(1, top_k))
+        return [
+            _node_from_dimension(
+                row,
+                dimension=dimension,
+                activation=float(vector[dimension]),
+                source_fields=["vector", "activation_norm"],
+                confidence=0.90,
+                mode="real_vectors",
+                hidden_size=max(hidden_size, int(vector.size)),
+                vector=vector,
+            )
+            for dimension in ranked
+        ]
     dims = _top_dims(row)
     if dims:
         ranked_dims = sorted(
@@ -1158,22 +1193,40 @@ def _aggregate_nodes(rows: list[dict[str, Any]], data_mode: str, hidden_size: in
     return nodes
 
 
-def _cosine(left: list[float] | None, right: list[float] | None) -> float:
-    if not left or not right:
-        return 0.0
-    width = min(len(left), len(right))
+def _top_abs_indices(vector: np.ndarray, count: int) -> list[int]:
+    magnitudes = np.abs(vector)
+    if count < magnitudes.size:
+        # Re-expand to every index tied with the k-th magnitude so ties break
+        # by lowest dimension index, matching a stable descending sort.
+        rough = np.argpartition(magnitudes, -count)[-count:]
+        candidates = np.flatnonzero(magnitudes >= magnitudes[rough].min())
+    else:
+        candidates = np.arange(magnitudes.size)
+    order = np.argsort(-magnitudes[candidates], kind="stable")
+    return [int(index) for index in candidates[order][:count]]
+
+
+def _vector_size(value: np.ndarray | list[float] | None) -> int:
+    if value is None:
+        return 0
+    return int(value.size) if isinstance(value, np.ndarray) else len(value)
+
+
+def _cosine(left: np.ndarray | list[float] | None, right: np.ndarray | list[float] | None) -> float:
+    width = min(_vector_size(left), _vector_size(right))
     if width <= 0:
         return 0.0
-    dot = sum(left[i] * right[i] for i in range(width))
-    ln = sqrt(sum(left[i] * left[i] for i in range(width)))
-    rn = sqrt(sum(right[i] * right[i] for i in range(width)))
+    lv = np.asarray(left, dtype=np.float64)[:width]
+    rv = np.asarray(right, dtype=np.float64)[:width]
+    ln = float(np.linalg.norm(lv))
+    rn = float(np.linalg.norm(rv))
     if ln <= 0 or rn <= 0:
         return 0.0
-    return max(0.0, dot / (ln * rn))
+    return max(0.0, float(lv @ rv) / (ln * rn))
 
 
 def _edge_between(left: ActivationNode, right: ActivationNode, data_mode: str) -> ActivationEdge:
-    if data_mode == "real_vectors" and left.vector and right.vector:
+    if data_mode == "real_vectors" and _vector_size(left.vector) and _vector_size(right.vector):
         method = "cosine_similarity"
         weight = _cosine(left.vector, right.vector)
         confidence = 0.88
@@ -1277,9 +1330,9 @@ def _build_heatmap(rows: list[dict[str, Any]], hidden_size: int) -> list[dict[st
                 (_int_or_none(item.get("dimension")) or 0, abs(_float_or_zero(item.get("abs_activation", item.get("activation")))))
                 for item in dims
             ]
-        elif vector:
-            ranked = sorted(range(len(vector)), key=lambda i: abs(vector[i]), reverse=True)[:DEFAULT_TOP_K]
-            items = [(idx, abs(vector[idx])) for idx in ranked]
+        elif vector.size:
+            ranked = _top_abs_indices(vector, DEFAULT_TOP_K)
+            items = [(idx, abs(float(vector[idx]))) for idx in ranked]
         else:
             items = [("scalar", _row_activation(row))]
         for cluster_id, activation in items:
@@ -1488,10 +1541,10 @@ def inspect_trace_artifact(artifact: dict, summary: dict | None = None, local_mo
         "rows_per_layer": _rows_per_layer(available),
         "fields_present": _fields_present(all_rows),
         "trace_source": ", ".join(_trace_sources(available)),
-        "vectors_present": any(_vector(row) for row in available),
-        "include_vectors_response": any(row.get("include_vectors_response") is True for row in available) or any(_vector(row) for row in available),
-        "vector_availability": "available" if any(_vector(row) for row in available) else "unavailable",
-        "node_availability": "available" if any(_top_dims(row) or _vector(row) or row.get("nodes") for row in available) else "unavailable",
+        "vectors_present": any(_has_vector(row) for row in available),
+        "include_vectors_response": any(row.get("include_vectors_response") is True for row in available) or any(_has_vector(row) for row in available),
+        "vector_availability": "available" if any(_has_vector(row) for row in available) else "unavailable",
+        "node_availability": "available" if any(_top_dims(row) or _has_vector(row) or row.get("nodes") for row in available) else "unavailable",
         "token_ranges_present": any(row.get("token_range") or row.get("tokenRange") for row in available),
         "node_ranges_present": any(row.get("node_range") or row.get("nodeRange") for row in available),
         "top_dims_present": any(_top_dims(row) for row in available),
@@ -1534,6 +1587,7 @@ def build_activation_map(
     compare_prompt: Any = None,
     top_k: int = DEFAULT_TOP_K,
 ) -> ActivationMap:
+    _VECTOR_CACHE.clear()
     backend = str(artifact.get("backend") or summary.get("backend") or "llama.cpp")
     model_meta = build_model_meta(summary, local_model_context, backend)
     rows = _available_rows(_artifact_trace_rows(artifact))
@@ -2672,6 +2726,98 @@ def _compare_prompts(
     }
 
 
+_NODE_ID_PATTERN = re.compile(r"^L(-?\d+)-N(\d+)$")
+
+
+def _compare_marker_lists(payload: dict[str, Any]) -> list[list[dict[str, Any]]]:
+    compare = payload.get("comparePrompts") if isinstance(payload.get("comparePrompts"), dict) else {}
+    lists = []
+    for field_name in ("comparisonMarkers", "overlapNodes", "uniqueToA", "uniqueToB", "minorUniqueToA", "minorUniqueToB", "hiddenUniqueToA", "hiddenUniqueToB"):
+        value = compare.get(field_name)
+        if isinstance(value, list):
+            lists.append([item for item in value if isinstance(item, dict)])
+    return lists
+
+
+def _rank_layout_positions(payload: dict[str, Any]) -> dict[str, float]:
+    """Per layer, order nodes by peak |activation| (strongest on top) and space
+    them evenly. Raw hidden-dimension indices carry no meaning as positions, so
+    the default dimension-indexed y produced arbitrary scatter."""
+    strength: dict[int, dict[str, tuple[float, int]]] = {}
+
+    def note(node_id: Any, value: Any) -> None:
+        match = _NODE_ID_PATTERN.match(str(node_id or ""))
+        if not match:
+            return
+        magnitude = abs(_float_or_zero(value))
+        bucket = strength.setdefault(int(match.group(1)), {})
+        key = str(node_id)
+        current = bucket.get(key)
+        if current is None or magnitude > current[0]:
+            bucket[key] = (magnitude, int(match.group(2)))
+
+    for group in payload.get("nodeGroups") or []:
+        note(group.get("nodeId"), group.get("activationValue"))
+    for path in payload.get("activationPaths") or []:
+        for point in path.get("points") or []:
+            note(point.get("nodeId"), point.get("activationValue"))
+        for branch in path.get("branches") or []:
+            note(branch.get("nodeId"), branch.get("activationValue"))
+    for cell in payload.get("heatmap") or []:
+        note(cell.get("nodeId"), cell.get("activationMax"))
+    for markers in _compare_marker_lists(payload):
+        for marker in markers:
+            note(marker.get("nodeId"), marker.get("activationValue", marker.get("activation")))
+
+    positions: dict[str, float] = {}
+    for bucket in strength.values():
+        ordered = sorted(bucket.items(), key=lambda item: (-item[1][0], item[1][1]))
+        count = len(ordered)
+        for rank, (node_id, _info) in enumerate(ordered):
+            positions[node_id] = 0.5 if count <= 1 else 0.05 + (rank / (count - 1)) * 0.90
+    return positions
+
+
+def _apply_rank_layout_to_payload(payload: dict[str, Any]) -> None:
+    positions = _rank_layout_positions(payload)
+    if not positions:
+        return
+
+    def reposition(row: dict[str, Any], id_field: str = "nodeId", y_field: str = "y") -> None:
+        y = positions.get(str(row.get(id_field) or ""))
+        if y is not None:
+            row[y_field] = y
+
+    for group in payload.get("nodeGroups") or []:
+        reposition(group, y_field="yPosition")
+    for path in payload.get("activationPaths") or []:
+        for point in path.get("points") or []:
+            reposition(point)
+        for branch in path.get("branches") or []:
+            reposition(branch)
+        for node in path.get("nodes") or []:
+            reposition(node, id_field="node_id")
+        for edge in path.get("edges") or []:
+            _reweight_projected_edge(edge, positions)
+    for cell in payload.get("heatmap") or []:
+        reposition(cell)
+    for markers in _compare_marker_lists(payload):
+        for marker in markers:
+            reposition(marker)
+    for edge in payload.get("activationEdges") or []:
+        _reweight_projected_edge(edge, positions)
+
+
+def _reweight_projected_edge(edge: dict[str, Any], positions: dict[str, float]) -> None:
+    if edge.get("method") != "nearest_projected_position":
+        return
+    from_y = positions.get(str(edge.get("fromNodeId") or ""))
+    to_y = positions.get(str(edge.get("toNodeId") or ""))
+    if from_y is None or to_y is None:
+        return
+    edge["weight"] = max(0.0, 1.0 - abs(from_y - to_y))
+
+
 def build_activation_map_payload(
     artifact: dict,
     summary: dict,
@@ -2699,6 +2845,7 @@ def build_activation_map_payload(
     show_secondary_branches: bool = True,
     individual_token_colors: bool = False,
     developer_diagnostics: bool = False,
+    node_layout: str = "activation_rank",
     annotations_path: str | Path | None = None,
 ) -> dict:
     backend = str(artifact.get("backend") or summary.get("backend") or "llama.cpp")
@@ -2743,7 +2890,7 @@ def build_activation_map_payload(
     node_groups = _node_group_rows(activation_map.nodes, prompt_styles)
     annotations = load_annotations(annotations_path)
     _apply_annotation_matches(model_meta, node_groups, activation_map.heatmap, annotations)
-    edge_rows = [edge for edge in _edge_rows(activation_map.paths, prompt_styles) if edge.get("weight", 0.0) >= edge_threshold]
+    edge_rows = _edge_rows(activation_map.paths, prompt_styles)
     activation_paths = _path_rows(activation_map.paths, render_bounds, prompt_styles)
 
     selected_layer_row = next((layer for layer in layers if layer.get("selected")), layers[0] if layers else None)
@@ -2769,32 +2916,6 @@ def build_activation_map_payload(
         prompt_color_mode=prompt_color_plan["mode"],
     )
     box2_ordering = build_box2_ordering(node_groups)
-
-    heatmap_stats = {
-        "layers": [
-            {
-                "layerId": f"L{cell['layer']}",
-                "activationCount": cell["count"],
-                "maxActivation": cell["activationMax"],
-                "meanActivation": cell["activationMean"],
-                "density": cell["normalizedActivation"],
-                "batchParticipation": cell["promptCount"],
-            }
-            for cell in activation_map.heatmap
-        ],
-        "groups": [
-            {
-                "groupId": cell["nodeId"],
-                "layerId": f"L{cell['layer']}",
-                "activationCount": cell["count"],
-                "maxActivation": cell["activationMax"],
-                "meanActivation": cell["activationMean"],
-                "density": cell["normalizedActivation"],
-                "batchParticipation": cell["promptCount"],
-            }
-            for cell in activation_map.heatmap
-        ],
-    }
 
     compare_data = _compare_prompts(
         available_trace_rows,
@@ -2887,7 +3008,6 @@ def build_activation_map_payload(
         "activationEdges": edge_rows,
         "activationPaths": activation_paths,
         "heatmap": activation_map.heatmap,
-        "heatmapStats": heatmap_stats,
         "comparePrompts": compare_data,
         "promptColorLegend": legend_entries,
         "promptColorLegendMoreCount": legend_more_count,
@@ -2917,11 +3037,19 @@ def build_activation_map_payload(
             "showSecondaryBranches": show_secondary_branches,
             "individualTokenColors": individual_token_colors,
             "developerDiagnostics": developer_diagnostics,
+            "nodeLayout": node_layout,
             "box2ArrangementMode": box2_ordering["defaultMode"],
         },
         "visualizationMode": activation_map.mode,
         "unavailableReason": diagnostics.get("unavailableReason", ""),
     }
+    if node_layout == "activation_rank":
+        _apply_rank_layout_to_payload(payload)
+        payload["box2Ordering"] = build_box2_ordering(payload["nodeGroups"])
+        payload["rendererOptions"]["box2ArrangementMode"] = payload["box2Ordering"]["defaultMode"]
+    payload["activationEdges"] = [
+        edge for edge in payload["activationEdges"] if edge.get("weight", 0.0) >= edge_threshold
+    ]
     selected_details = build_selected_node_details(payload, selected_group_row)
     payload["selectedNodeDetails"] = selected_details
     payload["diagnostics"]["selectedNodeDetails"] = selected_details

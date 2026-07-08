@@ -31,6 +31,7 @@
     const RENDER = 'streamlit:render';
     const MAP_NODE_SELECTED = 'glass-skull-map-node-selected';
     const MAP_NODE_SEND_TO_STEERING = 'glass-skull-map-node-send-to-steering';
+    const MAP_NODES_MULTI_SELECTED = 'glass-skull-map-nodes-multi-selected';
 
     const frame = document.getElementById('activation-map-frame');
     let currentHtml = '';
@@ -55,6 +56,23 @@
         currentHtml = html;
         frame.srcdoc = html;
       }
+    }
+
+    function publishMultiSelection(data) {
+      const groupIds = Array.isArray(data.groupIds) ? data.groupIds.map((id) => String(id || '').trim()).filter(Boolean) : [];
+      if (!groupIds.length) return;
+      const nodeIds = Array.isArray(data.nodeIds) ? data.nodeIds.map((id) => String(id || '').trim()) : [];
+      sequence += 1;
+      postToStreamlit(SET_COMPONENT_VALUE, {
+        dataType: 'json',
+        value: {
+          type: MAP_NODES_MULTI_SELECTED,
+          groupIds,
+          nodeIds,
+          sourcePane: String(data.sourcePane || 'box1'),
+          sequence,
+        },
+      });
     }
 
     function publishSelection(data) {
@@ -84,6 +102,9 @@
       }
       if ((data.type === MAP_NODE_SELECTED || data.type === MAP_NODE_SEND_TO_STEERING) && event.source === frame.contentWindow) {
         publishSelection(data);
+      }
+      if (data.type === MAP_NODES_MULTI_SELECTED && event.source === frame.contentWindow) {
+        publishMultiSelection(data);
       }
     });
 

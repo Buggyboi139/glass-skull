@@ -12,7 +12,7 @@ import streamlit as st
 
 from glass_skull import ui_theme as ui
 from glass_skull.activation_map import build_activation_map_payload, build_model_meta, managed_backend_process_model_path
-from glass_skull.activation_map_view import render_activation_map
+from glass_skull.activation_map_view import activation_map_html, render_activation_map
 from glass_skull.activation_patch import (
     build_activation_patch_backend_payload,
     build_activation_patch_recipe,
@@ -46,7 +46,7 @@ from glass_skull.llama_client import (
 from glass_skull.llama_paths import DEFAULT_LLAMA_SERVER
 from glass_skull.logger import log_run
 from glass_skull.model_context import local_gguf_context
-from glass_skull.node_annotations import add_tag, delete_tag, list_tags_for_model, resolve_tagged_nodes, upsert_annotation
+from glass_skull.node_annotations import NODE_ANNOTATION_PATH, add_tag, delete_tag, list_tags_for_model, resolve_tagged_nodes, upsert_annotation
 from glass_skull.prompt_loader import load_jsonl, load_txt
 from glass_skull.reports import latest_reports, report_path_for_artifact, write_run_report
 from glass_skull.router_models import select_router_model_id
@@ -81,7 +81,10 @@ ui.inject_theme()
 CHAT_BACKEND_LOCAL = "Local GGUF server (llama.cpp)"
 CHAT_BACKEND_CANONICAL = "llama.cpp"
 DEFAULT_CHAT_INPUT = "hi"
-DEFAULT_DIRECT_STEERING_STRENGTH = 0.4
+# Live-verified on gemma-4 26B: resid_pre activations at map nodes run |10-25|+,
+# so deltas well below that are mathematically applied but behaviorally inert.
+# Size strength relative to the node activation values shown on the map.
+DEFAULT_DIRECT_STEERING_STRENGTH = 4.0
 SEND_LIFECYCLE_LOG = LOG_DIR / "send_lifecycle.jsonl"
 AUTO_LOAD_ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
 ROUTER_MODEL_REFRESH_TIMEOUT = 0.75
@@ -201,6 +204,7 @@ def init_state() -> None:
         "map_show_aggregate_heatmap": False,
         "map_show_secondary_branches": True,
         "map_individual_token_colors": False,
+        "map_rank_layout": True,
         "map_compare_prompt_a": "",
         "map_compare_prompt_b": "",
         "map_compare_prompt_a_widget": "",
@@ -500,9 +504,62 @@ def sync_map_annotation_selected_group_widget(labels: dict[str, str], selected_k
         st.session_state[widget_key] = selected_key
 
 
+def apply_map_multi_selection(selection: dict[str, Any], groups: list[dict[str, Any]]) -> bool:
+    """Multi-select (ctrl+click / shift+drag box) auto-submits the selection as
+    the direct steering target list, replacing whatever was there."""
+    group_ids = selection.get("groupIds")
+    if not isinstance(group_ids, list) or not group_ids:
+        return False
+    by_id = {str(group.get("groupId") or ""): group for group in groups if group.get("groupId")}
+    targets: list[dict[str, Any]] = []
+    node_ids: list[str] = []
+    seen: set[str] = set()
+    for group_id in group_ids:
+        group = by_id.get(str(group_id or "").strip())
+        if group is None:
+            continue
+        try:
+            target = selected_activation_target_from_group(group)
+        except Exception:
+            continue
+        node_id = str(target["node_id"])
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        targets.append(target)
+        node_ids.append(node_id)
+    if not node_ids:
+        return False
+    sequence = str(selection.get("sequence") or "").strip()
+    if sequence:
+        event_key = "|".join(["multi", ",".join(node_ids), sequence])
+        if st.session_state.get("map_component_last_selection_event") == event_key:
+            return False
+        st.session_state.map_component_last_selection_event = event_key
+    truncated = len(node_ids) > MAX_DIRECT_ACTIVATION_STEERING_TARGETS
+    node_ids = node_ids[:MAX_DIRECT_ACTIVATION_STEERING_TARGETS]
+    targets = targets[: len(node_ids)]
+    next_targets = "\n".join(node_ids)
+    changed = str(st.session_state.get("direct_steering_targets") or "") != next_targets
+    st.session_state.direct_steering_targets = next_targets
+    st.session_state.map_steering_selected_target = targets[0]
+    first_group_id = next((str(g or "").strip() for g in group_ids if str(g or "").strip() in by_id), "")
+    if first_group_id and st.session_state.get("map_annotation_selected_group") != first_group_id:
+        st.session_state.map_annotation_selected_group = first_group_id
+        st.session_state.map_annotation_selected_group_widget_pending = first_group_id
+        changed = True
+    status = f"Selected {len(node_ids)} node{'s' if len(node_ids) != 1 else ''} for direct steering."
+    if truncated:
+        status += f" Truncated to the first {MAX_DIRECT_ACTIVATION_STEERING_TARGETS} targets."
+    st.session_state.map_annotation_status = status
+    return changed
+
+
 def apply_map_component_selection(selection: dict[str, Any] | None, groups: list[dict[str, Any]]) -> bool:
     if not isinstance(selection, dict):
         return False
+    if selection.get("type") == "glass-skull-map-nodes-multi-selected":
+        return apply_map_multi_selection(selection, groups)
     if selection.get("type") not in {"glass-skull-map-node-selected", "glass-skull-map-node-send-to-steering"} or selection.get("sourcePane") not in {"box1", "box1-node", "box2", "comparison"}:
         return False
     selected_group = str(selection.get("groupId") or "").strip()
@@ -555,6 +612,7 @@ def handle_map_component_selection(selection: dict[str, Any] | None, groups: lis
     changed = apply_map_component_selection(selection, groups)
     if changed and isinstance(selection, dict) and (
         selection.get("type") == "glass-skull-map-node-send-to-steering"
+        or selection.get("type") == "glass-skull-map-nodes-multi-selected"
         or selection.get("sourcePane") == "comparison"
     ):
         st.rerun()
@@ -963,7 +1021,9 @@ def store_behavior_artifact(artifact: dict) -> pd.DataFrame:
     history = list(st.session_state.get("behavior_run_history", []))
     run_id = str(artifact.get("run_id") or "")
     history = [item for item in history if str(item.get("run_id") or "") != run_id]
-    history.append({"run_id": run_id, "artifact": artifact, "scores": scores})
+    # Scores only: retaining full artifacts here kept up to 12 multi-hundred-MB
+    # dicts alive in session state.
+    history.append({"run_id": run_id, "scores": scores})
     st.session_state.behavior_run_history = history[-12:]
     return scores
 
@@ -1008,9 +1068,11 @@ def latest_saved_behavior_artifact() -> dict:
             )
             continue
         try:
-            return load_run_artifact(artifact_path)
+            loaded = load_run_artifact(artifact_path)
         except Exception:
             continue
+        st.session_state.last_artifact_path = str(artifact_path)
+        return loaded
     return {}
 
 
@@ -1171,11 +1233,12 @@ def render_direct_activation_steering_panel(glass_info: dict | None, model_meta:
         st.slider(
             "Direct steering strength",
             min_value=0.0,
-            max_value=2.0,
-            step=0.05,
+            max_value=50.0,
+            step=0.1,
             key="direct_steering_strength",
             help=steer_help("direct_steering_strength", steer_tooltips),
         )
+        st.caption("Size strength against the node activation values on the map — deltas far below them have little effect.")
         if st.session_state.direct_steering_strength > 0:
             st.session_state.direct_steering_previous_strength = st.session_state.direct_steering_strength
             st.session_state.direct_steering_enabled = True
@@ -1873,13 +1936,49 @@ def _run_batch(
         st.rerun()
 
 
+_MAP_PAYLOAD_CACHE_LIMIT = 6
+
+
+def _annotations_cache_stamp() -> float:
+    try:
+        return NODE_ANNOTATION_PATH.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def cached_map_payload_and_html(artifact: dict, summary: dict, height: int, **kwargs) -> tuple[dict, str]:
+    """Memoize payload+HTML per artifact/settings so unrelated reruns skip the
+    build entirely and the map iframe sees byte-identical HTML (no re-render)."""
+    cache = st.session_state.setdefault("_map_payload_html_cache", {})
+    key = (
+        id(artifact),
+        str(artifact.get("run_id") or ""),
+        _annotations_cache_stamp(),
+        json.dumps(summary, sort_keys=True, default=str),
+        json.dumps(kwargs, sort_keys=True, default=str),
+        int(height),
+    )
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    payload = build_activation_map_payload(artifact, summary, **kwargs)
+    html = activation_map_html(payload, height=height)
+    while len(cache) >= _MAP_PAYLOAD_CACHE_LIMIT:
+        cache.pop(next(iter(cache)))
+    cache[key] = (payload, html)
+    return payload, html
+
+
 def render_map_section(summary: dict, local_context: dict, local_glass_info: dict | None) -> None:
     ui.section_header("Map", "Visual representation of the latest local run artifact.")
     artifact = latest_behavior_artifact()
     if not artifact:
         ui.empty_state("No run artifact yet", "Run a single message or batch to populate the map.")
         return
-    seed_map_batch_history(st.session_state, artifact)
+    artifact_path = str(st.session_state.get("last_artifact_path") or "")
+    if str(artifact.get("run_id") or "") not in artifact_path:
+        artifact_path = ""
+    seed_map_batch_history(st.session_state, artifact, artifact_path=artifact_path)
     nav = map_batch_navigation_state(st.session_state)
     selected_map_artifact = nav["artifact"] or artifact
     artifact = selected_map_artifact
@@ -1944,7 +2043,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
     with map_cols[4]:
         st.slider("Top K", min_value=1, max_value=32, step=1, key="map_top_k")
 
-    settings_cols = st.columns([1, 1, 1, 1, 1])
+    settings_cols = st.columns([1, 1, 1, 1, 1, 1])
     with settings_cols[0]:
         st.slider("Background", min_value=0.0, max_value=1.0, step=0.05, key="map_background_opacity")
     with settings_cols[1]:
@@ -1955,6 +2054,12 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
         st.toggle("Secondary branches", key="map_show_secondary_branches")
     with settings_cols[4]:
         st.toggle("Individual tokens", key="map_individual_token_colors")
+    with settings_cols[5]:
+        st.toggle(
+            "Rank layout",
+            key="map_rank_layout",
+            help="Order nodes in each layer by activation strength (strongest on top) instead of raw hidden-dimension index.",
+        )
 
     ui.title_anchor("map_data_status", "Map Data Status")
     st.subheader("Map Data")
@@ -2003,8 +2108,9 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
         "show_aggregate_heatmap": bool(st.session_state.map_show_aggregate_heatmap),
         "show_secondary_branches": bool(st.session_state.map_show_secondary_branches),
         "individual_token_colors": bool(st.session_state.map_individual_token_colors),
+        "node_layout": "activation_rank" if st.session_state.get("map_rank_layout", True) else "dimension",
     }
-    payload = build_activation_map_payload(selected_map_artifact, summary, **map_payload_kwargs)
+    payload, map_html = cached_map_payload_and_html(selected_map_artifact, summary, 1920, **map_payload_kwargs)
     diagnostics = payload.get("diagnostics", {}) if isinstance(payload.get("diagnostics"), dict) else {}
     data_mode = str(payload.get("dataMode") or "unknown")
     st.caption(
@@ -2023,7 +2129,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
         st.warning(str(diagnostics["layerMismatchWarning"]))
     map_tab, comparer_tab = st.tabs(["Map", "Comparer"])
     with map_tab:
-        map_selection = render_activation_map(payload, key=f"activation_map_{artifact.get('run_id', 'latest')}", height=1920)
+        map_selection = render_activation_map(payload, key=f"activation_map_{artifact.get('run_id', 'latest')}", height=1920, html=map_html)
         handle_map_component_selection(map_selection, payload.get("nodeGroups") if isinstance(payload.get("nodeGroups"), list) else [])
         render_node_annotation_inspector(payload, artifact)
 
@@ -2088,7 +2194,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
                 "selected_group": None,
                 "show_aggregate_heatmap": False,
             }
-            compare_payload = build_activation_map_payload(selected_map_artifact, summary, **compare_payload_kwargs)
+            compare_payload, compare_html = cached_map_payload_and_html(selected_map_artifact, summary, 1920, **compare_payload_kwargs)
             compare_data = compare_payload.get("comparePrompts") if isinstance(compare_payload.get("comparePrompts"), dict) else {}
             if compare_data.get("unavailableReason"):
                 st.warning(str(compare_data["unavailableReason"]))
@@ -2104,7 +2210,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
                     f"overlap {counts.get('overlap', 0)}",
                 ])
             )
-            compare_selection = render_activation_map(compare_payload, key=f"activation_compare_{artifact.get('run_id', 'latest')}_{compare_prompt_a}_{compare_prompt_b}", height=1920)
+            compare_selection = render_activation_map(compare_payload, key=f"activation_compare_{artifact.get('run_id', 'latest')}_{compare_prompt_a}_{compare_prompt_b}", height=1920, html=compare_html)
             handle_map_component_selection(compare_selection, compare_payload.get("nodeGroups") if isinstance(compare_payload.get("nodeGroups"), list) else [])
 
 

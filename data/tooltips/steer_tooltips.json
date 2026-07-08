@@ -16,7 +16,7 @@
   "direct_steering_strength": {
     "control_id": "direct_steering_strength",
     "explanation": "Strength is a slider in the Steer workflow. Changing it updates direct activation steering for the next local run.",
-    "practical_use": "Typical values: 0.0 to 2.0; default 0.4. Increase it for stronger direct activation steering or reduce it for subtler changes.",
+    "practical_use": "Range 0 to 50; default 4.0. Size it against the activation values of your target nodes on the map (often 10-25+): deltas far below them are applied but barely change behavior.",
     "title": "Strength",
     "warning_if_any": "High strength can degrade coherence or overpower the base model."
   },

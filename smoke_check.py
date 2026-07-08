@@ -1981,7 +1981,7 @@ def main() -> None:
     assert "def resolve_trace_layers(" in main_source
     assert "trace_plan = resolve_trace_plan(" in main_source
     assert 'layers=trace_plan["layers"]' in main_source
-    assert "render_activation_map(payload, key=f\"activation_map_{artifact.get('run_id', 'latest')}\", height=1920)" in main_source
+    assert "render_activation_map(payload, key=f\"activation_map_{artifact.get('run_id', 'latest')}\", height=1920, html=map_html)" in main_source
     assert "active_recipe = validate_activation_patch_recipe(loaded_recipe)" not in main_source
     assert "build_activation_patch_backend_payload(active_recipe" not in main_source
     _assert_single_server_contract(main_source)

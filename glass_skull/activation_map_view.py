@@ -10,10 +10,16 @@ _COMPONENT_DIR = Path(__file__).parent / "components" / "activation_map"
 
 
 def _json_script_payload(payload: dict[str, Any]) -> str:
-    return html.escape(
-        json.dumps(payload, ensure_ascii=False).replace("</", "<\\/"),
-        quote=False,
+    # Round floats to 4 decimals via a dumps/loads round-trip (C speed) and use
+    # compact separators: full-precision doubles roughly double the embedded
+    # JSON size for zero visual gain.
+    compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    compact = json.dumps(
+        json.loads(compact, parse_float=lambda text: round(float(text), 4)),
+        ensure_ascii=False,
+        separators=(",", ":"),
     )
+    return html.escape(compact.replace("</", "<\\/"), quote=False)
 
 
 def activation_map_html(payload: dict, height: int = 1920) -> str:
@@ -196,6 +202,7 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
   <script>
   const MAP_NODE_SELECTED = 'glass-skull-map-node-selected';
   const MAP_NODE_SEND_TO_STEERING = 'glass-skull-map-node-send-to-steering';
+  const MAP_NODES_MULTI_SELECTED = 'glass-skull-map-nodes-multi-selected';
   const payload = JSON.parse(document.getElementById('gs-map-data').textContent);
   const canvas = document.getElementById('gs-activation-map');
   const tooltip = document.getElementById('gs-map-tooltip');
@@ -239,6 +246,9 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
   let box5ScrollOffset = 0;
   let copyStatusMessage = '';
   let copyStatusUntil = 0;
+  const multiSelected = new Map();
+  let boxSelect = null;
+  let suppressNextClick = false;
 
   function option(select, value, label) {{
     const node = document.createElement('option');
@@ -649,6 +659,66 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
       layerId: target.layerId || null,
       sourcePane: target.sourcePane || '',
     }}, '*');
+  }}
+
+  function publishMultiSelection() {{
+    const targets = Array.from(multiSelected.values());
+    if (!targets.length) return;
+    window.parent?.postMessage({{
+      type: MAP_NODES_MULTI_SELECTED,
+      groupIds: targets.map((target) => target.groupId),
+      nodeIds: targets.map((target) => target.nodeId),
+      sourcePane: 'box1',
+    }}, '*');
+  }}
+
+  function toggleMultiSelect(target) {{
+    if (!isNodeContextTarget(target)) return false;
+    const groupId = String(target.groupId);
+    if (multiSelected.has(groupId)) {{
+      multiSelected.delete(groupId);
+    }} else {{
+      multiSelected.set(groupId, {{ groupId, nodeId: mapNodeId(target), layerId: target.layerId || null }});
+    }}
+    afterMultiSelectionChange();
+    return true;
+  }}
+
+  function afterMultiSelectionChange() {{
+    if (multiSelected.size) {{
+      publishMultiSelection();
+      setCopyStatus(`${{multiSelected.size}} node${{multiSelected.size === 1 ? '' : 's'}} selected → steering`);
+    }} else {{
+      setCopyStatus('Multi-selection cleared');
+    }}
+  }}
+
+  function boxSelectRect() {{
+    if (!boxSelect) return null;
+    const x = Math.min(boxSelect.x0, boxSelect.x1);
+    const y = Math.min(boxSelect.y0, boxSelect.y1);
+    return {{ x, y, w: Math.abs(boxSelect.x1 - boxSelect.x0), h: Math.abs(boxSelect.y1 - boxSelect.y0) }};
+  }}
+
+  function applyBoxSelection() {{
+    const rect = boxSelectRect();
+    if (!rect || (rect.w < 4 && rect.h < 4)) return;
+    let added = 0;
+    const seen = new Set();
+    for (const target of hitTargets) {{
+      if (!isNodeContextTarget(target) || target.type === 'segment') continue;
+      const cx = target.x + target.w / 2;
+      const cy = target.y + target.h / 2;
+      if (cx < rect.x || cx > rect.x + rect.w || cy < rect.y || cy > rect.y + rect.h) continue;
+      const groupId = String(target.groupId);
+      if (seen.has(groupId)) continue;
+      seen.add(groupId);
+      if (!multiSelected.has(groupId)) {{
+        multiSelected.set(groupId, {{ groupId, nodeId: mapNodeId(target), layerId: target.layerId || null }});
+        added += 1;
+      }}
+    }}
+    if (added || multiSelected.size) afterMultiSelectionChange();
   }}
 
   function filteredPaths() {{
@@ -2243,6 +2313,40 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     return best;
   }}
 
+  function drawMultiSelectOverlay() {{
+    if (multiSelected.size) {{
+      const drawn = new Set();
+      ctx.save();
+      ctx.strokeStyle = 'rgba(126, 240, 180, 0.95)';
+      ctx.lineWidth = 2;
+      for (const target of hitTargets) {{
+        if (target.type === 'segment' || !target.groupId) continue;
+        if (!isNodeContextTarget(target)) continue;
+        const groupId = String(target.groupId);
+        if (!multiSelected.has(groupId)) continue;
+        const key = `${{target.sourcePane}}:${{groupId}}:${{Math.round(target.x)}}:${{Math.round(target.y)}}`;
+        if (drawn.has(key)) continue;
+        drawn.add(key);
+        const radius = Math.max(target.w, target.h) / 2 + 3.5;
+        ctx.beginPath();
+        ctx.arc(target.x + target.w / 2, target.y + target.h / 2, radius, 0, Math.PI * 2);
+        ctx.stroke();
+      }}
+      ctx.restore();
+    }}
+    const rect = boxSelectRect();
+    if (rect) {{
+      ctx.save();
+      ctx.fillStyle = 'rgba(126, 240, 180, 0.10)';
+      ctx.strokeStyle = 'rgba(126, 240, 180, 0.85)';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([6, 4]);
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+      ctx.restore();
+    }}
+  }}
+
   function drawAll() {{
     syncSelection();
     const rect = canvas.getBoundingClientRect();
@@ -2254,6 +2358,7 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     drawInfoPane(rect);
     drawPromptHitsBox5(rect);
     drawDiagnostics(rect);
+    drawMultiSelectOverlay();
   }}
 
   function resizeCanvas() {{
@@ -2339,8 +2444,26 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     }}
   }}
 
+  canvas.addEventListener('mousedown', (event) => {{
+    if (event.button !== 0 || !event.shiftKey) return;
+    event.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    boxSelect = {{ x0: x, y0: y, x1: x, y1: y }};
+    tooltip.style.display = 'none';
+    requestAnimationFrame(drawAll);
+  }});
+
   canvas.addEventListener('mousemove', (event) => {{
     const rect = canvas.getBoundingClientRect();
+    if (boxSelect) {{
+      boxSelect.x1 = event.clientX - rect.left;
+      boxSelect.y1 = event.clientY - rect.top;
+      tooltip.style.display = 'none';
+      requestAnimationFrame(drawAll);
+      return;
+    }}
     hoverTarget = findTarget(event.clientX - rect.left, event.clientY - rect.top);
     if (hoverTarget) {{
       tooltip.style.display = 'block';
@@ -2349,6 +2472,18 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     }} else {{
       tooltip.style.display = 'none';
     }}
+    requestAnimationFrame(drawAll);
+  }});
+
+  window.addEventListener('mouseup', (event) => {{
+    if (!boxSelect) return;
+    const rect = canvas.getBoundingClientRect();
+    boxSelect.x1 = event.clientX - rect.left;
+    boxSelect.y1 = event.clientY - rect.top;
+    const box = boxSelectRect();
+    applyBoxSelection();
+    boxSelect = null;
+    suppressNextClick = Boolean(box && (box.w >= 4 || box.h >= 4));
     requestAnimationFrame(drawAll);
   }});
 
@@ -2417,9 +2552,19 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
     }}
   }});
 
-  canvas.addEventListener('click', () => {{
+  canvas.addEventListener('click', (event) => {{
     hideContextMenu();
+    if (suppressNextClick) {{
+      suppressNextClick = false;
+      return;
+    }}
     if (!hoverTarget) return;
+    if (event.ctrlKey || event.metaKey) {{
+      if (toggleMultiSelect(hoverTarget)) {{
+        requestAnimationFrame(drawAll);
+      }}
+      return;
+    }}
     if (hoverTarget.copyMapMarkdown) {{
       copyCurrentMapMarkdown();
       return;
@@ -2440,7 +2585,20 @@ def activation_map_html(payload: dict, height: int = 1920) -> str:
   }});
 
   window.addEventListener('keydown', (event) => {{
-    if (event.key === 'Escape') hideContextMenu();
+    if (event.key !== 'Escape') return;
+    hideContextMenu();
+    if (boxSelect) {{
+      boxSelect = null;
+      requestAnimationFrame(drawAll);
+      return;
+    }}
+    if (multiSelected.size) {{
+      // Clears the local highlight only; steering targets already submitted
+      // stay in the Steer tab so a stray Escape cannot wipe hand-edited text.
+      multiSelected.clear();
+      setCopyStatus('Multi-selection cleared');
+      requestAnimationFrame(drawAll);
+    }}
   }});
 
   window.addEventListener('resize', resizeCanvas);
@@ -2582,13 +2740,13 @@ def _legend_panel_html(payload: dict) -> str:
 """
 
 
-def render_activation_map(payload: dict, key: str = "activation_map_canvas", height: int = 1920) -> dict[str, Any] | None:
+def render_activation_map(payload: dict, key: str = "activation_map_canvas", height: int = 1920, html: str | None = None) -> dict[str, Any] | None:
     import streamlit as st
     import streamlit.components.v1 as components
 
     activation_map_component = components.declare_component("activation_map", path=str(_COMPONENT_DIR))
     selection = activation_map_component(
-        html=activation_map_html(payload, height=height),
+        html=html if html is not None else activation_map_html(payload, height=height),
         height=height,
         default=None,
         key=key,

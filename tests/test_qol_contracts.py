@@ -426,7 +426,7 @@ def test_main_map_data_source_has_batch_navigation_controls_outside_renderer() -
     assert "Next Batch →" in main_source
     assert "Batch {nav['index'] + 1} / {nav['total']}" in main_source
     assert "selected_map_artifact" in main_source
-    assert "build_activation_map_payload(selected_map_artifact" in main_source
+    assert "cached_map_payload_and_html(selected_map_artifact" in main_source
     assert "← Previous Batch" not in renderer_source
     assert "Next Batch →" not in renderer_source
 

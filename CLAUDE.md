@@ -1,0 +1,242 @@
+# Glass Skull Instructions
+
+## Project Shape
+
+Glass Skull is a local-only Streamlit cockpit for running GGUF models through a
+patched llama.cpp server. It captures `/glass-skull/trace` data, visualizes
+activation paths, stores local run artifacts, and sends direct activation
+steering or activation patch payloads back to the same local server.
+
+The app intentionally avoids hosted model APIs. Chat, trace data, model
+metadata, steering, reports, annotations, workspaces, logs, and run artifacts
+are local.
+
+`LLM.txt` is the deeper handoff document. Read it before broad feature work or
+contract changes, but verify claims against source when behavior matters.
+
+## Working Rules
+
+- Inspect `git status --short` before editing. Do not revert, overwrite, or
+  reformat unrelated user changes.
+- Keep edits scoped to the requested module and behavior. Prefer existing local
+  patterns over new abstractions.
+- Use `rg` and `rg --files` for search.
+- Treat `data/` as runtime/local state except for tracked samples and defaults.
+  Do not delete run artifacts, logs, chats, annotations, prompt sets, or model
+  files unless the user explicitly asks.
+- Avoid network-dependent setup unless the task explicitly requires it.
+- Do not casually edit `managed/llama.cpp-glass/`. llama.cpp behavior changes
+  should normally be represented in `patches/llama.cpp-glass/` and applied with
+  `scripts/setup_llama_cpp_glass.py`.
+- User-facing behavior changes should include focused tests or `smoke_check.py`
+  coverage when practical.
+
+## Repository Map
+
+- `main.py`: Streamlit app shell, tab rendering, send lifecycle, settings, and
+  UI orchestration.
+- `glass_skull/llama_client.py`: llama.cpp HTTP client, capability detection,
+  response parsing, reasoning stripping, trace/generation/tokenize calls.
+- `glass_skull/run_artifacts.py`: run artifact normalization, trace rows, CSV
+  derivations, and heatmap data.
+- `glass_skull/activation_map.py`: activation-map payload construction,
+  diagnostics, path ranking, and selected node details.
+- `glass_skull/activation_map_view.py`: HTML/JS renderer for the activation map.
+- `glass_skull/direct_activation_steering.py`: node ID parsing and direct
+  activation steering payload construction.
+- `glass_skull/activation_patch.py`: activation patch recipe validation and
+  backend payload construction.
+- `glass_skull/router_models.py`: local GGUF discovery and llama.cpp router
+  preset generation.
+- `glass_skull/config.py` and `glass_skull/llama_paths.py`: local path defaults,
+  data directories, and managed llama.cpp paths.
+- `scripts/build_router_models.py`: writes `data/generated/router_models.ini`
+  from local GGUF files.
+- `scripts/setup_llama_cpp_glass.py`: clones/checks out pinned llama.cpp,
+  applies patches, and builds `llama-server`.
+- `run_glass_skull.sh`: launcher that creates/uses `.venv`, runs startup
+  checks, optionally starts llama.cpp, then launches Streamlit.
+- `smoke_check.py`: broad Python regression/smoke suite with fake llama.cpp
+  calls.
+- `tests/`: focused pytest coverage for contracts, router models, send
+  lifecycle, map comparer, UI validator, steering, and activation patch logic.
+- `patches/llama.cpp-glass/`: maintained patch series for the managed
+  llama.cpp checkout.
+
+## Common Commands
+
+From the repo root:
+
+```bash
+source .venv/bin/activate
+pip install -r requirements.txt
+python -m pytest tests -q
+python -m compileall main.py glass_skull scripts smoke_check.py
+python smoke_check.py
+bash -n run_glass_skull.sh
+```
+
+Run the Streamlit app without starting llama.cpp:
+
+```bash
+START_LLAMA_CPP=0 ./run_glass_skull.sh
+```
+
+Run the launcher with the managed llama.cpp router:
+
+```bash
+./run_glass_skull.sh
+```
+
+Prepare or rebuild the managed patched llama.cpp checkout only when that is the
+actual task:
+
+```bash
+python scripts/setup_llama_cpp_glass.py
+```
+
+Use narrower pytest commands while iterating, then run the relevant broader
+suite before reporting success.
+
+## Runtime Contracts
+
+Preserve these local server endpoints and request families unless the user asks
+for a contract change:
+
+- `GET /v1/models`
+- `POST /v1/chat/completions`
+- fallback `POST /completion`
+- `POST /tokenize`
+- `GET /glass-skull/info`
+- `POST /glass-skull/trace`
+- `glass_skull.direct_activation_steering`
+- `metadata.glass_skull.direct_activation_steering`
+- `glass_skull.activation_patch`
+- `metadata.glass_skull.activation_patch`
+
+Direct activation steering uses Activation Map node IDs as hook coordinates.
+Preserve the `L<layer>-N<node>` identity mapping to `resid_pre` layer inputs.
+Empty steering target text is a no-op payload. Invalid nonempty targets should
+block generation client-side.
+
+Activation patch recipes are a separate vector-dependent workflow. Do not
+conflate them with direct activation steering.
+
+## Launcher And Models
+
+The default managed server path is:
+
+```text
+managed/llama.cpp-glass/build/bin/llama-server
+```
+
+The launcher defaults to llama.cpp router mode:
+
+- model directory: `/home/dsmason321/models/Best`
+- generated preset: `data/generated/router_models.ini`
+- one loaded model at a time by default
+- support GGUFs such as assistant, mmproj, and eagle files are filtered out of
+  selectable base model presets
+
+Important environment variables:
+
+- `START_LLAMA_CPP`
+- `LLAMA_ROUTER_MODE`
+- `LLAMA_MODELS_DIR`
+- `LLAMA_MODELS_PRESET`
+- `LLAMA_MODELS_MAX`
+- `LLAMA_ROUTER_AUTOGENERATE_PRESET`
+- `LLAMA_MODEL_PATH`
+- `LLAMA_MODEL_ALIAS`
+- `LLAMA_HOST`
+- `LLAMA_PORT`
+- `LLAMA_SERVER_BIN`
+- `LLAMA_LOG_FILE`
+- `LLAMA_EXTRA_ARGS`
+- `LLAMA_N_GPU_LAYERS`
+- `SKIP_PIP_INSTALL`
+- `PIP_INSTALL_MODE`
+- `SKIP_SMOKE_CHECK`
+- `STREAMLIT_SERVER_HEADLESS`
+- `STREAMLIT_SERVER_PORT`
+- `STREAMLIT_SERVER_ADDRESS`
+
+## UI Guidance
+
+The current app shape is local GGUF server first, with tabs from
+`glass_skull/ui_local.py`:
+
+- `Run`
+- `Map`
+- `Steer`
+- `Reports`
+
+Keep the prompt-to-map-to-steer workflow intact. The activation map is the main
+operating surface, and `Steer` should consume selected or tagged map node IDs.
+
+Map interactions to preserve:
+
+- Ctrl/Cmd+click toggles nodes into a multi-selection; Shift+drag box-selects.
+  Both auto-submit by REPLACING the steering target list via
+  `apply_map_multi_selection()` (component message
+  `glass-skull-map-nodes-multi-selected`). Right-click "Send to steering"
+  appends a single node. Escape clears only the map highlight, never steering
+  text.
+- Direct steering supports up to `MAX_DIRECT_ACTIVATION_STEERING_TARGETS` (64)
+  targets; the cap is client-side only.
+- The map defaults to rank layout (per-layer ordering by activation strength);
+  the "Rank layout" toggle restores dimension-indexed positions.
+
+Map performance invariants (do not regress):
+
+- Build map payloads through `cached_map_payload_and_html()` in `main.py`, not
+  `build_activation_map_payload()` directly; the memo plus byte-stable HTML is
+  what keeps map reruns fast.
+- Vector math in `glass_skull/activation_map.py` is numpy-based with a
+  per-build vector cache; do not reintroduce per-element Python loops or
+  `pd.isna` in per-element paths.
+- Map batch history and `behavior_run_history` must not retain full artifacts
+  in session state; history entries are path-backed and lazy-loaded
+  (artifacts can exceed 1 GB of JSON).
+
+When editing Streamlit UI:
+
+- Preserve stable widget keys and session-state invalidation behavior.
+- Do not render artifacts from a stale model as current after model changes.
+- Keep controls dense and operational. Do not introduce marketing-page layout
+  patterns.
+- Prefer existing theme CSS in `glass_skull/ui_theme.py`.
+- Be careful with `main.py`: it is large and stateful, so read the nearby
+  helper functions before moving UI or lifecycle code.
+
+## Testing Guidance
+
+- Contract and lifecycle changes: add or update focused tests under `tests/`.
+- Broad app behavior: run `python smoke_check.py`.
+- Syntax/import sanity: run
+  `python -m compileall main.py glass_skull scripts smoke_check.py`.
+- Launcher changes: run `bash -n run_glass_skull.sh` and relevant launcher
+  tests.
+- Runtime-data-sensitive checks should use a temporary `GLASS_SKULL_DATA_DIR`
+  unless intentionally inspecting real local data.
+- llama.cpp patch contract tests are embedded in
+  `patches/llama.cpp-glass/0001-glass-skull-direct-activation-steering.patch`
+  for the managed llama.cpp checkout. They are not part of the Python smoke
+  suite.
+
+## Data And Persistence
+
+Default runtime data lives under `data/`:
+
+- `data/chats/`
+- `data/experiments/`
+- `data/logs/`
+- `data/prompt_sets/`
+- `data/activation_patch_recipes/`
+- `data/workspaces/`
+- `data/tooltips/`
+- `data/node_annotations/`
+
+Do not remove or rewrite local runtime artifacts as part of normal code changes.
+When tests need writeable data, prefer temp directories through
+`GLASS_SKULL_DATA_DIR`.
