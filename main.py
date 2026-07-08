@@ -217,6 +217,7 @@ def init_state() -> None:
         "map_individual_token_colors": False,
         "map_rank_layout": True,
         "map_compare_hide_common": True,
+        "command_deck_tab": "micro",
         "graft_positive_prompts": "",
         "graft_negative_prompts": "",
         "graft_concept_label": "",
@@ -2769,18 +2770,33 @@ def run_app() -> None:
     ui.title_anchor("command_deck", "Command Deck")
     st.markdown('<div class="gs-command-deck">Command Deck</div>', unsafe_allow_html=True)
     render_command_deck_model_selector()
-    render_run_section(active_backend, summary, local_glass_info, local_steering_supported, include_trace_vectors)
-    render_tokenization_panel(active_backend)
-    try:
-        render_map_section(summary, local_context, local_glass_info)
-    except Exception as exc:
-        st.warning(f"Activation map failed to render: {exc}")
-        log_send_event("map_render_failed", run_id=st.session_state.get("active_run_id"), prompt_count=0, backend_url=st.session_state.get("llama_url"), success=False, exception=str(exc), traceback=traceback.format_exc())
     model_meta = build_model_meta(summary, local_context, active_backend)
-    render_direct_activation_steering_panel(local_glass_info, model_meta, steer_tooltips)
-    render_activation_graft_section(model_meta, local_glass_info)
-    render_reports_section()
-    render_settings_expander(local_context)
+    # Top-level workspace tabs. A keyed segmented control keeps the selection
+    # across reruns (st.tabs snaps back to the first tab on every rerun);
+    # persisted widget keys survive the unrendered tab via keep_ui_settings_alive.
+    deck_tabs = {"micro": "Micro · Node Mapping", "graft": "Activation Graft"}
+    ensure_widget_choice("command_deck_tab", list(deck_tabs), "micro")
+    active_deck_tab = st.segmented_control(
+        "Workspace",
+        list(deck_tabs),
+        format_func=lambda value: deck_tabs.get(value, value),
+        key="command_deck_tab",
+        label_visibility="collapsed",
+    ) or "micro"
+    if active_deck_tab == "graft":
+        render_activation_graft_section(model_meta, local_glass_info)
+        render_settings_expander(local_context)
+    else:
+        render_run_section(active_backend, summary, local_glass_info, local_steering_supported, include_trace_vectors)
+        render_tokenization_panel(active_backend)
+        try:
+            render_map_section(summary, local_context, local_glass_info)
+        except Exception as exc:
+            st.warning(f"Activation map failed to render: {exc}")
+            log_send_event("map_render_failed", run_id=st.session_state.get("active_run_id"), prompt_count=0, backend_url=st.session_state.get("llama_url"), success=False, exception=str(exc), traceback=traceback.format_exc())
+        render_direct_activation_steering_panel(local_glass_info, model_meta, steer_tooltips)
+        render_reports_section()
+        render_settings_expander(local_context)
     save_ui_settings_if_changed(st.session_state)
 
 

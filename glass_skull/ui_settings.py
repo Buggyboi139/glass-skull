@@ -44,7 +44,8 @@ PERSISTED_UI_KEYS = [
     "trace_prompt",
     # experiment retention
     "experiments_max_gb",
-    # activation graft
+    # workspace tab + activation graft
+    "command_deck_tab",
     "graft_positive_prompts",
     "graft_negative_prompts",
     "graft_concept_label",

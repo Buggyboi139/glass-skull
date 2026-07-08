@@ -883,7 +883,14 @@ def _assert_interactive_app_controls() -> None:
     original_annotation_bytes = annotation_path.read_bytes() if annotation_path.exists() else None
 
     app = run_clean(AppTest.from_file("main.py", default_timeout=15))
-    assert [control.label for control in app.segmented_control] == ["Mode"]
+    assert [control.label for control in app.segmented_control] == ["Workspace", "Mode"]
+    assert app.session_state["command_deck_tab"] == "micro"
+    get_widget(app.segmented_control, "Workspace").set_value("graft")
+    run_clean(app)
+    assert any(area.label == "Positive prompts (one per line)" for area in app.text_area)
+    assert not any(area.label == "Prompts, one per line" for area in app.text_area)
+    get_widget(app.segmented_control, "Workspace").set_value("micro")
+    run_clean(app)
     get_widget(app.segmented_control, "Mode").set_value("Batch run")
     run_clean(app)
     assert app.session_state["active_run_mode"] == "Batch run"
