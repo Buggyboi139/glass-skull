@@ -404,6 +404,24 @@ def test_map_multi_select_dedupes_truncates_and_ignores_replayed_event() -> None
     assert st.session_state.direct_steering_targets == "L5-N5"
 
 
+def test_graft_concept_model_mismatch_is_caught_client_side() -> None:
+    namespace = {"active_model_label": lambda: "model-B", "Any": Any}
+    funcs = load_main_functions({"_graft_concept_model_error"}, namespace)
+    check = funcs["_graft_concept_model_error"]
+
+    concept = {"name": "sarcasm", "model": "model-A", "summary_stats": {"hidden_size": 2816}}
+    error = check(concept, 2048)
+    assert "model-A" in error and "model-B" in error
+
+    same_label_wrong_width = {"name": "s", "model": "model-B", "summary_stats": {"hidden_size": 2816}}
+    assert "hidden size 2816" in check(same_label_wrong_width, 2048)
+
+    matching = {"name": "s", "model": "model-B", "summary_stats": {"hidden_size": 2048}}
+    assert check(matching, 2048) == ""
+    unknown_meta = {"name": "s", "model": "", "summary_stats": {}}
+    assert check(unknown_meta, 0) == ""
+
+
 def test_steering_payload_supports_more_than_ten_targets() -> None:
     from glass_skull.direct_activation_steering import build_direct_activation_steering_payload
 

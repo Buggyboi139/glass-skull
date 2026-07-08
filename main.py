@@ -2482,7 +2482,27 @@ def _graft_layer_count(model_meta: dict | None, local_glass_info: dict | None) -
     return 32
 
 
-def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: float) -> None:
+def _graft_concept_model_error(concept: dict, active_hidden_size: int) -> str:
+    """Concept vectors are model-specific: dimension indices from one model are
+    meaningless (or out of range) on another. Catch this client-side instead of
+    letting the server 400."""
+    concept_model = str(concept.get("model") or "").strip()
+    active_model = str(active_model_label() or "").strip()
+    if concept_model and active_model and concept_model != active_model:
+        return (
+            f"Concept '{concept.get('name')}' was built on model '{concept_model}' but "
+            f"'{active_model}' is active. Switch back to '{concept_model}' or rebuild the concept."
+        )
+    concept_hidden = int((concept.get("summary_stats") or {}).get("hidden_size") or 0)
+    if concept_hidden and active_hidden_size and concept_hidden != active_hidden_size:
+        return (
+            f"Concept '{concept.get('name')}' has hidden size {concept_hidden} but the active "
+            f"model has {active_hidden_size}. Rebuild the concept on the active model."
+        )
+    return ""
+
+
+def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: float, active_hidden_size: int = 0) -> None:
     prompts = [line.strip() for line in str(st.session_state.get("graft_target_prompts") or "").splitlines() if line.strip()]
     if not prompts:
         st.session_state.graft_status = "Enter at least one target prompt."
@@ -2494,6 +2514,10 @@ def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: f
         concept = load_concept(concept_id)
     except Exception as exc:
         st.session_state.graft_status = f"Could not load concept: {exc}"
+        return
+    mismatch = _graft_concept_model_error(concept, active_hidden_size)
+    if mismatch:
+        st.session_state.graft_status = mismatch
         return
     with st.status("Grafting...", expanded=True) as status:
         try:
@@ -2596,7 +2620,11 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         return
     run_cols = st.columns([2, 1.4, 1.4, 1])
     concept_ids = [item["id"] for item in concepts]
-    concept_labels = {item["id"]: f"{item['name']} ({item['created_at'][:10]})" for item in concepts}
+    concept_labels = {
+        item["id"]: f"{item['name']} ({item.get('model') or 'unknown model'}, {item['created_at'][:10]})"
+        for item in concepts
+    }
+    active_hidden_size = int((model_meta or {}).get("hiddenSize") or 0)
     with run_cols[0]:
         ensure_widget_choice("graft_selected_concept", concept_ids, st.session_state.get("graft_last_concept_id") or concept_ids[0])
         selected_concept = st.selectbox("Concept", concept_ids, format_func=lambda value: concept_labels.get(value, value), key="graft_selected_concept")
@@ -2612,7 +2640,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         run_clicked = st.button("Run", width="stretch", type="primary", key="graft_run")
     if run_clicked:
         st.session_state.graft_strength_mult = 1.0
-        _run_graft_steering(selected_concept, mode, scope, 1.0)
+        _run_graft_steering(selected_concept, mode, scope, 1.0, active_hidden_size=active_hidden_size)
 
     run = st.session_state.get("graft_last_run")
     if not isinstance(run, dict):
@@ -2670,7 +2698,10 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
             if st.button(label, key=f"graft_tweak_{label}", width="stretch"):
                 new_mode, new_scope, new_mult = adjust(run["steering_mode"], run["token_scope"], float(run["strength_multiplier"]))
                 st.session_state.graft_strength_mult = new_mult
-                _run_graft_steering(run["concept_id"] or st.session_state.get("graft_last_concept_id", ""), new_mode, new_scope, new_mult)
+                _run_graft_steering(
+                    run["concept_id"] or st.session_state.get("graft_last_concept_id", ""),
+                    new_mode, new_scope, new_mult, active_hidden_size=active_hidden_size,
+                )
                 st.rerun()
 
 
