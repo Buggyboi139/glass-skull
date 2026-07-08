@@ -56,6 +56,23 @@ def toggle_pinned_run(dir_name: str) -> bool:
     return pinned
 
 
+def prune_experiments_keep_latest(pinned: set[str] | None = None) -> list[str]:
+    """Dump every previous run directory except the newest and any pinned
+    runs. Called after each new run so stale data never accumulates unless
+    deliberately kept."""
+    if pinned is None:
+        pinned = load_pinned_runs()
+    EXPERIMENT_DIR.mkdir(parents=True, exist_ok=True)
+    runs = sorted(path for path in EXPERIMENT_DIR.iterdir() if path.is_dir())
+    deleted: list[str] = []
+    for path in runs[:-1]:  # everything but the newest
+        if path.name in pinned:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        deleted.append(path.name)
+    return deleted
+
+
 def prune_experiments(max_total_bytes: int, keep_min: int = 3, pinned: set[str] | None = None) -> list[str]:
     """Delete the oldest experiment run directories until the total size fits
     under max_total_bytes. The keep_min newest runs and any pinned runs are

@@ -37,8 +37,9 @@ from glass_skull.activation_graft import (
     load_concept,
     parse_prompt_pairs,
     run_steering,
+    toggle_pinned_concept,
 )
-from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_pinned_runs, load_run_artifact, prune_experiments, save_activation_patch_recipe, toggle_pinned_run, write_json, write_run_artifact
+from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_pinned_runs, load_run_artifact, prune_experiments, prune_experiments_keep_latest, save_activation_patch_recipe, toggle_pinned_run, write_json, write_run_artifact
 from glass_skull.fuzzing import run_fuzz_experiment
 from glass_skull.llama_client import (
     activation_patch_diagnostic,
@@ -1054,17 +1055,25 @@ def store_behavior_artifact(artifact: dict) -> pd.DataFrame:
 
 
 def prune_old_experiments() -> None:
-    """Enforce the experiments disk cap by dropping the oldest run dirs."""
+    """Each new run dumps all previous unpinned runs (pin with the map's
+    Keep button to preserve one), then the disk cap guards whatever remains."""
+    deleted = prune_experiments_keep_latest()
     try:
         max_gb = float(st.session_state.get("experiments_max_gb", 20.0) or 0.0)
     except (TypeError, ValueError):
         max_gb = 20.0
-    if max_gb <= 0:
-        return
-    deleted = prune_experiments(int(max_gb * 1024**3))
+    if max_gb > 0:
+        deleted += prune_experiments(int(max_gb * 1024**3), keep_min=1)
     if deleted:
+        history = st.session_state.get("map_batch_history") or []
+        st.session_state.map_batch_history = [
+            entry for entry in history
+            if (isinstance(entry.get("artifact"), dict) and entry.get("artifact"))
+            or (entry.get("artifact_path") and Path(str(entry["artifact_path"])).exists())
+        ]
+        st.session_state.map_batch_index = len(st.session_state.map_batch_history) - 1
         st.session_state.map_annotation_status = (
-            f"Experiments cap {max_gb:g} GB: removed {len(deleted)} oldest run{'s' if len(deleted) != 1 else ''}."
+            f"Dumped {len(deleted)} previous run{'s' if len(deleted) != 1 else ''} (unpinned)."
         )
         log_send_event(
             "experiments_pruned",
@@ -2557,8 +2566,8 @@ def render_micro_help() -> None:
             "to those dimensions, Away subtracts it. **Size strength against the activation values shown on the "
             "map** — values far below them do nothing. Token scope picks which tokens get steered.\n"
             "4. **Run again** — the next run applies your steering; compare the output and map, then adjust.\n\n"
-            "Housekeeping: runs auto-prune past the disk cap (Settings). Pin a run with **📌 Keep** in the map's "
-            "batch navigation to protect it. Node tags are permanent and survive pruning."
+            "Housekeeping: **each new run dumps all previous runs** unless pinned — use **📌 Keep** in the map's "
+            "batch navigation to preserve one. Node tags are permanent and survive pruning."
         )
 
 
@@ -2575,13 +2584,15 @@ def render_graft_help() -> None:
             "2. **Target prompts** — the *new, unrelated* prompts you want the concept applied to, one per line. "
             "These are not steered yet — the run generates both a plain baseline and a steered response for each.\n"
             "3. **Run steering** — pick a concept (it must match the active model), a mode "
-            "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), and scope "
-            "(Generation only steers just the reply). Run.\n"
+            "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), scope "
+            "(Generation only steers just the reply), and strength (x0.4 - x1.0 is the usual coherent window). "
+            "If the first steered output breaks down, **auto-tune** steps the strength down for you. Run.\n"
             "4. **Results** — baseline vs steered side by side, with a change score and degradation flags.\n"
             "5. **Map** — which prompts moved most.\n"
             "6. **Tweaks** — Stronger / Weaker / Invert / scope buttons rerun instantly. If output turns to "
             "symbol soup, go Weaker; if nothing changed, go Stronger.\n\n"
-            "Concepts are saved per model under a label and reusable across sessions."
+            "Building a new concept dumps previous unpinned ones (**📌 Keep** protects a concept); each steering run "
+            "replaces the previous run record. Concepts are saved per model and reusable across sessions."
         )
 
 
@@ -2662,38 +2673,64 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     if not concepts:
         ui.empty_state("No concepts yet", "Build a concept above to enable steering.")
         return
-    run_cols = st.columns([2, 1.4, 1.4, 1])
+    run_cols = st.columns([2, 0.7, 1.4, 1.4, 1])
     concept_ids = [item["id"] for item in concepts]
     concept_labels = {
-        item["id"]: f"{item['name']} ({item.get('model') or 'unknown model'}, {item['created_at'][:10]})"
+        item["id"]: ("📌 " if item.get("pinned") else "") + f"{item['name']} ({item.get('model') or 'unknown model'}, {item['created_at'][:10]})"
         for item in concepts
     }
+    pinned_lookup = {item["id"]: bool(item.get("pinned")) for item in concepts}
     active_hidden_size = int((model_meta or {}).get("hiddenSize") or 0)
     with run_cols[0]:
         ensure_widget_choice("graft_selected_concept", concept_ids, st.session_state.get("graft_last_concept_id") or concept_ids[0])
         selected_concept = st.selectbox("Concept", concept_ids, format_func=lambda value: concept_labels.get(value, value), key="graft_selected_concept")
     with run_cols[1]:
+        is_pinned = pinned_lookup.get(selected_concept, False)
+        if st.button("Unpin" if is_pinned else "📌 Keep", width="stretch", key="graft_pin_concept",
+                     help="Pinned concepts survive new builds. Unpinned concepts are dumped each time you build a new one."):
+            toggle_pinned_concept(selected_concept)
+            st.rerun()
+    with run_cols[2]:
         mode_ids = list(MODE_LABELS)
         ensure_widget_choice("graft_mode", mode_ids, "difference")
         mode = st.selectbox("Steering", mode_ids, format_func=lambda value: MODE_LABELS.get(value, value), key="graft_mode")
-    with run_cols[2]:
+    with run_cols[3]:
         scope_ids = list(SCOPE_LABELS)
         ensure_widget_choice("graft_scope", scope_ids, "generated")
         scope = st.selectbox("Scope", scope_ids, format_func=lambda value: SCOPE_LABELS.get(value, value), key="graft_scope")
-    with run_cols[3]:
+    with run_cols[4]:
         run_clicked = st.button("Run", width="stretch", type="primary", key="graft_run")
+    pending_strength = st.session_state.pop("graft_strength_mult_pending", None)
+    if pending_strength is not None:
+        st.session_state.graft_strength_mult = float(pending_strength)
+    strength_mult = st.slider(
+        "Strength",
+        min_value=0.1,
+        max_value=3.0,
+        step=0.05,
+        key="graft_strength_mult",
+        help="Multiplier on the calibrated concept strength. x0.4 - x1.0 is usually the coherent window "
+             "(varies by model and concept); below it nothing changes, above it output degrades. "
+             "Auto-tune steps down automatically if the first steered output breaks.",
+    )
+    st.caption("Ideal range: x0.4 - x1.0. Too weak = identical output, too strong = symbol soup. Auto-tune catches the latter.")
     if run_clicked:
-        st.session_state.graft_strength_mult = 1.0
-        _run_graft_steering(selected_concept, mode, scope, 1.0, active_hidden_size=active_hidden_size)
+        _run_graft_steering(selected_concept, mode, scope, float(strength_mult), active_hidden_size=active_hidden_size)
+        latest = st.session_state.get("graft_last_run")
+        if isinstance(latest, dict) and latest.get("auto_tuned"):
+            st.session_state.graft_strength_mult_pending = float(latest["strength_multiplier"])
 
     run = st.session_state.get("graft_last_run")
     if not isinstance(run, dict):
         return
 
     st.subheader("4 · Results")
+    strength_note = f"strength x{run['strength_multiplier']:.2f}"
+    if run.get("auto_tuned"):
+        strength_note += f" (auto-tuned down from x{run.get('requested_multiplier', 1.0):.2f} after the first output degraded)"
     st.caption(
         f"concept: {run['concept_label']} | mode: {MODE_LABELS.get(run['steering_mode'], run['steering_mode'])} | "
-        f"scope: {SCOPE_LABELS.get(run['token_scope'], run['token_scope'])} | strength x{run['strength_multiplier']:.2f} | "
+        f"scope: {SCOPE_LABELS.get(run['token_scope'], run['token_scope'])} | {strength_note} | "
         f"targets: {run['target_count']} | vector coverage: {run['norm_coverage']:.0%}"
     )
     for result in run["results"]:
@@ -2730,8 +2767,8 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     st.subheader("6 · Tweaks")
     tweak_cols = st.columns(6)
     tweaks = [
-        ("Stronger", lambda m, s, x: (m, s, x * 1.5)),
-        ("Weaker", lambda m, s, x: (m, s, x / 1.5)),
+        ("Stronger", lambda m, s, x: (m, s, x * 1.25)),
+        ("Weaker", lambda m, s, x: (m, s, x / 1.25)),
         ("Invert", lambda m, s, x: ("inverse" if m != "inverse" else "difference", s, x)),
         ("Generation only", lambda m, s, x: (m, "generated", x)),
         ("Prompt + generation", lambda m, s, x: (m, "all", x)),
@@ -2741,10 +2778,15 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         with col:
             if st.button(label, key=f"graft_tweak_{label}", width="stretch"):
                 new_mode, new_scope, new_mult = adjust(run["steering_mode"], run["token_scope"], float(run["strength_multiplier"]))
-                st.session_state.graft_strength_mult = new_mult
+                new_mult = max(0.1, min(3.0, new_mult))
                 _run_graft_steering(
                     run["concept_id"] or st.session_state.get("graft_last_concept_id", ""),
                     new_mode, new_scope, new_mult, active_hidden_size=active_hidden_size,
+                )
+                latest = st.session_state.get("graft_last_run")
+                # sync the strength slider (widget-owned key: set via pending)
+                st.session_state.graft_strength_mult_pending = float(
+                    (latest or {}).get("strength_multiplier", new_mult) if isinstance(latest, dict) else new_mult
                 )
                 st.rerun()
 

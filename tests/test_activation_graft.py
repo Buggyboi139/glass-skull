@@ -9,6 +9,7 @@ import glass_skull.activation_graft as graft
 def _tmp_graft_dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(graft, "CONCEPT_DIR", tmp_path / "concepts")
     monkeypatch.setattr(graft, "RUN_DIR", tmp_path / "runs")
+    monkeypatch.setattr(graft, "GRAFT_PINS_PATH", tmp_path / "pins.json")
 
 
 def _fake_trace_factory():
@@ -100,6 +101,61 @@ def test_run_steering_produces_baseline_steered_and_diff_summary() -> None:
     assert 0 < result["change_score"] < 1
     assert run["steering_mode"] == "difference"
     assert (graft.RUN_DIR / f"{run['id']}.json").exists()
+
+
+def test_run_steering_auto_tunes_down_when_first_output_degrades() -> None:
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [10.0, 0.0]}}
+    coherent_below = graft.TARGET_APPLY_NORM * 0.7  # deltas under this behave
+
+    def fake_chat(base_url, prompt, direct_activation_steering=None, **kwargs):
+        if direct_activation_steering is None:
+            return "a calm normal baseline answer about things"
+        peak = max(abs(t["delta"]) for t in direct_activation_steering["targets"])
+        if peak > coherent_below:
+            return '*"*"*"*"*"*"*"*"*"*"*"*"*"'  # symbol soup
+        return "a calm answer about things, but sarcastic now"
+
+    run = graft.run_steering("http://local", concept, ["p1", "p2"], "difference", chat_fn=fake_chat)
+    assert run["auto_tuned"] is True
+    assert run["requested_multiplier"] == 1.0
+    assert run["strength_multiplier"] == pytest.approx(graft.AUTO_TUNE_FACTOR)
+    for result in run["results"]:
+        assert result["degradation"] == []
+        assert "sarcastic" in result["steered"]
+
+
+def test_run_steering_does_not_tune_when_output_is_coherent() -> None:
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+
+    def fake_chat(base_url, prompt, direct_activation_steering=None, **kwargs):
+        return "steered but coherent answer" if direct_activation_steering else "baseline answer text here"
+
+    run = graft.run_steering("http://local", concept, ["p1"], "difference", chat_fn=fake_chat)
+    assert run["auto_tuned"] is False
+    assert run["strength_multiplier"] == 1.0
+
+
+def test_new_build_dumps_previous_unpinned_concepts() -> None:
+    pairs = graft.parse_prompt_pairs("a POS", "a")
+    kwargs = dict(layer_count=30, trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "r")
+    first = graft.build_concept("http://local", "one", pairs, **kwargs)
+    graft.toggle_pinned_concept(first["id"])
+    second = graft.build_concept("http://local", "two", pairs, **kwargs)
+    third = graft.build_concept("http://local", "three", pairs, **kwargs)
+    ids = {item["id"] for item in graft.list_concepts()}
+    assert first["id"] in ids      # pinned survives
+    assert second["id"] not in ids  # unpinned dumped by the next build
+    assert third["id"] in ids       # newest kept
+    assert graft.list_concepts()[-1]["pinned"] is True or any(item["pinned"] for item in graft.list_concepts())
+
+
+def test_new_steering_run_dumps_previous_run_records() -> None:
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+    fake_chat = lambda *a, **k: "same text output" if k.get("direct_activation_steering") else "base text output"
+    first = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
+    second = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
+    remaining = {path.stem for path in graft.RUN_DIR.glob("*.json")}
+    assert remaining == {second["id"]} or remaining == {first["id"], second["id"]} and first["id"] == second["id"]
 
 
 def test_degradation_flags_catch_repetition_and_empty() -> None:

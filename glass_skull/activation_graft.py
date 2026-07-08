@@ -50,6 +50,17 @@ SCOPE_LABELS = {
     "all": "Prompt + generation",
 }
 
+# The coherent-steering window varies by model (26B tolerated the full apply
+# norm; a 31B broke down at it). The run probes the first prompt and steps the
+# multiplier down until output stops degrading, so presets self-calibrate.
+AUTO_TUNE_FACTOR = 0.6
+AUTO_TUNE_MAX_STEPS = 3
+
+
+def _looks_degraded(baseline: str, steered: str) -> bool:
+    summary = _diff_summary(baseline, steered)
+    return bool(summary["degradation"]) or summary["change_score"] > 0.9
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -163,7 +174,56 @@ def build_concept(
         },
     }
     save_concept(concept)
+    # new build dumps previous unpinned concepts so stale ones cannot be
+    # picked by accident (pin a concept to keep it across builds)
+    prune_concepts({concept["id"]})
     return concept
+
+
+GRAFT_PINS_PATH = GRAFT_DIR / "pins.json"
+
+
+def load_pinned_concepts() -> set[str]:
+    try:
+        payload = json.loads(GRAFT_PINS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    return {str(item) for item in payload} if isinstance(payload, list) else set()
+
+
+def toggle_pinned_concept(concept_id: str) -> bool:
+    pins = load_pinned_concepts()
+    pinned = str(concept_id) not in pins
+    if pinned:
+        pins.add(str(concept_id))
+    else:
+        pins.discard(str(concept_id))
+    GRAFT_PINS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    GRAFT_PINS_PATH.write_text(json.dumps(sorted(pins)), encoding="utf-8")
+    return pinned
+
+
+def prune_concepts(keep_ids: set[str]) -> list[str]:
+    """Dump previous concepts except pinned ones and keep_ids (the newest)."""
+    CONCEPT_DIR.mkdir(parents=True, exist_ok=True)
+    keep = set(keep_ids) | load_pinned_concepts()
+    deleted = []
+    for path in CONCEPT_DIR.glob("*.json"):
+        if path.stem not in keep:
+            path.unlink(missing_ok=True)
+            deleted.append(path.stem)
+    return deleted
+
+
+def prune_runs(keep_ids: set[str]) -> list[str]:
+    """Dump previous steering-run records except keep_ids (the newest)."""
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    deleted = []
+    for path in RUN_DIR.glob("*.json"):
+        if path.stem not in set(keep_ids):
+            path.unlink(missing_ok=True)
+            deleted.append(path.stem)
+    return deleted
 
 
 def save_concept(concept: dict[str, Any]) -> Path:
@@ -176,18 +236,21 @@ def save_concept(concept: dict[str, Any]) -> Path:
 def list_concepts() -> list[dict[str, Any]]:
     """Newest first; vectors stay on disk until needed."""
     CONCEPT_DIR.mkdir(parents=True, exist_ok=True)
+    pins = load_pinned_concepts()
     summaries = []
     for path in sorted(CONCEPT_DIR.glob("*.json"), reverse=True):
         try:
             concept = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        concept_id = concept.get("id") or path.stem
         summaries.append({
-            "id": concept.get("id") or path.stem,
+            "id": concept_id,
             "name": concept.get("name", path.stem),
             "model": concept.get("model", ""),
             "created_at": concept.get("created_at", ""),
             "summary_stats": concept.get("summary_stats", {}),
+            "pinned": concept_id in pins,
             "path": str(path),
         })
     return summaries
@@ -292,7 +355,9 @@ def run_steering(
     chat_fn: Callable[..., str] = chat_completion,
 ) -> dict[str, Any]:
     note = progress or (lambda message: None)
-    plan = steering_payload_from_concept(concept, mode, token_scope=token_scope, strength_multiplier=strength_multiplier)
+    requested_multiplier = float(strength_multiplier)
+    effective_multiplier = requested_multiplier
+    plan = steering_payload_from_concept(concept, mode, token_scope=token_scope, strength_multiplier=effective_multiplier)
 
     results = []
     for index, prompt in enumerate(prompts):
@@ -303,6 +368,19 @@ def run_steering(
             base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias,
             direct_activation_steering=plan["payload"], direct_activation_steering_supported=True,
         )
+        if index == 0:
+            # probe: if the first steered output broke down, step the strength
+            # into the coherent window instead of returning gibberish
+            for _attempt in range(AUTO_TUNE_MAX_STEPS):
+                if not _looks_degraded(baseline, steered):
+                    break
+                effective_multiplier *= AUTO_TUNE_FACTOR
+                note(f"Output degraded; auto-tuning strength down to x{effective_multiplier:.2f}...")
+                plan = steering_payload_from_concept(concept, mode, token_scope=token_scope, strength_multiplier=effective_multiplier)
+                steered = chat_fn(
+                    base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias,
+                    direct_activation_steering=plan["payload"], direct_activation_steering_supported=True,
+                )
         results.append({
             "prompt": prompt,
             "baseline": baseline,
@@ -317,11 +395,14 @@ def run_steering(
         "concept_label": concept.get("name", ""),
         "steering_mode": mode,
         "token_scope": token_scope,
-        "strength_multiplier": float(strength_multiplier),
+        "strength_multiplier": effective_multiplier,
+        "requested_multiplier": requested_multiplier,
+        "auto_tuned": effective_multiplier != requested_multiplier,
         "target_count": plan["target_count"],
         "norm_coverage": plan["norm_coverage"],
         "results": results,
     }
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     (RUN_DIR / f"{run['id']}.json").write_text(json.dumps(run), encoding="utf-8")
+    prune_runs({run["id"]})
     return run

@@ -52,6 +52,7 @@ PERSISTED_UI_KEYS = [
     "graft_target_prompts",
     "graft_mode",
     "graft_scope",
+    "graft_strength_mult",
 ]
 
 

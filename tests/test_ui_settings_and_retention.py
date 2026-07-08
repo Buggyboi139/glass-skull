@@ -79,3 +79,19 @@ def test_prune_experiments_deletes_oldest_until_under_cap(tmp_path, monkeypatch)
     assert prune_experiments(0) == []
     # already under cap deletes nothing
     assert prune_experiments(10**9) == []
+
+
+def test_prune_keep_latest_dumps_all_but_newest_and_pinned(tmp_path, monkeypatch) -> None:
+    import glass_skull.experiment_store as store
+
+    exp_dir = tmp_path / "experiments"
+    monkeypatch.setattr(store, "EXPERIMENT_DIR", exp_dir)
+    for index in range(4):
+        run = exp_dir / f"2026070{index}_000000_run{index}"
+        run.mkdir(parents=True)
+        (run / "artifact.json").write_text("{}", encoding="utf-8")
+
+    deleted = store.prune_experiments_keep_latest(pinned={"20260701_000000_run1"})
+    remaining = sorted(path.name for path in exp_dir.iterdir())
+    assert deleted == ["20260700_000000_run0", "20260702_000000_run2"]
+    assert remaining == ["20260701_000000_run1", "20260703_000000_run3"]
