@@ -193,7 +193,8 @@ Live-verified patch behavior (tested against the managed server with gemma-4 26B
 - Hit metadata (`hook.events`, `total_hit_count`) appears only in the legacy `/completion` response under `generation_settings.glass_skull.direct_activation_steering.hook`. The OpenAI-compatible `/v1/chat/completions` response does not carry it. The Python client ignores hits either way.
 - The final predicted token is sampled from the previous forward pass and never runs through the model, so generated-scope steering records `n_predict - 1` hit events.
 - Only these architecture graphs carry the hook: gemma4, llama, openai-moe, qwen3, qwen35, qwen35moe, qwen3moe. Other architectures accept the request and log "enabled" but steering silently has no effect.
-- There is no backend cap on target count; graph-node headroom is per layer (6 per layer budgeted, ~4 used), and per-target cost is only a bias-buffer write plus hit-log entries.
+- There is no backend cap on target count; graph-node headroom is per layer (6 per layer budgeted), and per-target cost is only a bias-buffer write plus hit-log entries.
+- Steering-only layers use a per-layer [n_embd] bias-vector graph input plus one [n_tokens] token gate shared across all steered layers; activation patches keep dense per-layer [n_embd, n_tokens] multiplier+bias inputs. This matters: graph inputs count against ggml's GGML_SCHED_MAX_SPLIT_INPUTS (raised from 30 to 256 in the patch), and the old dense-per-layer steering inputs overflowed it when targets spanned ~10+ layers, aborting the server (the "crashes at 8-10+ nodes" failure). Live-verified fixed with 49 targets across 24 layers on a GPU-offloaded server.
 
 The patch also retains legacy control-vector steering support under `glass_skull.steering`, but the app UI is centered on direct activation steering.
 

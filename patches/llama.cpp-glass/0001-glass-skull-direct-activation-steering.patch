@@ -1,3 +1,19 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 87615921c..2f961576f 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -754,7 +754,10 @@ static bool ggml_is_view_op(enum ggml_op op) {
+ #endif
+ 
+ #ifndef GGML_SCHED_MAX_SPLIT_INPUTS
+-#define GGML_SCHED_MAX_SPLIT_INPUTS 30
++// glass-skull: raised from 30. Direct activation steering adds a graph input
++// per steered layer, and steering many layers at once overflowed the split
++// input array, aborting the server mid-request.
++#define GGML_SCHED_MAX_SPLIT_INPUTS 256
+ #endif
+ 
+ #ifndef GGML_SCHED_MAX_COPIES
 diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
 index 3e0fe66af..6bf24873b 100644
 --- a/src/llama-adapter.cpp
@@ -324,7 +340,7 @@ index 348bbae95..76ada18e7 100644
  
  //
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 68c9e606c..28eef11bc 100644
+index 68c9e606c..d486881a7 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -12,6 +12,7 @@
@@ -335,7 +351,7 @@ index 68c9e606c..28eef11bc 100644
  #include <cassert>
  #include <cmath>
  #include <cstring>
-@@ -883,6 +884,146 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
+@@ -883,6 +884,212 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
      return true;
  }
  
@@ -343,17 +359,83 @@ index 68c9e606c..28eef11bc 100644
 +        llama_activation_delta_runtime * state,
 +        int32_t layer,
 +        int64_t n_embd,
-+        int64_t n_tokens) :
++        int64_t n_tokens,
++        bool dense) :
 +    state(state),
 +    layer(layer),
 +    n_embd(n_embd),
 +    n_tokens(n_tokens),
-+    version(state ? state->version : 0) {
-+    multiplier_values.resize((size_t) n_embd * (size_t) n_tokens, 1.0f);
-+    bias_values.resize((size_t) n_embd * (size_t) n_tokens, 0.0f);
++    version(state ? state->version : 0),
++    dense(dense) {
++    if (dense) {
++        multiplier_values.resize((size_t) n_embd * (size_t) n_tokens, 1.0f);
++        bias_values.resize((size_t) n_embd * (size_t) n_tokens, 0.0f);
++    } else {
++        bias_vec_values.resize((size_t) n_embd, 0.0f);
++        gate_values.resize((size_t) n_tokens, 0.0f);
++    }
 +}
 +
 +void llm_graph_input_activation_delta::set_input(const llama_ubatch * ubatch) {
++    if (!dense) {
++        std::fill(bias_vec_values.begin(), bias_vec_values.end(), 0.0f);
++        std::fill(gate_values.begin(), gate_values.end(), 0.0f);
++
++        if (state && state->enabled && ubatch) {
++            for (int64_t i = 0; i < n_tokens && i < ubatch->n_tokens; ++i) {
++                const int32_t token_index = ubatch->pos ? ubatch->pos[i] : (int32_t) i;
++                const bool is_prompt = token_index < state->prompt_tokens;
++                const bool applies =
++                    state->token_scope == LLAMA_ACTIVATION_DELTA_SCOPE_ALL ||
++                    (state->token_scope == LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT && is_prompt) ||
++                    (state->token_scope == LLAMA_ACTIVATION_DELTA_SCOPE_GENERATED && !is_prompt);
++                if (applies) {
++                    gate_values[(size_t) i] = 1.0f;
++                }
++            }
++
++            for (const auto & target : state->targets) {
++                if (target.layer != layer) {
++                    continue;
++                }
++
++                const int32_t node_start = std::max<int32_t>(0, target.node_start);
++                const int32_t node_end = std::min<int32_t>((int32_t) n_embd - 1, target.node_end);
++                if (node_start > node_end) {
++                    continue;
++                }
++
++                for (int32_t node = node_start; node <= node_end; ++node) {
++                    bias_vec_values[(size_t) node] += target.delta;
++                }
++
++                for (int64_t i = 0; i < n_tokens && i < ubatch->n_tokens; ++i) {
++                    if (gate_values[(size_t) i] == 0.0f) {
++                        continue;
++                    }
++                    const int32_t token_index = ubatch->pos ? ubatch->pos[i] : (int32_t) i;
++                    const bool is_prompt = token_index < state->prompt_tokens;
++                    state->hits.push_back({
++                        state->task_id,
++                        layer,
++                        node_start,
++                        node_end,
++                        token_index,
++                        is_prompt ? LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT : LLAMA_ACTIVATION_DELTA_SCOPE_GENERATED,
++                        target.delta,
++                        node_end - node_start + 1,
++                    });
++                }
++            }
++        }
++
++        ggml_backend_tensor_set(bias_vec, bias_vec_values.data(), 0, bias_vec_values.size()*sizeof(float));
++        if (owns_gate) {
++            ggml_backend_tensor_set(gate, gate_values.data(), 0, gate_values.size()*sizeof(float));
++        }
++        return;
++    }
++
 +    std::fill(multiplier_values.begin(), multiplier_values.end(), 1.0f);
 +    std::fill(bias_values.begin(), bias_values.end(), 0.0f);
 +
@@ -482,7 +564,7 @@ index 68c9e606c..28eef11bc 100644
  //
  // llm_graph_result
  //
-@@ -1059,6 +1200,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1059,6 +1266,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      sched            (params.sched),
      backend_cpu      (params.backend_cpu),
      cvec             (params.cvec),
@@ -491,7 +573,7 @@ index 68c9e606c..28eef11bc 100644
      loras            (params.loras),
      mctx             (params.mctx),
      cross            (params.cross),
-@@ -1082,6 +1225,30 @@ ggml_tensor * llm_graph_context::build_cvec(
+@@ -1082,6 +1291,61 @@ ggml_tensor * llm_graph_context::build_cvec(
      return cvec->apply_to(ctx0, cur, il);
  }
  
@@ -502,7 +584,38 @@ index 68c9e606c..28eef11bc 100644
 +        return cur;
 +    }
 +
-+    auto inp = std::make_unique<llm_graph_input_activation_delta>(activation_delta, il, cur->ne[0], cur->ne[1]);
++    const bool dense = activation_delta->layer_has_patch(il);
++    auto inp = std::make_unique<llm_graph_input_activation_delta>(activation_delta, il, cur->ne[0], cur->ne[1], dense);
++
++    if (!dense) {
++        // Steering-only layers: a [n_embd] bias vector per layer plus one
++        // [n_tokens] token gate shared by all steered layers, instead of dense
++        // [n_embd, n_tokens] inputs per layer. Dense inputs are reserved at
++        // worst-case ubatch size (device memory) and each graph input counts
++        // against GGML_SCHED_MAX_SPLIT_INPUTS, so steering across many layers
++        // crashed the server before this slimmer form.
++        inp->bias_vec = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0], 1);
++        ggml_set_input(inp->bias_vec);
++        ggml_format_name(inp->bias_vec, "glass_skull_activation_delta_bias_l%d", il);
++
++        if (activation_delta_gate == nullptr) {
++            activation_delta_gate = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, cur->ne[1]);
++            ggml_set_input(activation_delta_gate);
++            ggml_set_name(activation_delta_gate, "glass_skull_activation_delta_gate");
++            inp->owns_gate = true;
++        }
++        inp->gate = activation_delta_gate;
++
++        ggml_tensor * bias_vec = inp->bias_vec;
++        ggml_tensor * gate = inp->gate;
++        res->add_input(std::move(inp));
++
++        ggml_tensor * delta = ggml_mul(ctx0, ggml_repeat(ctx0, bias_vec, cur), gate);
++        cur = ggml_add(ctx0, cur, delta); // cur = cur + bias_vec * gate
++        cb(cur, "glass_skull_activation_delta", il);
++        return cur;
++    }
++
 +    inp->multiplier = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
 +    inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
 +    ggml_set_input(inp->multiplier);
@@ -523,7 +636,7 @@ index 68c9e606c..28eef11bc 100644
            ggml_tensor * w,
            ggml_tensor * cur,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index a6e8c3985..7abe5cc26 100644
+index a6e8c3985..6c9e6da61 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -4,6 +4,7 @@
@@ -534,7 +647,7 @@ index a6e8c3985..7abe5cc26 100644
  
  #include <cstdint>
  #include <vector>
-@@ -108,6 +109,35 @@ protected:
+@@ -108,6 +109,47 @@ protected:
  
  using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
  
@@ -565,12 +678,24 @@ index a6e8c3985..7abe5cc26 100644
 +        }
 +        return false;
 +    }
++
++    bool layer_has_patch(int32_t layer) const {
++        if (!enabled) {
++            return false;
++        }
++        for (const auto & target : patch_targets) {
++            if (target.layer == layer) {
++                return true;
++            }
++        }
++        return false;
++    }
 +};
 +
  class llm_graph_input_embd : public llm_graph_input_i {
  public:
      llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
-@@ -570,6 +600,29 @@ public:
+@@ -570,6 +612,45 @@ public:
      std::map<llama_seq_id, llama_sampler *> samplers;
  };
  
@@ -580,7 +705,8 @@ index a6e8c3985..7abe5cc26 100644
 +            llama_activation_delta_runtime * state,
 +            int32_t layer,
 +            int64_t n_embd,
-+            int64_t n_tokens);
++            int64_t n_tokens,
++            bool dense);
 +    virtual ~llm_graph_input_activation_delta() = default;
 +
 +    void set_input(const llama_ubatch * ubatch) override;
@@ -591,16 +717,31 @@ index a6e8c3985..7abe5cc26 100644
 +    int64_t n_embd;
 +    int64_t n_tokens;
 +    uint32_t version;
++    // dense: full [n_embd, n_tokens] multiplier+bias inputs, needed for
++    // activation patches with per-token ranges/modes. Steering-only layers use
++    // the sparse form: a [n_embd] bias vector and a [n_tokens] token gate,
++    // because dense inputs on many layers at reserve-time ubatch size can OOM
++    // the device (2 * n_embd * n_ubatch * 4B per layer).
++    bool dense;
++    // The token gate is one graph input shared by every steering-only layer
++    // (owns_gate marks the layer whose set_input uploads it). Graph inputs
++    // count against GGML_SCHED_MAX_SPLIT_INPUTS, so per-layer inputs must stay
++    // minimal when steering spans many layers.
++    bool owns_gate = false;
 +    ggml_tensor * multiplier = nullptr;
 +    ggml_tensor * bias = nullptr;
++    ggml_tensor * bias_vec = nullptr;
++    ggml_tensor * gate = nullptr;
 +    std::vector<float> multiplier_values;
 +    std::vector<float> bias_values;
++    std::vector<float> bias_vec_values;
++    std::vector<float> gate_values;
 +};
 +
  //
  // llm_graph_result
  //
-@@ -599,6 +652,8 @@ struct llm_graph_params {
+@@ -599,6 +680,8 @@ struct llm_graph_params {
      ggml_backend_t backend_cpu;
  
      const llama_adapter_cvec     * cvec;
@@ -609,7 +750,7 @@ index a6e8c3985..7abe5cc26 100644
      const llama_adapter_loras    * loras;
      const llama_memory_context_i * mctx;
      const llama_cross            * cross;
-@@ -695,6 +750,7 @@ struct llm_graph_params {
+@@ -695,6 +778,7 @@ struct llm_graph_params {
              arch  == other.arch  &&
              gtype == other.gtype &&
              cvec  == other.cvec  &&
@@ -617,16 +758,18 @@ index a6e8c3985..7abe5cc26 100644
              loras == other.loras &&
              cross == other.cross;
      }
-@@ -828,6 +884,8 @@ struct llm_graph_context {
+@@ -828,6 +912,10 @@ struct llm_graph_context {
      ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
  
      const llama_adapter_cvec     * cvec;
 +    llama_activation_delta_runtime * activation_delta;
 +    uint32_t activation_delta_version;
++    // shared token-gate input reused by every steering-only layer in this graph
++    mutable ggml_tensor * activation_delta_gate = nullptr;
      const llama_adapter_loras    * loras;
      const llama_memory_context_i * mctx;
      const llama_cross            * cross;
-@@ -854,6 +912,10 @@ struct llm_graph_context {
+@@ -854,6 +942,10 @@ struct llm_graph_context {
               ggml_tensor * cur,
                       int   il) const;
  
