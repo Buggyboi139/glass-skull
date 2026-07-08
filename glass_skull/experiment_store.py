@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,34 @@ def safe_slug(name: str) -> str:
             keep.append(ch)
     slug = "".join(keep).strip("._-")
     return slug or "experiment"
+
+
+def _experiment_dir_size(path: Path) -> int:
+    try:
+        return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+    except OSError:
+        return 0
+
+
+def prune_experiments(max_total_bytes: int, keep_min: int = 3) -> list[str]:
+    """Delete the oldest experiment run directories until the total size fits
+    under max_total_bytes. The keep_min newest runs are never deleted. Returns
+    the names of the deleted run directories (oldest first)."""
+    if max_total_bytes <= 0:
+        return []
+    EXPERIMENT_DIR.mkdir(parents=True, exist_ok=True)
+    # Directory names start with a UTC timestamp, so name order is age order.
+    runs = sorted(path for path in EXPERIMENT_DIR.iterdir() if path.is_dir())
+    sizes = {path: _experiment_dir_size(path) for path in runs}
+    total = sum(sizes.values())
+    deleted: list[str] = []
+    for path in runs:  # oldest first
+        if total <= max_total_bytes or len(runs) - len(deleted) <= keep_min:
+            break
+        shutil.rmtree(path, ignore_errors=True)
+        deleted.append(path.name)
+        total -= sizes[path]
+    return deleted
 
 
 def create_experiment_dir(name: str) -> Path:

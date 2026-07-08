@@ -29,7 +29,7 @@ from glass_skull.direct_activation_steering import (
     parse_activation_node_ids,
     selected_activation_target_from_group,
 )
-from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_run_artifact, save_activation_patch_recipe, write_json, write_run_artifact
+from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_run_artifact, prune_experiments, save_activation_patch_recipe, write_json, write_run_artifact
 from glass_skull.fuzzing import run_fuzz_experiment
 from glass_skull.llama_client import (
     activation_patch_diagnostic,
@@ -70,6 +70,7 @@ from glass_skull.ui_local import (
     new_run_id,
     seed_map_batch_history,
 )
+from glass_skull.ui_settings import PERSISTED_UI_KEYS, UI_SETTINGS_PATH, apply_ui_settings, keep_ui_settings_alive, save_ui_settings_if_changed
 from glass_skull.tooltip_generator import STEER_CONTROL_METADATA, ensure_tooltips, tooltip_text
 from glass_skull.visuals import batch_activation_heatmap, dim_frequency_fig, gguf_tensor_shape_scatter_fig, label_activation_heatmap
 
@@ -158,6 +159,7 @@ def init_state() -> None:
         "max_new_tokens": 80,
         "temperature": 0.8,
         "trace_prompt": True,
+        "experiments_max_gb": 20.0,
         "direct_steering_enabled": True,
         "direct_steering_targets": "",
         "direct_steering_direction": "Toward",
@@ -228,6 +230,8 @@ def init_state() -> None:
     }
     seed_missing_defaults(st.session_state, defaults)
     seed_batch_prompt_default(st.session_state)
+    apply_ui_settings(st.session_state)
+    keep_ui_settings_alive(st.session_state)
 
 
 def plot_if_present(fig, key_hint: str = "plot") -> None:
@@ -1028,6 +1032,28 @@ def store_behavior_artifact(artifact: dict) -> pd.DataFrame:
     return scores
 
 
+def prune_old_experiments() -> None:
+    """Enforce the experiments disk cap by dropping the oldest run dirs."""
+    try:
+        max_gb = float(st.session_state.get("experiments_max_gb", 20.0) or 0.0)
+    except (TypeError, ValueError):
+        max_gb = 20.0
+    if max_gb <= 0:
+        return
+    deleted = prune_experiments(int(max_gb * 1024**3))
+    if deleted:
+        st.session_state.map_annotation_status = (
+            f"Experiments cap {max_gb:g} GB: removed {len(deleted)} oldest run{'s' if len(deleted) != 1 else ''}."
+        )
+        log_send_event(
+            "experiments_pruned",
+            run_id=st.session_state.get("active_run_id"),
+            prompt_count=len(deleted),
+            backend_url=st.session_state.get("llama_url", ""),
+            success=True,
+        )
+
+
 def persist_single_run_artifact(artifact: dict, steering_payload: dict | None = None) -> None:
     run_id = str(artifact.get("run_id") or "single")
     exp_dir = create_experiment_dir(run_id)
@@ -1742,10 +1768,15 @@ def _run_single_prompt(
         try:
             artifact = single_trace_artifact_from_llama(trace_payload or {}, dash_meta, output=output, error=error, trace_error=trace_error)
             store_behavior_artifact(artifact)
+            persist_single_run_artifact(artifact, steering_payload)
             if error is None:
                 reset_map_selection_for_new_run()
-                append_map_batch_history(st.session_state, artifact)
-            persist_single_run_artifact(artifact, steering_payload)
+                append_map_batch_history(
+                    st.session_state,
+                    artifact,
+                    artifact_path=str(st.session_state.get("last_artifact_path") or ""),
+                )
+            prune_old_experiments()
             log_send_event("artifact_saved", run_id=run_id, prompt_count=1, backend_url=backend_url, success=True)
         except Exception as exc:
             map_error = str(exc)
@@ -1883,19 +1914,23 @@ def _run_batch(
 
         st.session_state.last_batch_result = result
         st.session_state.last_fuzz_result = result
+        st.session_state.last_report_path = str(result["summary"].get("report_path") or "")
+        st.session_state.last_artifact_path = str(result["summary"].get("artifact_path") or "")
         try:
             store_behavior_artifact(result["artifact"])
             if error_count < prompt_count:
                 reset_map_selection_for_new_run()
-                append_map_batch_history(st.session_state, result["artifact"])
+                append_map_batch_history(
+                    st.session_state,
+                    result["artifact"],
+                    artifact_path=str(st.session_state.get("last_artifact_path") or ""),
+                )
+            prune_old_experiments()
             log_send_event("artifact_saved", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=True)
         except Exception as exc:
             map_error = str(exc)
             log_send_event("artifact_saved", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, success=False, exception=map_error, traceback=traceback.format_exc())
             st.warning(f"Map artifact unavailable: {map_error}")
-
-        st.session_state.last_report_path = str(result["summary"].get("report_path") or "")
-        st.session_state.last_artifact_path = str(result["summary"].get("artifact_path") or "")
         if error_count:
             generation_error = f"{error_count}/{prompt_count} prompts failed. See batch chat details."
         trace_error = None if (not auto_trace or result["summary"].get("trace_supported")) else "No trace rows captured."
@@ -2397,6 +2432,17 @@ def render_command_deck_model_selector() -> None:
             st.caption(f"Cached router models: {len(model_items)}")
 
 
+def restore_default_ui_settings() -> None:
+    """Drop the persisted settings file and session values so init_state
+    reseeds every persisted key from the app defaults on the next rerun."""
+    UI_SETTINGS_PATH.unlink(missing_ok=True)
+    for key in PERSISTED_UI_KEYS:
+        st.session_state.pop(key, None)
+    st.session_state.pop("_ui_settings_saved_snapshot", None)
+    st.session_state.settings_status = "Settings restored to defaults."
+    st.rerun()
+
+
 def render_settings_expander(local_context: dict) -> None:
     with st.expander("Settings", expanded=False):
         ui.section_header("Settings", "Local model, server, and default view configuration.")
@@ -2429,6 +2475,17 @@ def render_settings_expander(local_context: dict) -> None:
         if st.button("Refresh models", key="settings_check_server", width="stretch"):
             check_configured_server()
             st.rerun()
+        st.number_input(
+            "Experiments disk cap (GB)",
+            min_value=0.0,
+            max_value=500.0,
+            step=1.0,
+            key="experiments_max_gb",
+            help="After each run, the oldest run directories under data/experiments are deleted until total size fits under this cap. The 3 newest runs are always kept. Set 0 to disable pruning.",
+        )
+        st.caption("Steering, map, and generation settings persist to data/ui_settings.json and survive runs and restarts.")
+        if st.button("Restore default settings", key="settings_restore_defaults", width="stretch"):
+            restore_default_ui_settings()
         render_server_status_panel()
         ui.property_list(display_property_rows(local_context["property_rows"]))
         for err in local_context["errors"]:
@@ -2482,6 +2539,7 @@ def run_app() -> None:
     render_direct_activation_steering_panel(local_glass_info, model_meta, steer_tooltips)
     render_reports_section()
     render_settings_expander(local_context)
+    save_ui_settings_if_changed(st.session_state)
 
 
 run_app()
