@@ -51,8 +51,9 @@ SCOPE_LABELS = {
 }
 
 # The coherent-steering window varies by model (26B tolerated the full apply
-# norm; a 31B broke down at it). The run probes the first prompt and steps the
-# multiplier down until output stops degrading, so presets self-calibrate.
+# norm; a 31B broke down at it). The Autotune button probes the first prompt
+# and steps the multiplier down until output stops degrading; manual strength
+# is the primary driver and is never adjusted unless auto_tune is requested.
 AUTO_TUNE_FACTOR = 0.6
 AUTO_TUNE_MAX_STEPS = 3
 
@@ -353,6 +354,7 @@ def run_steering(
     max_new_tokens: int = 96,
     progress: Callable[[str], None] | None = None,
     chat_fn: Callable[..., str] = chat_completion,
+    auto_tune: bool = False,
 ) -> dict[str, Any]:
     note = progress or (lambda message: None)
     requested_multiplier = float(strength_multiplier)
@@ -368,7 +370,7 @@ def run_steering(
             base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias,
             direct_activation_steering=plan["payload"], direct_activation_steering_supported=True,
         )
-        if index == 0:
+        if index == 0 and auto_tune:
             # probe: if the first steered output broke down, step the strength
             # into the coherent window instead of returning gibberish
             for _attempt in range(AUTO_TUNE_MAX_STEPS):

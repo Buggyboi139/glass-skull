@@ -2511,7 +2511,7 @@ def _graft_concept_model_error(concept: dict, active_hidden_size: int) -> str:
     return ""
 
 
-def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: float, active_hidden_size: int = 0) -> None:
+def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: float, active_hidden_size: int = 0, auto_tune: bool = False) -> None:
     prompts = [line.strip() for line in str(st.session_state.get("graft_target_prompts") or "").splitlines() if line.strip()]
     if not prompts:
         st.session_state.graft_status = "Enter at least one target prompt."
@@ -2540,6 +2540,7 @@ def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: f
                 model_alias=st.session_state.llama_model_alias or None,
                 max_new_tokens=int(st.session_state.get("max_new_tokens", 80) or 80),
                 progress=status.write,
+                auto_tune=auto_tune,
             )
         except Exception as exc:
             st.session_state.graft_status = f"Steering run failed: {exc}"
@@ -2585,12 +2586,12 @@ def render_graft_help() -> None:
             "These are not steered yet — the run generates both a plain baseline and a steered response for each.\n"
             "3. **Run steering** — pick a concept (it must match the active model), a mode "
             "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), scope "
-            "(Generation only steers just the reply), and strength (x0.4 - x1.0 is the usual coherent window). "
-            "If the first steered output breaks down, **auto-tune** steps the strength down for you. Run.\n"
+            "(Generation only steers just the reply), and **strength — the main driver** (x0.4 - x1.0 is the usual coherent window). Run.\n"
             "4. **Results** — baseline vs steered side by side, with a change score and degradation flags.\n"
             "5. **Map** — which prompts moved most.\n"
-            "6. **Tweaks** — Stronger / Weaker / Invert / scope buttons rerun instantly. If output turns to "
-            "symbol soup, go Weaker; if nothing changed, go Stronger.\n\n"
+            "6. **Tweaks** — **Autotune** reruns from your current strength and steps down automatically until "
+            "output stops degrading; Invert / scope / Reset rerun instantly. If output is symbol soup, hit "
+            "Autotune; if nothing changed, raise the strength slider and Run again.\n\n"
             "Building a new concept dumps previous unpinned ones (**📌 Keep** protects a concept); each steering run "
             "replaces the previous run record. Concepts are saved per model and reusable across sessions."
         )
@@ -2710,10 +2711,9 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         step=0.05,
         key="graft_strength_mult",
         help="Multiplier on the calibrated concept strength. x0.4 - x1.0 is usually the coherent window "
-             "(varies by model and concept); below it nothing changes, above it output degrades. "
-             "Auto-tune steps down automatically if the first steered output breaks.",
+             "(varies by model and concept); below it nothing changes, above it output degrades.",
     )
-    st.caption("Ideal range: x0.4 - x1.0. Too weak = identical output, too strong = symbol soup. Auto-tune catches the latter.")
+    st.caption("Ideal range: x0.4 - x1.0. Too weak = identical output, too strong = symbol soup. The Autotune button in Tweaks finds the window for you.")
     if run_clicked:
         _run_graft_steering(selected_concept, mode, scope, float(strength_mult), active_hidden_size=active_hidden_size)
         latest = st.session_state.get("graft_last_run")
@@ -2765,23 +2765,23 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     )
 
     st.subheader("6 · Tweaks")
-    tweak_cols = st.columns(6)
+    tweak_cols = st.columns(5)
     tweaks = [
-        ("Stronger", lambda m, s, x: (m, s, x * 1.25)),
-        ("Weaker", lambda m, s, x: (m, s, x / 1.25)),
-        ("Invert", lambda m, s, x: ("inverse" if m != "inverse" else "difference", s, x)),
-        ("Generation only", lambda m, s, x: (m, "generated", x)),
-        ("Prompt + generation", lambda m, s, x: (m, "all", x)),
-        ("Reset", lambda m, s, x: ("difference", "generated", 1.0)),
+        ("Autotune", lambda m, s, x: (m, s, x), True),
+        ("Invert", lambda m, s, x: ("inverse" if m != "inverse" else "difference", s, x), False),
+        ("Generation only", lambda m, s, x: (m, "generated", x), False),
+        ("Prompt + generation", lambda m, s, x: (m, "all", x), False),
+        ("Reset", lambda m, s, x: ("difference", "generated", 1.0), False),
     ]
-    for col, (label, adjust) in zip(tweak_cols, tweaks):
+    for col, (label, adjust, tune) in zip(tweak_cols, tweaks):
         with col:
-            if st.button(label, key=f"graft_tweak_{label}", width="stretch"):
+            help_text = "Rerun from the current strength, stepping down automatically until output stops degrading." if tune else None
+            if st.button(label, key=f"graft_tweak_{label}", width="stretch", help=help_text):
                 new_mode, new_scope, new_mult = adjust(run["steering_mode"], run["token_scope"], float(run["strength_multiplier"]))
                 new_mult = max(0.1, min(3.0, new_mult))
                 _run_graft_steering(
                     run["concept_id"] or st.session_state.get("graft_last_concept_id", ""),
-                    new_mode, new_scope, new_mult, active_hidden_size=active_hidden_size,
+                    new_mode, new_scope, new_mult, active_hidden_size=active_hidden_size, auto_tune=tune,
                 )
                 latest = st.session_state.get("graft_last_run")
                 # sync the strength slider (widget-owned key: set via pending)

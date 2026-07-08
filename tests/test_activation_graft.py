@@ -115,13 +115,20 @@ def test_run_steering_auto_tunes_down_when_first_output_degrades() -> None:
             return '*"*"*"*"*"*"*"*"*"*"*"*"*"'  # symbol soup
         return "a calm answer about things, but sarcastic now"
 
-    run = graft.run_steering("http://local", concept, ["p1", "p2"], "difference", chat_fn=fake_chat)
+    run = graft.run_steering("http://local", concept, ["p1", "p2"], "difference", chat_fn=fake_chat, auto_tune=True)
     assert run["auto_tuned"] is True
     assert run["requested_multiplier"] == 1.0
     assert run["strength_multiplier"] == pytest.approx(graft.AUTO_TUNE_FACTOR)
     for result in run["results"]:
         assert result["degradation"] == []
         assert "sarcastic" in result["steered"]
+
+    # manual strength is the driver: without auto_tune the multiplier is
+    # respected verbatim even when output degrades
+    manual = graft.run_steering("http://local", concept, ["p1"], "difference", chat_fn=fake_chat)
+    assert manual["auto_tuned"] is False
+    assert manual["strength_multiplier"] == 1.0
+    assert manual["results"][0]["degradation"] != []
 
 
 def test_run_steering_does_not_tune_when_output_is_coherent() -> None:
@@ -130,7 +137,7 @@ def test_run_steering_does_not_tune_when_output_is_coherent() -> None:
     def fake_chat(base_url, prompt, direct_activation_steering=None, **kwargs):
         return "steered but coherent answer" if direct_activation_steering else "baseline answer text here"
 
-    run = graft.run_steering("http://local", concept, ["p1"], "difference", chat_fn=fake_chat)
+    run = graft.run_steering("http://local", concept, ["p1"], "difference", chat_fn=fake_chat, auto_tune=True)
     assert run["auto_tuned"] is False
     assert run["strength_multiplier"] == 1.0
 
