@@ -360,6 +360,12 @@ Configured directories are in `glass_skull/config.py`:
 
 The workspace save/load feature was removed along with `glass_skull/workspaces.py`; any remaining `data/workspaces/` directory is orphaned user data, and smoke_check guards that the workspace UI stays out of `main.py`.
 
+## Activation Graft
+
+`glass_skull/activation_graft.py` is a self-contained contrast-pair steering workflow (Command Deck section "Activation Graft"), deliberately separate from node mapping. Flow: line-matched positive/negative prompt pairs -> trace both at the middle 40-70% of layers -> per-layer delta at the final prompt token, averaged across pairs -> saved under `data/activation_graft/concepts/`. Applying a concept takes the top 64 dims per layer and sends them as per-target-delta direct steering targets (`targets[].delta`, requires `capabilities.direct_activation_steering.per_target_delta`), so it reuses the existing hook with token scope intact. Modes scale the measured delta by BASE_APPLY_SCALE (0.3, live-calibrated: 1.0x of the raw delta across ~10 layers produces gibberish): difference 1.0, inverse -1.0, light 0.5, strong 1.5, with UI tweak buttons multiplying further. Runs (baseline vs steered, difflib change score, degradation flags) persist under `data/activation_graft/runs/`.
+
+Experiment pinning: `experiment_store.toggle_pinned_run()`/`load_pinned_runs()` (data/experiments_pins.json); pinned run dirs are exempt from `prune_experiments`. The Map batch nav has a pin button.
+
 ## Node Annotations And Tags
 
 `glass_skull/node_annotations.py` stores model-scoped annotations in JSON.

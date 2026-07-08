@@ -1,0 +1,96 @@
+import json
+
+import pytest
+
+import glass_skull.activation_graft as graft
+
+
+@pytest.fixture(autouse=True)
+def _tmp_graft_dirs(tmp_path, monkeypatch):
+    monkeypatch.setattr(graft, "CONCEPT_DIR", tmp_path / "concepts")
+    monkeypatch.setattr(graft, "RUN_DIR", tmp_path / "runs")
+
+
+def _fake_trace_factory():
+    def fake_trace(base_url, prompt, model_alias=None, layers=None, include_vectors=True):
+        # positive prompts get +2.0 on dim 1 at every layer; shared content on dim 0
+        boost = 2.0 if "POS" in prompt else 0.0
+        return {
+            "layer_inputs": [
+                {"layer": layer, "token_index": tok, "vector": [5.0, boost if tok == 1 else 0.0, -1.0, 0.25]}
+                for layer in (layers or [1, 2])
+                for tok in (0, 1)
+            ]
+        }
+    return fake_trace
+
+
+def test_parse_prompt_pairs_line_matching() -> None:
+    pairs = graft.parse_prompt_pairs("a POS\nb POS", "a\nb")
+    assert len(pairs) == 2 and pairs[0]["positive_prompt"] == "a POS"
+    with pytest.raises(ValueError):
+        graft.parse_prompt_pairs("one\ntwo", "one")
+    with pytest.raises(ValueError):
+        graft.parse_prompt_pairs("", "x")
+
+
+def test_middle_layers_covers_40_to_70_percent() -> None:
+    layers = graft.middle_layers(30)
+    assert layers[0] == 12 and layers[-1] == 21
+    assert graft.middle_layers(1) == [0]
+
+
+def test_build_concept_averages_pair_deltas_and_persists() -> None:
+    pairs = graft.parse_prompt_pairs("q1 POS\nq2 POS", "q1\nq2")
+    concept = graft.build_concept(
+        "http://local", "sarcasm", pairs, layer_count=30, model_label="test-model",
+        trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "sample reply",
+    )
+    stats = concept["summary_stats"]
+    assert stats["pair_count"] == 2
+    assert stats["layers"] == graft.middle_layers(30)
+    assert stats["hidden_size"] == 4
+    assert concept["sample_response"] == "sample reply"
+    # delta isolates the contrast dim: final token has +2.0 on dim 1, 0 elsewhere
+    first_layer = str(stats["layers"][0])
+    assert concept["concept_vectors"][first_layer] == [0.0, 2.0, 0.0, 0.0]
+    saved = json.loads((graft.CONCEPT_DIR / f"{concept['id']}.json").read_text(encoding="utf-8"))
+    assert saved["name"] == "sarcasm"
+    assert graft.list_concepts()[0]["id"] == concept["id"]
+
+
+def test_steering_payload_modes_scale_per_target_deltas() -> None:
+    concept = {"concept_vectors": {"10": [0.0, 3.0, -1.0, 0.0]}, "name": "c"}
+    plan = graft.steering_payload_from_concept(concept, "difference", token_scope="generated", top_dims=2)
+    payload = plan["payload"]
+    assert payload["token_scope"] == "generated"
+    scale = graft.BASE_APPLY_SCALE
+    by_node = {t["node_id"]: t["delta"] for t in payload["targets"]}
+    assert by_node == {"L10-N1": pytest.approx(3.0 * scale), "L10-N2": pytest.approx(-1.0 * scale)}
+    inverse = graft.steering_payload_from_concept(concept, "inverse", top_dims=2)["payload"]
+    inverse_by_node = {t["node_id"]: t["delta"] for t in inverse["targets"]}
+    assert inverse_by_node == {"L10-N1": pytest.approx(-3.0 * scale), "L10-N2": pytest.approx(1.0 * scale)}
+    strong = graft.steering_payload_from_concept(concept, "strong_blend", top_dims=1)
+    assert strong["payload"]["targets"][0]["delta"] == pytest.approx(3.0 * 1.5 * scale)
+    assert 0 < strong["norm_coverage"] <= 1.0
+
+
+def test_run_steering_produces_baseline_steered_and_diff_summary() -> None:
+    concept = {"id": "c1", "name": "sarcasm", "concept_vectors": {"5": [1.0, 0.0]}}
+
+    def fake_chat(base_url, prompt, direct_activation_steering=None, **kwargs):
+        return "steered output text" if direct_activation_steering else "baseline output text"
+
+    run = graft.run_steering("http://local", concept, ["explain DNS"], "difference", chat_fn=fake_chat)
+    result = run["results"][0]
+    assert result["baseline"] == "baseline output text"
+    assert result["steered"] == "steered output text"
+    assert 0 < result["change_score"] < 1
+    assert run["steering_mode"] == "difference"
+    assert (graft.RUN_DIR / f"{run['id']}.json").exists()
+
+
+def test_degradation_flags_catch_repetition_and_empty() -> None:
+    assert graft._degradation_flags("") == ["empty output"]
+    assert "heavy repetition" in graft._degradation_flags("claro claro claro claro claro claro")
+    assert graft._degradation_flags("a perfectly normal sentence with variety") == []

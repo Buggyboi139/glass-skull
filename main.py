@@ -29,7 +29,16 @@ from glass_skull.direct_activation_steering import (
     parse_activation_node_ids,
     selected_activation_target_from_group,
 )
-from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_run_artifact, prune_experiments, save_activation_patch_recipe, write_json, write_run_artifact
+from glass_skull.activation_graft import (
+    MODE_LABELS,
+    SCOPE_LABELS,
+    build_concept,
+    list_concepts,
+    load_concept,
+    parse_prompt_pairs,
+    run_steering,
+)
+from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_pinned_runs, load_run_artifact, prune_experiments, save_activation_patch_recipe, toggle_pinned_run, write_json, write_run_artifact
 from glass_skull.fuzzing import run_fuzz_experiment
 from glass_skull.llama_client import (
     activation_patch_diagnostic,
@@ -208,6 +217,16 @@ def init_state() -> None:
         "map_individual_token_colors": False,
         "map_rank_layout": True,
         "map_compare_hide_common": True,
+        "graft_positive_prompts": "",
+        "graft_negative_prompts": "",
+        "graft_concept_label": "",
+        "graft_target_prompts": "",
+        "graft_mode": "difference",
+        "graft_scope": "generated",
+        "graft_strength_mult": 1.0,
+        "graft_last_concept_id": "",
+        "graft_last_run": None,
+        "graft_status": "",
         "map_compare_prompt_a": "",
         "map_compare_prompt_b": "",
         "map_compare_prompt_a_widget": "",
@@ -2099,7 +2118,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
 
     ui.title_anchor("map_data_status", "Map Data Status")
     st.subheader("Map Data")
-    nav_cols = st.columns([1, 2.2, 1])
+    nav_cols = st.columns([1, 2.2, 0.6, 1])
     with nav_cols[0]:
         if st.button("← Previous Batch", type="primary", width="stretch", disabled=not bool(nav["can_previous"])):
             move_map_batch_history(st.session_state, -1)
@@ -2112,6 +2131,17 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
             f"{nav['first_prompt_excerpt']}"
         )
     with nav_cols[2]:
+        entry_path = next(
+            (str(entry.get("artifact_path") or "") for entry in st.session_state.get("map_batch_history", []) if str(entry.get("run_id") or "") == nav["run_id"]),
+            "",
+        )
+        pin_dir = Path(entry_path).parent.name if entry_path else ""
+        if pin_dir:
+            is_pinned = pin_dir in load_pinned_runs()
+            if st.button("Unpin" if is_pinned else "📌 Keep", width="stretch", help="Pinned runs are never deleted by the experiments disk cap."):
+                toggle_pinned_run(pin_dir)
+                st.rerun()
+    with nav_cols[3]:
         if st.button("Next Batch →", type="primary", width="stretch", disabled=not bool(nav["can_next"])):
             move_map_batch_history(st.session_state, 1)
             st.rerun()
@@ -2439,6 +2469,210 @@ def render_command_deck_model_selector() -> None:
             st.caption(f"Cached router models: {len(model_items)}")
 
 
+def _graft_layer_count(model_meta: dict | None, local_glass_info: dict | None) -> int:
+    for source in (model_meta or {}, ((local_glass_info or {}).get("model") or {})):
+        for key in ("layerCount", "layer_count", "n_layer"):
+            try:
+                value = int(source.get(key) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return value
+    return 32
+
+
+def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: float) -> None:
+    prompts = [line.strip() for line in str(st.session_state.get("graft_target_prompts") or "").splitlines() if line.strip()]
+    if not prompts:
+        st.session_state.graft_status = "Enter at least one target prompt."
+        return
+    if not concept_id:
+        st.session_state.graft_status = "Build or select a concept first."
+        return
+    try:
+        concept = load_concept(concept_id)
+    except Exception as exc:
+        st.session_state.graft_status = f"Could not load concept: {exc}"
+        return
+    with st.status("Grafting...", expanded=True) as status:
+        try:
+            run = run_steering(
+                st.session_state.llama_url,
+                concept,
+                prompts,
+                mode,
+                token_scope=scope,
+                strength_multiplier=strength_mult,
+                model_alias=st.session_state.llama_model_alias or None,
+                max_new_tokens=int(st.session_state.get("max_new_tokens", 80) or 80),
+                progress=status.write,
+            )
+        except Exception as exc:
+            st.session_state.graft_status = f"Steering run failed: {exc}"
+            status.update(label="Graft failed", state="error")
+            return
+        status.update(label="Graft complete", state="complete")
+    st.session_state.graft_last_run = run
+    st.session_state.graft_last_concept_id = concept_id
+    st.session_state.graft_status = ""
+
+
+def render_activation_graft_section(model_meta: dict | None, local_glass_info: dict | None) -> None:
+    ui.title_anchor("activation_graft", "Activation Graft")
+    ui.section_header("Activation Graft", "Contrast prompt pairs into a concept vector, then graft it onto new prompts. Separate from the node-mapping workflow.")
+    steering_caps = ((local_glass_info or {}).get("capabilities") or {}).get("direct_activation_steering") or {}
+    if not steering_caps.get("per_target_delta"):
+        st.warning("This server does not advertise per-target delta steering. Rebuild/restart the managed llama.cpp server to use Activation Graft.")
+    if st.session_state.get("graft_status"):
+        st.info(st.session_state.graft_status)
+
+    st.subheader("1 · Build concept")
+    pair_cols = st.columns(2)
+    with pair_cols[0]:
+        st.text_area("Positive prompts (one per line)", key="graft_positive_prompts", height=110, placeholder="convert 72f to 72c sarcastically")
+    with pair_cols[1]:
+        st.text_area("Negative prompts (line-matched)", key="graft_negative_prompts", height=110, placeholder="convert 72f to 72c")
+    build_cols = st.columns([2, 1])
+    with build_cols[0]:
+        st.text_input("Concept label", key="graft_concept_label", placeholder="sarcasm")
+    with build_cols[1]:
+        build_clicked = st.button("Build concept", width="stretch", type="primary")
+    if build_clicked:
+        try:
+            pairs = parse_prompt_pairs(st.session_state.graft_positive_prompts, st.session_state.graft_negative_prompts)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            with st.status("Building concept...", expanded=True) as status:
+                try:
+                    concept = build_concept(
+                        st.session_state.llama_url,
+                        st.session_state.graft_concept_label or "concept",
+                        pairs,
+                        _graft_layer_count(model_meta, local_glass_info),
+                        model_alias=st.session_state.llama_model_alias or None,
+                        model_label=active_model_label(),
+                        progress=status.write,
+                    )
+                except Exception as exc:
+                    status.update(label="Concept build failed", state="error")
+                    st.error(f"Concept build failed: {exc}")
+                    concept = None
+                else:
+                    status.update(label="Concept ready", state="complete")
+            if concept:
+                st.session_state.graft_last_concept_id = concept["id"]
+
+    concepts = list_concepts()
+    if st.session_state.get("graft_last_concept_id"):
+        built = next((item for item in concepts if item["id"] == st.session_state.graft_last_concept_id), None)
+        if built:
+            stats = built.get("summary_stats", {})
+            try:
+                sample = load_concept(built["id"]).get("sample_response", "")
+            except Exception:
+                sample = ""
+            if sample:
+                st.markdown(f"**Actual response (first positive prompt):** {sample}")
+            st.caption(
+                " | ".join([
+                    f"label: {built['name']}",
+                    f"pairs: {stats.get('pair_count', 0)}",
+                    f"model: {built.get('model') or 'unknown'}",
+                    f"layers: {stats.get('layer_count', 0)} ({stats.get('layer_strategy', '')})",
+                    f"hidden size: {stats.get('hidden_size', 0)}",
+                    f"vector norm: {float(stats.get('mean_norm') or 0):.2f}",
+                    "status: ready",
+                ])
+            )
+
+    st.subheader("2 · Target prompts")
+    st.text_area("Target prompts (one per line)", key="graft_target_prompts", height=110, placeholder="explain DNS cache poisoning\nwrite a short customer support email")
+
+    st.subheader("3 · Run steering")
+    if not concepts:
+        ui.empty_state("No concepts yet", "Build a concept above to enable steering.")
+        return
+    run_cols = st.columns([2, 1.4, 1.4, 1])
+    concept_ids = [item["id"] for item in concepts]
+    concept_labels = {item["id"]: f"{item['name']} ({item['created_at'][:10]})" for item in concepts}
+    with run_cols[0]:
+        ensure_widget_choice("graft_selected_concept", concept_ids, st.session_state.get("graft_last_concept_id") or concept_ids[0])
+        selected_concept = st.selectbox("Concept", concept_ids, format_func=lambda value: concept_labels.get(value, value), key="graft_selected_concept")
+    with run_cols[1]:
+        mode_ids = list(MODE_LABELS)
+        ensure_widget_choice("graft_mode", mode_ids, "difference")
+        mode = st.selectbox("Steering", mode_ids, format_func=lambda value: MODE_LABELS.get(value, value), key="graft_mode")
+    with run_cols[2]:
+        scope_ids = list(SCOPE_LABELS)
+        ensure_widget_choice("graft_scope", scope_ids, "generated")
+        scope = st.selectbox("Scope", scope_ids, format_func=lambda value: SCOPE_LABELS.get(value, value), key="graft_scope")
+    with run_cols[3]:
+        run_clicked = st.button("Run", width="stretch", type="primary", key="graft_run")
+    if run_clicked:
+        st.session_state.graft_strength_mult = 1.0
+        _run_graft_steering(selected_concept, mode, scope, 1.0)
+
+    run = st.session_state.get("graft_last_run")
+    if not isinstance(run, dict):
+        return
+
+    st.subheader("4 · Results")
+    st.caption(
+        f"concept: {run['concept_label']} | mode: {MODE_LABELS.get(run['steering_mode'], run['steering_mode'])} | "
+        f"scope: {SCOPE_LABELS.get(run['token_scope'], run['token_scope'])} | strength x{run['strength_multiplier']:.2f} | "
+        f"targets: {run['target_count']} | vector coverage: {run['norm_coverage']:.0%}"
+    )
+    for result in run["results"]:
+        st.markdown(f"**{result['prompt']}**")
+        side = st.columns(2)
+        with side[0]:
+            st.caption("Baseline")
+            st.write(result["baseline"] or "(empty)")
+        with side[1]:
+            st.caption("Steered")
+            st.write(result["steered"] or "(empty)")
+        flags = ", ".join(result["degradation"]) if result["degradation"] else "none"
+        st.caption(f"{result['verdict']} | change {result['change_score']:.0%} | degradation: {flags}")
+
+    st.subheader("5 · Map")
+    map_df = pd.DataFrame([
+        {"prompt": (r["prompt"][:60] + "...") if len(r["prompt"]) > 60 else r["prompt"], "change": r["change_score"]}
+        for r in run["results"]
+    ])
+    if not map_df.empty:
+        import plotly.express as px
+        fig = px.bar(map_df.sort_values("change"), x="change", y="prompt", orientation="h",
+                     title=f"Output change per prompt — {run['concept_label']}", range_x=[0, 1])
+        plot_if_present(fig, key_hint="graft_map")
+    changed = [r for r in run["results"] if r["change_score"] >= 0.02]
+    degraded = [r for r in run["results"] if r["degradation"]]
+    direction = "strengthened" if float(run["strength_multiplier"]) * (1 if run["steering_mode"] != "inverse" else -1) > 0 else "inverted/weakened"
+    st.caption(
+        f"Concept {direction}. {len(changed)}/{len(run['results'])} prompts changed"
+        + (f"; degradation on {len(degraded)}" if degraded else "; no obvious degradation")
+        + (f". Most affected: {max(run['results'], key=lambda r: r['change_score'])['prompt'][:50]}" if changed else ".")
+    )
+
+    st.subheader("6 · Tweaks")
+    tweak_cols = st.columns(6)
+    tweaks = [
+        ("Stronger", lambda m, s, x: (m, s, x * 1.5)),
+        ("Weaker", lambda m, s, x: (m, s, x / 1.5)),
+        ("Invert", lambda m, s, x: ("inverse" if m != "inverse" else "difference", s, x)),
+        ("Generation only", lambda m, s, x: (m, "generated", x)),
+        ("Prompt + generation", lambda m, s, x: (m, "all", x)),
+        ("Reset", lambda m, s, x: ("difference", "generated", 1.0)),
+    ]
+    for col, (label, adjust) in zip(tweak_cols, tweaks):
+        with col:
+            if st.button(label, key=f"graft_tweak_{label}", width="stretch"):
+                new_mode, new_scope, new_mult = adjust(run["steering_mode"], run["token_scope"], float(run["strength_multiplier"]))
+                st.session_state.graft_strength_mult = new_mult
+                _run_graft_steering(run["concept_id"] or st.session_state.get("graft_last_concept_id", ""), new_mode, new_scope, new_mult)
+                st.rerun()
+
+
 def restore_default_ui_settings() -> None:
     """Drop the persisted settings file and session values so init_state
     reseeds every persisted key from the app defaults on the next rerun."""
@@ -2544,6 +2778,7 @@ def run_app() -> None:
         log_send_event("map_render_failed", run_id=st.session_state.get("active_run_id"), prompt_count=0, backend_url=st.session_state.get("llama_url"), success=False, exception=str(exc), traceback=traceback.format_exc())
     model_meta = build_model_meta(summary, local_context, active_backend)
     render_direct_activation_steering_panel(local_glass_info, model_meta, steer_tooltips)
+    render_activation_graft_section(model_meta, local_glass_info)
     render_reports_section()
     render_settings_expander(local_context)
     save_ui_settings_if_changed(st.session_state)

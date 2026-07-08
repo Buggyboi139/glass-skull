@@ -1227,9 +1227,10 @@ def _assert_direct_activation_request_payloads() -> None:
 def _assert_no_visible_legacy_steering_workflow() -> None:
     main_source = Path("main.py").read_text()
     tooltip_source = Path("glass_skull/tooltip_generator.py").read_text()
+    # "Positive prompts"/"Negative prompts" were removed from this list when
+    # Activation Graft added a sanctioned contrast-pair workflow; the strings
+    # below stay distinctive to the removed legacy control-vector UI.
     for forbidden in [
-        "Positive prompts",
-        "Negative prompts",
         "Control set",
         "Control vector",
         "Generate vector",

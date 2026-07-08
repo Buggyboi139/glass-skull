@@ -31,19 +31,48 @@ def _experiment_dir_size(path: Path) -> int:
         return 0
 
 
-def prune_experiments(max_total_bytes: int, keep_min: int = 3) -> list[str]:
+PINNED_RUNS_PATH = DATA_DIR / "experiments_pins.json"
+
+
+def load_pinned_runs() -> set[str]:
+    try:
+        payload = json.loads(PINNED_RUNS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    return {str(item) for item in payload} if isinstance(payload, list) else set()
+
+
+def toggle_pinned_run(dir_name: str) -> bool:
+    """Toggle a run directory's pinned state; returns the new state."""
+    pins = load_pinned_runs()
+    name = str(dir_name)
+    pinned = name not in pins
+    if pinned:
+        pins.add(name)
+    else:
+        pins.discard(name)
+    PINNED_RUNS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PINNED_RUNS_PATH.write_text(json.dumps(sorted(pins)), encoding="utf-8")
+    return pinned
+
+
+def prune_experiments(max_total_bytes: int, keep_min: int = 3, pinned: set[str] | None = None) -> list[str]:
     """Delete the oldest experiment run directories until the total size fits
-    under max_total_bytes. The keep_min newest runs are never deleted. Returns
-    the names of the deleted run directories (oldest first)."""
+    under max_total_bytes. The keep_min newest runs and any pinned runs are
+    never deleted. Returns the names of the deleted directories (oldest
+    first)."""
     if max_total_bytes <= 0:
         return []
+    if pinned is None:
+        pinned = load_pinned_runs()
     EXPERIMENT_DIR.mkdir(parents=True, exist_ok=True)
     # Directory names start with a UTC timestamp, so name order is age order.
     runs = sorted(path for path in EXPERIMENT_DIR.iterdir() if path.is_dir())
     sizes = {path: _experiment_dir_size(path) for path in runs}
     total = sum(sizes.values())
+    deletable = [path for path in runs if path.name not in pinned]
     deleted: list[str] = []
-    for path in runs:  # oldest first
+    for path in deletable:  # oldest first
         if total <= max_total_bytes or len(runs) - len(deleted) <= keep_min:
             break
         shutil.rmtree(path, ignore_errors=True)
