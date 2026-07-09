@@ -2677,7 +2677,6 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     if not concepts:
         ui.empty_state("No concepts yet", "Build a concept above to enable steering.")
         return
-    run_cols = st.columns([2, 1.4, 1.4, 1])
     concept_ids = [item["id"] for item in concepts]
     concept_labels = {
         item["id"]: ("📌 " if item.get("pinned") else "") + f"{item['name']} ({item.get('model') or 'unknown model'}, {item['created_at'][:10]})"
@@ -2685,25 +2684,27 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     }
     pinned_lookup = {item["id"]: bool(item.get("pinned")) for item in concepts}
     active_hidden_size = int((model_meta or {}).get("hiddenSize") or 0)
+    st.caption("Pin · Concept · Steering mode · Scope · Run")
+    run_cols = st.columns([0.7, 2, 1.4, 1.4, 1])
+    ensure_widget_choice("graft_selected_concept", concept_ids, st.session_state.get("graft_last_concept_id") or concept_ids[0])
     with run_cols[0]:
-        ensure_widget_choice("graft_selected_concept", concept_ids, st.session_state.get("graft_last_concept_id") or concept_ids[0])
         current_selection = st.session_state.get("graft_selected_concept") or concept_ids[0]
         is_pinned = pinned_lookup.get(current_selection, False)
-        if st.button("Unpin" if is_pinned else "📌 Keep", key="graft_pin_concept",
+        if st.button("Unpin" if is_pinned else "📌 Keep", width="stretch", key="graft_pin_concept",
                      help="Pinned concepts survive new builds. Unpinned concepts are dumped each time you build a new one."):
             toggle_pinned_concept(current_selection)
             st.rerun()
-        selected_concept = st.selectbox("Concept", concept_ids, format_func=lambda value: concept_labels.get(value, value), key="graft_selected_concept", label_visibility="collapsed")
     with run_cols[1]:
+        selected_concept = st.selectbox("Concept", concept_ids, format_func=lambda value: concept_labels.get(value, value), key="graft_selected_concept", label_visibility="collapsed")
+    with run_cols[2]:
         mode_ids = list(MODE_LABELS)
         ensure_widget_choice("graft_mode", mode_ids, "difference")
-        mode = st.selectbox("Steering", mode_ids, format_func=lambda value: MODE_LABELS.get(value, value), key="graft_mode")
-    with run_cols[2]:
+        mode = st.selectbox("Steering", mode_ids, format_func=lambda value: MODE_LABELS.get(value, value), key="graft_mode", label_visibility="collapsed")
+    with run_cols[3]:
         scope_ids = list(SCOPE_LABELS)
         ensure_widget_choice("graft_scope", scope_ids, "generated")
-        scope = st.selectbox("Scope", scope_ids, format_func=lambda value: SCOPE_LABELS.get(value, value), key="graft_scope")
-    with run_cols[3]:
-        st.markdown('<div style="height: 1.9rem;"></div>', unsafe_allow_html=True)
+        scope = st.selectbox("Scope", scope_ids, format_func=lambda value: SCOPE_LABELS.get(value, value), key="graft_scope", label_visibility="collapsed")
+    with run_cols[4]:
         run_clicked = st.button("Run", width="stretch", type="primary", key="graft_run")
     pending_strength = st.session_state.pop("graft_strength_mult_pending", None)
     if pending_strength is not None:
