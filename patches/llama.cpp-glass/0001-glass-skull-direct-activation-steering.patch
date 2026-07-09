@@ -340,7 +340,7 @@ index 348bbae95..76ada18e7 100644
  
  //
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 68c9e606c..d486881a7 100644
+index 68c9e606c..8d4ce1359 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -12,6 +12,7 @@
@@ -351,7 +351,7 @@ index 68c9e606c..d486881a7 100644
  #include <cassert>
  #include <cmath>
  #include <cstring>
-@@ -883,6 +884,212 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
+@@ -883,6 +884,221 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
      return true;
  }
  
@@ -413,6 +413,9 @@ index 68c9e606c..d486881a7 100644
 +                    if (gate_values[(size_t) i] == 0.0f) {
 +                        continue;
 +                    }
++                    if (state->hits.size() >= LLAMA_ACTIVATION_DELTA_MAX_HIT_EVENTS) {
++                        break;
++                    }
 +                    const int32_t token_index = ubatch->pos ? ubatch->pos[i] : (int32_t) i;
 +                    const bool is_prompt = token_index < state->prompt_tokens;
 +                    state->hits.push_back({
@@ -466,6 +469,9 @@ index 68c9e606c..d486881a7 100644
 +                    bias_values[(size_t) i * (size_t) n_embd + (size_t) node] += target.delta;
 +                }
 +
++                if (state->hits.size() >= LLAMA_ACTIVATION_DELTA_MAX_HIT_EVENTS) {
++                    continue;
++                }
 +                state->hits.push_back({
 +                    state->task_id,
 +                    layer,
@@ -531,6 +537,9 @@ index 68c9e606c..d486881a7 100644
 +                    }
 +                }
 +
++                if (state->patch_hits.size() >= LLAMA_ACTIVATION_DELTA_MAX_HIT_EVENTS) {
++                    continue;
++                }
 +                state->patch_hits.push_back({
 +                    state->task_id,
 +                    layer,
@@ -564,7 +573,7 @@ index 68c9e606c..d486881a7 100644
  //
  // llm_graph_result
  //
-@@ -1059,6 +1266,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1059,6 +1275,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      sched            (params.sched),
      backend_cpu      (params.backend_cpu),
      cvec             (params.cvec),
@@ -573,7 +582,7 @@ index 68c9e606c..d486881a7 100644
      loras            (params.loras),
      mctx             (params.mctx),
      cross            (params.cross),
-@@ -1082,6 +1291,61 @@ ggml_tensor * llm_graph_context::build_cvec(
+@@ -1082,6 +1300,61 @@ ggml_tensor * llm_graph_context::build_cvec(
      return cvec->apply_to(ctx0, cur, il);
  }
  
@@ -636,7 +645,7 @@ index 68c9e606c..d486881a7 100644
            ggml_tensor * w,
            ggml_tensor * cur,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index a6e8c3985..6c9e6da61 100644
+index a6e8c3985..be3224b77 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -4,6 +4,7 @@
@@ -647,10 +656,17 @@ index a6e8c3985..6c9e6da61 100644
  
  #include <cstdint>
  #include <vector>
-@@ -108,6 +109,47 @@ protected:
+@@ -108,6 +109,54 @@ protected:
  
  using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
  
++// Hit metadata is diagnostic. Concept-level steering payloads can carry tens
++// of thousands of targets, and one hit event per (target x token) grows
++// unbounded (millions of structs per request) before being serialized into
++// response JSON. Cap collection per request: hits beyond the cap still steer,
++// they are just not individually reported.
++#define LLAMA_ACTIVATION_DELTA_MAX_HIT_EVENTS 16384
++
 +struct llama_activation_delta_runtime {
 +    bool enabled = false;
 +    uint32_t version = 0;
@@ -695,7 +711,7 @@ index a6e8c3985..6c9e6da61 100644
  class llm_graph_input_embd : public llm_graph_input_i {
  public:
      llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
-@@ -570,6 +612,45 @@ public:
+@@ -570,6 +619,45 @@ public:
      std::map<llama_seq_id, llama_sampler *> samplers;
  };
  
@@ -741,7 +757,7 @@ index a6e8c3985..6c9e6da61 100644
  //
  // llm_graph_result
  //
-@@ -599,6 +680,8 @@ struct llm_graph_params {
+@@ -599,6 +687,8 @@ struct llm_graph_params {
      ggml_backend_t backend_cpu;
  
      const llama_adapter_cvec     * cvec;
@@ -750,7 +766,7 @@ index a6e8c3985..6c9e6da61 100644
      const llama_adapter_loras    * loras;
      const llama_memory_context_i * mctx;
      const llama_cross            * cross;
-@@ -695,6 +778,7 @@ struct llm_graph_params {
+@@ -695,6 +785,7 @@ struct llm_graph_params {
              arch  == other.arch  &&
              gtype == other.gtype &&
              cvec  == other.cvec  &&
@@ -758,7 +774,7 @@ index a6e8c3985..6c9e6da61 100644
              loras == other.loras &&
              cross == other.cross;
      }
-@@ -828,6 +912,10 @@ struct llm_graph_context {
+@@ -828,6 +919,10 @@ struct llm_graph_context {
      ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
  
      const llama_adapter_cvec     * cvec;
@@ -769,7 +785,7 @@ index a6e8c3985..6c9e6da61 100644
      const llama_adapter_loras    * loras;
      const llama_memory_context_i * mctx;
      const llama_cross            * cross;
-@@ -854,6 +942,10 @@ struct llm_graph_context {
+@@ -854,6 +949,10 @@ struct llm_graph_context {
               ggml_tensor * cur,
                       int   il) const;
  

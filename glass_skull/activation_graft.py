@@ -18,19 +18,31 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import DATA_DIR
-from .llama_client import chat_completion, trace_glass_prompt
+from .llama_client import apply_chat_template, chat_completion, trace_glass_prompt
 
 GRAFT_DIR = DATA_DIR / "activation_graft"
 CONCEPT_DIR = GRAFT_DIR / "concepts"
 RUN_DIR = GRAFT_DIR / "runs"
 
+# Legacy fixed dim cap. Payloads now keep dims per layer until the truncated
+# vector carries NORM_COVERAGE_TARGET of the concept's norm — a fixed 64 dims
+# covered only 59% on a 5376-wide model (cosine ~0.59 to the true direction),
+# which degraded output without expressing the concept. The server's sparse
+# steering path builds one bias vector per layer regardless of target count,
+# so a larger payload costs nothing at inference time.
 TOP_DIMS_PER_LAYER = 64
+NORM_COVERAGE_TARGET = 0.95
 
-# Live-calibrated on gemma-4 26B: applying the concept at a mean per-layer
-# norm of ~34 shifts tone while staying coherent (~113 * 0.3 from the sweep;
-# ~2x that starts breaking down). Concepts are rescaled to this norm at apply
-# time so strength does not depend on how many pairs were averaged (averaging
-# varied pairs shrinks the raw norm and was silently diluting steering).
+# Strength is sized relative to the model's own resid_pre magnitude, measured
+# at build time (mean norm of the positive prompts' final-token vectors across
+# the concept layers). Live-calibrated on gemma-4 31B (resid ~250 at layers
+# 24-42): applying each layer's delta at ~6% of the resident norm (~15) gives
+# a clean tone shift at full coherence; ~9% starts looping, ~11% degrades.
+# This fraction transfers across models because it scales with what the model
+# actually carries in the stream; a fixed absolute norm does not.
+RESID_APPLY_FRACTION = 0.06
+# Fallback for concepts saved before resid norms were recorded: fixed mean
+# per-layer apply norm (original gemma-4 26B calibration).
 TARGET_APPLY_NORM = 34.0
 
 STEERING_MODES = {
@@ -122,34 +134,61 @@ def build_concept(
     max_new_tokens: int = 64,
     trace_fn: Callable[..., dict[str, Any]] = trace_glass_prompt,
     chat_fn: Callable[..., str] = chat_completion,
+    template_fn: Callable[..., str] | None = apply_chat_template,
 ) -> dict[str, Any]:
     """Trace each pair, average per-layer deltas, persist, return the concept.
-    token_scope is stored on the concept and used automatically at run time."""
+    token_scope is stored on the concept and used automatically at run time.
+
+    Pairs are rendered through the server's chat template before tracing so
+    the sampled activations come from the same distribution generation runs
+    in (system prompt + template tokens, delta at the position where the
+    model starts writing). Raw untemplated text is a fallback only."""
     layers = middle_layers(layer_count)
     note = progress or (lambda message: None)
 
+    def _trace_text(prompt: str) -> str:
+        if template_fn is None:
+            return prompt
+        rendered = template_fn(base_url, prompt, model_alias=model_alias)
+        return rendered or prompt
+
     sums: dict[int, list[float]] = {}
+    resid_norm_sums: dict[int, float] = {}
     pair_count = 0
+    template_aligned = True
+    seen_pairs: set[tuple[str, str]] = set()
     for pair in pairs:
         note(f"Tracing pair {pair['id'] + 1}/{len(pairs)}...")
-        pos = _final_token_vectors(trace_fn(base_url, pair["positive_prompt"], model_alias=model_alias, layers=layers, include_vectors=True))
-        neg = _final_token_vectors(trace_fn(base_url, pair["negative_prompt"], model_alias=model_alias, layers=layers, include_vectors=True))
+        seen_pairs.add((pair["positive_prompt"], pair["negative_prompt"]))
+        pos_text = _trace_text(pair["positive_prompt"])
+        neg_text = _trace_text(pair["negative_prompt"])
+        if pos_text == pair["positive_prompt"] or neg_text == pair["negative_prompt"]:
+            template_aligned = False
+        pos = _final_token_vectors(trace_fn(base_url, pos_text, model_alias=model_alias, layers=layers, include_vectors=True))
+        neg = _final_token_vectors(trace_fn(base_url, neg_text, model_alias=model_alias, layers=layers, include_vectors=True))
         shared = sorted(set(pos) & set(neg))
         if not shared:
             raise RuntimeError(f"Pair {pair['id']}: trace returned no shared layers with vectors.")
         for layer in shared:
             width = min(len(pos[layer]), len(neg[layer]))
             delta = [float(pos[layer][i]) - float(neg[layer][i]) for i in range(width)]
+            resid_norm_sums[layer] = resid_norm_sums.get(layer, 0.0) + sum(float(v) * float(v) for v in pos[layer]) ** 0.5
             if layer in sums:
                 existing = sums[layer]
                 sums[layer] = [existing[i] + delta[i] for i in range(min(len(existing), width))]
             else:
                 sums[layer] = delta
         pair_count += 1
+    if not template_aligned:
+        note("Chat template unavailable; traced raw prompts instead (weaker transfer to steered runs).")
+    if len(seen_pairs) < pair_count:
+        note(f"Note: only {len(seen_pairs)} distinct pair(s) — duplicates average to a single sample and add nothing.")
 
     vectors = {layer: [value / pair_count for value in values] for layer, values in sums.items()}
     norms = {layer: sum(v * v for v in values) ** 0.5 for layer, values in vectors.items()}
     mean_norm = sum(norms.values()) / len(norms) if norms else 0.0
+    resid_norms = {layer: total / pair_count for layer, total in resid_norm_sums.items()}
+    mean_resid_norm = sum(resid_norms.values()) / len(resid_norms) if resid_norms else 0.0
     hidden_size = max((len(values) for values in vectors.values()), default=0)
 
     note("Sampling the first positive prompt's actual response...")
@@ -169,12 +208,18 @@ def build_concept(
         "concept_vectors": {str(layer): values for layer, values in vectors.items()},
         "summary_stats": {
             "pair_count": pair_count,
+            "distinct_pair_count": len(seen_pairs),
             "layers": sorted(vectors),
             "layer_count": len(vectors),
             "hidden_size": hidden_size,
             "mean_norm": mean_norm,
             "norms": {str(layer): norms[layer] for layer in norms},
-            "token_strategy": "final_prompt_token",
+            # typical resid_pre magnitude of this model at these layers, for
+            # sizing the applied delta relative to the resident signal
+            "mean_resid_norm": mean_resid_norm,
+            "resid_norms": {str(layer): resid_norms[layer] for layer in resid_norms},
+            "template_aligned": template_aligned,
+            "token_strategy": "final_prompt_token_templated" if template_aligned else "final_prompt_token",
             "layer_strategy": "middle_40_to_70_percent",
         },
     }
@@ -273,21 +318,48 @@ def steering_payload_from_concept(
     mode: str,
     token_scope: str = "all",
     strength_multiplier: float = 1.0,
-    top_dims: int = TOP_DIMS_PER_LAYER,
+    top_dims: int | None = None,
 ) -> dict[str, Any]:
-    """Top-K dims per layer of the averaged delta as per-target-delta steering."""
+    """Per-layer delta dims as per-target-delta steering. By default each
+    layer keeps its strongest dims until the truncated vector carries
+    NORM_COVERAGE_TARGET of the layer's norm (direction stays faithful on any
+    hidden size); pass top_dims for a fixed per-layer cap instead.
+
+    Strength: concepts carrying build-time resid norms are applied at
+    RESID_APPLY_FRACTION of the model's own resid_pre magnitude, each layer
+    normalized to the same apply norm (the live-validated configuration).
+    Legacy concepts fall back to the fixed TARGET_APPLY_NORM mean scale."""
     vectors = concept.get("concept_vectors") or {}
-    norms = [sum(v * v for v in values) ** 0.5 for values in vectors.values()]
+    norms_by_layer = {key: sum(v * v for v in values) ** 0.5 for key, values in vectors.items()}
+    norms = list(norms_by_layer.values())
     mean_norm = sum(norms) / len(norms) if norms else 0.0
-    norm_scale = (TARGET_APPLY_NORM / mean_norm) if mean_norm > 0 else 1.0
-    multiplier = STEERING_MODES[mode] * norm_scale * float(strength_multiplier)
+    mean_resid_norm = float((concept.get("summary_stats") or {}).get("mean_resid_norm") or 0.0)
+    mode_strength = STEERING_MODES[mode] * float(strength_multiplier)
+    apply_norm = RESID_APPLY_FRACTION * mean_resid_norm if mean_resid_norm > 0 else 0.0
+    legacy_scale = (TARGET_APPLY_NORM / mean_norm) if mean_norm > 0 else 1.0
     targets = []
     covered = 0.0
     total = 0.0
     for layer_text, values in vectors.items():
         layer = int(layer_text)
-        ranked = sorted(range(len(values)), key=lambda i: -abs(values[i]))[: max(1, top_dims)]
-        total += sum(v * v for v in values)
+        layer_norm = norms_by_layer[layer_text]
+        if apply_norm > 0 and layer_norm > 0:
+            multiplier = mode_strength * apply_norm / layer_norm
+        else:
+            multiplier = mode_strength * legacy_scale
+        ranked_all = sorted(range(len(values)), key=lambda i: -abs(values[i]))
+        layer_total = sum(v * v for v in values)
+        if top_dims is not None:
+            ranked = ranked_all[: max(1, top_dims)]
+        else:
+            ranked = []
+            layer_covered = 0.0
+            for dim in ranked_all:
+                ranked.append(dim)
+                layer_covered += values[dim] * values[dim]
+                if layer_total > 0 and layer_covered / layer_total >= NORM_COVERAGE_TARGET ** 2:
+                    break
+        total += layer_total
         covered += sum(values[i] * values[i] for i in ranked)
         for dim in ranked:
             targets.append({

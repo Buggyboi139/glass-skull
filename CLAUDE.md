@@ -203,13 +203,28 @@ Activation Graft guidance:
 
 - Keep it minimal: no layer/token/dimension controls, no vector editors, no
   neuron-level charts. High-level modes and one-click tweaks only.
-- `TARGET_APPLY_NORM` (34.0) in `glass_skull/activation_graft.py` is
-  live-calibrated: concepts are rescaled to this mean per-layer norm at apply
-  time so strength does not depend on pair count. ~2x this starts producing
-  gibberish. Do not raise it without re-testing against a real model.
+- Concept extraction is chat-template aligned: pairs are rendered through
+  `/apply-template` (same system prompt and reasoning-off kwargs as
+  `chat_completion`) before tracing, so the delta is sampled at the position
+  where generation starts. Raw-prompt tracing is a fallback only and is
+  flagged on the concept (`summary_stats.template_aligned`).
+- Strength is sized per model: `RESID_APPLY_FRACTION` (0.06) of the build-time
+  measured resid_pre norm (`summary_stats.mean_resid_norm`), each layer
+  normalized to that apply norm. Live-calibrated on gemma-4 31B (~15 of ~250
+  resident norm = clean tone shift; ~1.5x loops, ~2x degrades). Concepts
+  without resid stats fall back to the fixed `TARGET_APPLY_NORM` (34.0). Do
+  not change either constant without re-testing against a real model.
+- Payloads keep dims per layer until `NORM_COVERAGE_TARGET` (95%) of the
+  layer norm is covered — a fixed small cap silently bends the steering
+  direction on wide models (64 dims covered only 59% on a 5376-wide model).
 - Graft applies concepts through the per-target-delta steering contract and
   bypasses the manual-UI 64-target cap by constructing its payload directly;
-  that is intentional (top 64 dims per layer across ~10 layers).
+  that is intentional (thousands of dims per layer across the middle band).
+- The graft layer band comes from `_graft_layer_count()` in `main.py`, which
+  must read the TOP-LEVEL `layers` field of `/glass-skull/info` (the `model`
+  sub-object has no depth). Its 32-layer fallback once built a 60-layer
+  model's concept at layers 12-22 instead of 24-42 — early-layer steering
+  degrades output without shifting tone.
 
 Map interactions to preserve:
 

@@ -728,6 +728,39 @@ def get_glass_info(base_url: str, model_alias: str | None = None, timeout: float
     )
 
 
+def apply_chat_template(
+    base_url: str,
+    prompt: str,
+    system_prompt: str | None = None,
+    model_alias: str | None = None,
+    timeout: float = 30.0,
+) -> str:
+    """Render a user prompt through the server's chat template exactly the way
+    chat_completion() will run it (same system prompt, same reasoning-off
+    template kwargs). Returns "" when the endpoint is unavailable so callers
+    can fall back to the raw prompt."""
+    base_url = normalize_base_url(base_url)
+    messages = [
+        {"role": "system", "content": system_prompt or LOCAL_DIRECT_SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+    payload: dict[str, Any] = {"messages": messages, **REASONING_OFF_PARAMS}
+    model_id = _resolve_model_id(base_url, model_alias)
+    if model_id:
+        payload["model"] = model_id
+    try:
+        result = _request_json(
+            "POST",
+            _join_url(base_url, "/apply-template"),
+            payload=payload,
+            timeout=timeout,
+        )
+    except Exception:
+        return ""
+    rendered = result.get("prompt") if isinstance(result, dict) else None
+    return str(rendered) if isinstance(rendered, str) and rendered.strip() else ""
+
+
 def trace_glass_prompt(
     base_url: str,
     prompt: str,

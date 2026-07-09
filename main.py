@@ -2480,10 +2480,17 @@ def render_command_deck_model_selector() -> None:
 
 
 def _graft_layer_count(model_meta: dict | None, local_glass_info: dict | None) -> int:
-    for source in (model_meta or {}, ((local_glass_info or {}).get("model") or {})):
-        for key in ("layerCount", "layer_count", "n_layer"):
+    # /glass-skull/info reports the depth at the TOP level ("layers"), not on
+    # the "model" sub-object; missing it here once sent a 60-layer model's
+    # concept to layers 12-22 (the 32-layer fallback band) instead of 24-42.
+    info = local_glass_info or {}
+    for source in (model_meta or {}, info, (info.get("model") or {})):
+        for key in ("layerCount", "layer_count", "n_layer", "layers"):
+            value = source.get(key)
+            if isinstance(value, bool) or isinstance(value, list):
+                continue
             try:
-                value = int(source.get(key) or 0)
+                value = int(value or 0)
             except (TypeError, ValueError):
                 value = 0
             if value > 0:
@@ -2589,11 +2596,10 @@ def render_graft_help() -> None:
             "These are not steered yet — the run generates both a plain baseline and a steered response for each.\n"
             "3. **Run steering** — pick a concept (it must match the active model), a mode "
             "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), and "
-            "**strength — the main driver** (x0.4 - x1.0 is the usual coherent window). Scope is set on the "
-            "concept at build time and applied automatically; the tweak buttons can override it per run. "
-            "Tip: prompt-derived concepts usually need **Prompt + generation** — the vector shifts how the "
-            "model *reads* the prompt, and generation follows. Generation-only often degrades output without "
-            "shifting tone. Run.\n"
+            "**strength — the main driver** (x0.8 - x1.4 is the usual coherent window; x1.0 targets ~6% of "
+            "the model's own activation magnitude). Scope is set on the concept at build time and applied "
+            "automatically; the tweak buttons can override it per run. **Generation only** weaves the concept "
+            "subtly into an otherwise normal answer; **Prompt + generation** is the full tone takeover. Run.\n"
             "4. **Results** — baseline vs steered side by side, with a change score and degradation flags.\n"
             "5. **Map** — which prompts moved most.\n"
             "6. **Tweaks** — **Autotune** reruns from your current strength and steps down automatically until "
@@ -2631,7 +2637,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
             scope_ids,
             format_func=lambda value: SCOPE_LABELS.get(value, value),
             key="graft_scope",
-            help="Which tokens get steered when this concept is applied. Stored with the concept and used automatically at run time. If steering seems inert, try Prompt + generation — prompt-derived concepts usually need the prompt pass.",
+            help="Which tokens get steered when this concept is applied. Stored with the concept and used automatically at run time. Generation only = subtle, keeps the answer's frame; Prompt + generation = full tone takeover. If steering seems inert, switch to Prompt + generation or raise strength.",
         )
     with build_cols[2]:
         build_clicked = st.button("Build concept", width="stretch", type="primary")
@@ -2682,6 +2688,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
                     f"hidden size: {stats.get('hidden_size', 0)}",
                     f"vector norm: {float(stats.get('mean_norm') or 0):.2f}",
                     f"scope: {SCOPE_LABELS.get(built.get('token_scope') or 'all', built.get('token_scope') or 'all')}",
+                    "extraction: " + ("chat-template aligned" if stats.get("template_aligned") else "raw prompt"),
                     "status: ready",
                 ])
             )
@@ -2699,7 +2706,11 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         for item in concepts
     }
     pinned_lookup = {item["id"]: bool(item.get("pinned")) for item in concepts}
-    active_hidden_size = int((model_meta or {}).get("hiddenSize") or 0)
+    active_hidden_size = int(
+        (model_meta or {}).get("hiddenSize")
+        or (local_glass_info or {}).get("embedding_width")
+        or 0
+    )
     st.caption("Pin · Concept · Steering mode · Run — scope comes from the concept's build settings")
     run_cols = st.columns([0.7, 2.4, 1.4, 1])
     ensure_widget_choice("graft_selected_concept", concept_ids, st.session_state.get("graft_last_concept_id") or concept_ids[0])
@@ -2730,10 +2741,11 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         max_value=3.0,
         step=0.05,
         key="graft_strength_mult",
-        help="Multiplier on the calibrated concept strength. x0.4 - x1.0 is usually the coherent window "
-             "(varies by model and concept); below it nothing changes, above it output degrades.",
+        help="Multiplier on the calibrated concept strength (x1.0 = ~6% of the model's own activation "
+             "magnitude at the concept layers, sized per model at build time). Below ~x0.7 changes get "
+             "subtle; above ~x1.5 output starts looping.",
     )
-    st.caption("Ideal range: x0.4 - x1.0. Too weak = identical output, too strong = symbol soup. The Autotune button in Tweaks finds the window for you.")
+    st.caption("Ideal range: x0.8 - x1.4. Too weak = identical output, too strong = repetition loops, then symbol soup. The Autotune button in Tweaks finds the window for you.")
     if run_clicked:
         _run_graft_steering(selected_concept, mode, scope, float(strength_mult), active_hidden_size=active_hidden_size)
         latest = st.session_state.get("graft_last_run")

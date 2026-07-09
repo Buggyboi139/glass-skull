@@ -46,11 +46,17 @@ def test_build_concept_averages_pair_deltas_and_persists() -> None:
     concept = graft.build_concept(
         "http://local", "sarcasm", pairs, layer_count=30, model_label="test-model",
         trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "sample reply",
+        template_fn=None,
     )
     stats = concept["summary_stats"]
     assert stats["pair_count"] == 2
+    assert stats["distinct_pair_count"] == 2
     assert stats["layers"] == graft.middle_layers(30)
     assert stats["hidden_size"] == 4
+    assert stats["template_aligned"] is False  # template_fn=None -> raw prompts
+    # resident magnitude of the positive final-token vector: [5, 2, -1, 0.25]
+    expected_resid = (5.0**2 + 2.0**2 + 1.0**2 + 0.25**2) ** 0.5
+    assert stats["mean_resid_norm"] == pytest.approx(expected_resid)
     assert concept["sample_response"] == "sample reply"
     # delta isolates the contrast dim: final token has +2.0 on dim 1, 0 elsewhere
     first_layer = str(stats["layers"][0])
@@ -58,6 +64,32 @@ def test_build_concept_averages_pair_deltas_and_persists() -> None:
     saved = json.loads((graft.CONCEPT_DIR / f"{concept['id']}.json").read_text(encoding="utf-8"))
     assert saved["name"] == "sarcasm"
     assert graft.list_concepts()[0]["id"] == concept["id"]
+
+
+def test_build_concept_traces_templated_prompts_when_available() -> None:
+    pairs = graft.parse_prompt_pairs("q1 POS", "q1")
+    traced = []
+
+    def spy_trace(base_url, prompt, model_alias=None, layers=None, include_vectors=True):
+        traced.append(prompt)
+        return _fake_trace_factory()(base_url, prompt, model_alias, layers, include_vectors)
+
+    concept = graft.build_concept(
+        "http://local", "c", pairs, layer_count=30,
+        trace_fn=spy_trace, chat_fn=lambda *a, **k: "r",
+        template_fn=lambda base_url, prompt, model_alias=None: f"<sys><user>{prompt}<model>",
+    )
+    assert traced == ["<sys><user>q1 POS<model>", "<sys><user>q1<model>"]
+    assert concept["summary_stats"]["template_aligned"] is True
+    assert concept["summary_stats"]["token_strategy"] == "final_prompt_token_templated"
+
+    # empty render (endpoint missing) falls back to the raw prompt
+    fallback = graft.build_concept(
+        "http://local", "c2", pairs, layer_count=30,
+        trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "r",
+        template_fn=lambda *a, **k: "",
+    )
+    assert fallback["summary_stats"]["template_aligned"] is False
 
 
 def test_steering_payload_modes_scale_per_target_deltas() -> None:
@@ -75,6 +107,41 @@ def test_steering_payload_modes_scale_per_target_deltas() -> None:
     strong = graft.steering_payload_from_concept(concept, "strong_blend", top_dims=1)
     assert strong["payload"]["targets"][0]["delta"] == pytest.approx(3.0 * 1.5 * scale)
     assert 0 < strong["norm_coverage"] <= 1.0
+
+
+def test_default_payload_keeps_dims_until_coverage_target() -> None:
+    # one dominant dim + a long tail: a fixed small cap would drop most of the
+    # norm; the coverage default keeps enough tail dims to stay >= 95%
+    tail = [0.5] * 60
+    concept = {"concept_vectors": {"7": [10.0] + tail}, "name": "c"}
+    plan = graft.steering_payload_from_concept(concept, "difference")
+    assert plan["norm_coverage"] >= graft.NORM_COVERAGE_TARGET
+    assert 1 < plan["target_count"] <= 61
+    # explicit top_dims still applies a hard per-layer cap
+    capped = graft.steering_payload_from_concept(concept, "difference", top_dims=1)
+    assert capped["target_count"] == 1
+
+
+def test_resid_norms_drive_apply_strength_when_present() -> None:
+    # concept with build-time resid stats: each layer is normalized to
+    # RESID_APPLY_FRACTION of the model's own resid_pre magnitude
+    concept = {
+        "concept_vectors": {"10": [3.0, 4.0], "11": [0.0, 10.0]},
+        "summary_stats": {"mean_resid_norm": 250.0},
+        "name": "c",
+    }
+    apply_norm = graft.RESID_APPLY_FRACTION * 250.0
+    plan = graft.steering_payload_from_concept(concept, "difference", top_dims=2)
+    by_node = {t["node_id"]: t["delta"] for t in plan["payload"]["targets"]}
+    # layer 10 norm 5 -> scaled x3; layer 11 norm 10 -> scaled x1.5
+    assert by_node["L10-N0"] == pytest.approx(3.0 * apply_norm / 5.0)
+    assert by_node["L10-N1"] == pytest.approx(4.0 * apply_norm / 5.0)
+    assert by_node["L11-N1"] == pytest.approx(apply_norm)
+    # legacy concept without resid stats keeps the fixed-norm behavior
+    legacy = {"concept_vectors": {"10": [3.0, 4.0]}, "name": "c"}
+    legacy_plan = graft.steering_payload_from_concept(legacy, "difference", top_dims=2)
+    legacy_by_node = {t["node_id"]: t["delta"] for t in legacy_plan["payload"]["targets"]}
+    assert legacy_by_node["L10-N1"] == pytest.approx(4.0 * graft.TARGET_APPLY_NORM / 5.0)
 
 
 def test_apply_norm_is_independent_of_pair_dilution() -> None:
@@ -144,7 +211,7 @@ def test_run_steering_does_not_tune_when_output_is_coherent() -> None:
 
 def test_new_build_dumps_previous_unpinned_concepts() -> None:
     pairs = graft.parse_prompt_pairs("a POS", "a")
-    kwargs = dict(layer_count=30, trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "r")
+    kwargs = dict(layer_count=30, trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "r", template_fn=None)
     first = graft.build_concept("http://local", "one", pairs, **kwargs)
     graft.toggle_pinned_concept(first["id"])
     second = graft.build_concept("http://local", "two", pairs, **kwargs)
