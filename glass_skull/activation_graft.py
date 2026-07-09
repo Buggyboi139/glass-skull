@@ -265,7 +265,7 @@ def load_concept(concept_id: str) -> dict[str, Any]:
 def steering_payload_from_concept(
     concept: dict[str, Any],
     mode: str,
-    token_scope: str = "generated",
+    token_scope: str = "all",
     strength_multiplier: float = 1.0,
     top_dims: int = TOP_DIMS_PER_LAYER,
 ) -> dict[str, Any]:
@@ -348,7 +348,7 @@ def run_steering(
     concept: dict[str, Any],
     prompts: list[str],
     mode: str,
-    token_scope: str = "generated",
+    token_scope: str = "all",
     strength_multiplier: float = 1.0,
     model_alias: str | None = None,
     max_new_tokens: int = 96,

@@ -224,7 +224,7 @@ def init_state() -> None:
         "graft_concept_label": "",
         "graft_target_prompts": "",
         "graft_mode": "difference",
-        "graft_scope": "generated",
+        "graft_scope": "all",
         "graft_strength_mult": 1.0,
         "graft_last_concept_id": "",
         "graft_last_run": None,
@@ -2588,8 +2588,12 @@ def render_graft_help() -> None:
             "2. **Target prompts** — the *new, unrelated* prompts you want the concept applied to, one per line. "
             "These are not steered yet — the run generates both a plain baseline and a steered response for each.\n"
             "3. **Run steering** — pick a concept (it must match the active model), a mode "
-            "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), scope "
-            "(Generation only steers just the reply), and **strength — the main driver** (x0.4 - x1.0 is the usual coherent window). Run.\n"
+            "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), scope, "
+            "and **strength — the main driver** (x0.4 - x1.0 is the usual coherent window). "
+            "**Scope should almost always be Prompt + generation**: the concept was extracted from prompt-token "
+            "activations, so applying it to the prompt pass makes the model *read* the prompt as if the concept "
+            "were requested, and generation follows naturally. Generation-only injects a prompt-reading state "
+            "into response tokens — off-distribution, which mostly degrades output without shifting tone. Run.\n"
             "4. **Results** — baseline vs steered side by side, with a change score and degradation flags.\n"
             "5. **Map** — which prompts moved most.\n"
             "6. **Tweaks** — **Autotune** reruns from your current strength and steps down automatically until "
@@ -2702,7 +2706,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         mode = st.selectbox("Steering", mode_ids, format_func=lambda value: MODE_LABELS.get(value, value), key="graft_mode", label_visibility="collapsed")
     with run_cols[3]:
         scope_ids = list(SCOPE_LABELS)
-        ensure_widget_choice("graft_scope", scope_ids, "generated")
+        ensure_widget_choice("graft_scope", scope_ids, "all")
         scope = st.selectbox("Scope", scope_ids, format_func=lambda value: SCOPE_LABELS.get(value, value), key="graft_scope", label_visibility="collapsed")
     with run_cols[4]:
         run_clicked = st.button("Run", width="stretch", type="primary", key="graft_run")
@@ -2776,7 +2780,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         ("Invert", lambda m, s, x: ("inverse" if m != "inverse" else "difference", s, x), False),
         ("Generation only", lambda m, s, x: (m, "generated", x), False),
         ("Prompt + generation", lambda m, s, x: (m, "all", x), False),
-        ("Reset", lambda m, s, x: ("difference", "generated", 1.0), False),
+        ("Reset", lambda m, s, x: ("difference", "all", 1.0), False),
     ]
     for col, (label, adjust, tune) in zip(tweak_cols, tweaks):
         with col:
