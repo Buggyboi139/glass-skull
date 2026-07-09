@@ -2578,10 +2578,13 @@ def render_graft_help() -> None:
             "**Graft steers with whole concepts instead of individual nodes.** You teach it a concept by "
             "contrast, then apply that concept to unrelated prompts.\n\n"
             "1. **Build concept** — enter prompt pairs, one pair per line across the two boxes. The positive "
-            "line contains the concept, the matched negative line is the same prompt without it "
-            "(e.g. positive `convert 72f to c sarcastically`, negative `convert 72f to c`). The difference "
-            "between their activations isolates the concept and cancels everything shared. **More pairs with "
-            "varied subjects = a cleaner concept.** Label it and build (a couple of traces per pair).\n"
+            "line contains the concept, the matched negative line is the same prompt without it. "
+            "**Put the concept instruction at the START and make both lines END with identical words** "
+            "(e.g. positive `Sarcastically explain why the sky is blue.`, negative `Explain why the sky is "
+            "blue.`). The delta is sampled at the final prompt token, so identical endings cancel "
+            "word-identity noise and isolate the concept — ending every positive with the same instruction "
+            "word teaches the vector that *word* instead of the mood. More pairs with varied subjects and "
+            "varied instruction phrasings = a cleaner concept. Label it and build.\n"
             "2. **Target prompts** — the *new, unrelated* prompts you want the concept applied to, one per line. "
             "These are not steered yet — the run generates both a plain baseline and a steered response for each.\n"
             "3. **Run steering** — pick a concept (it must match the active model), a mode "
@@ -2610,9 +2613,9 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     st.subheader("1 · Build concept")
     pair_cols = st.columns(2)
     with pair_cols[0]:
-        st.text_area("Positive prompts (one per line)", key="graft_positive_prompts", height=110, placeholder="convert 72f to 72c sarcastically")
+        st.text_area("Positive prompts (one per line)", key="graft_positive_prompts", height=110, placeholder="Sarcastically explain why the sky is blue.\nWith dry sarcasm, describe how WiFi works.")
     with pair_cols[1]:
-        st.text_area("Negative prompts (line-matched)", key="graft_negative_prompts", height=110, placeholder="convert 72f to 72c")
+        st.text_area("Negative prompts (line-matched)", key="graft_negative_prompts", height=110, placeholder="Explain why the sky is blue.\nDescribe how WiFi works.")
     build_cols = st.columns([2, 1])
     with build_cols[0]:
         st.text_input("Concept label", key="graft_concept_label", placeholder="sarcasm")
