@@ -33,11 +33,15 @@ from glass_skull.activation_graft import (
     MODE_LABELS,
     SCOPE_LABELS,
     build_concept,
+    list_saved_runs,
     list_concepts,
     load_concept,
+    load_run,
     parse_prompt_pairs,
     run_steering,
+    save_run_pin,
     toggle_pinned_concept,
+    unsave_run,
 )
 from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_pinned_runs, load_run_artifact, prune_experiments, prune_experiments_keep_latest, save_activation_patch_recipe, toggle_pinned_run, write_json, write_run_artifact
 from glass_skull.fuzzing import run_fuzz_experiment
@@ -229,6 +233,15 @@ def init_state() -> None:
         "graft_last_concept_id": "",
         "graft_last_run": None,
         "graft_status": "",
+        "graft_run_scope_override": "",
+        "graft_run_scope_override_concept_id": "",
+        "graft_pin_title": "",
+        "graft_pin_notes": "",
+        "graft_pin_editor_run_id": "",
+        "graft_selected_saved_pin": "",
+        "graft_saved_pin_title": "",
+        "graft_saved_pin_notes": "",
+        "graft_saved_pin_editor_id": "",
         "map_compare_prompt_a": "",
         "map_compare_prompt_b": "",
         "map_compare_prompt_a_widget": "",
@@ -2518,6 +2531,172 @@ def _graft_concept_model_error(concept: dict, active_hidden_size: int) -> str:
     return ""
 
 
+def _load_graft_saved_run_into_state(run: dict[str, Any]) -> None:
+    st.session_state.graft_last_run = run
+    concept_id = str(run.get("concept_id") or "")
+    st.session_state.graft_last_concept_id = concept_id
+    st.session_state.graft_selected_concept_pending = concept_id
+    prompts = [
+        str(result.get("prompt") or "")
+        for result in (run.get("results") or [])
+        if isinstance(result, dict) and str(result.get("prompt") or "").strip()
+    ]
+    st.session_state.graft_target_prompts_pending = "\n".join(prompts)
+    st.session_state.graft_mode_pending = str(run.get("steering_mode") or "difference")
+    st.session_state.graft_strength_mult_pending = float(run.get("strength_multiplier") or 1.0)
+    st.session_state.graft_run_scope_override = str(run.get("token_scope") or "")
+    st.session_state.graft_run_scope_override_concept_id = concept_id
+
+
+def _apply_graft_pending_controls() -> None:
+    pending_targets = {
+        "graft_selected_concept_pending": "graft_selected_concept",
+        "graft_target_prompts_pending": "graft_target_prompts",
+        "graft_mode_pending": "graft_mode",
+        "graft_strength_mult_pending": "graft_strength_mult",
+    }
+    for pending_key, target_key in pending_targets.items():
+        if pending_key in st.session_state:
+            st.session_state[target_key] = st.session_state.pop(pending_key)
+
+
+def _default_graft_pin_title(run: dict[str, Any]) -> str:
+    label = str(run.get("concept_label") or "Graft run").strip() or "Graft run"
+    created = str(run.get("created_at") or "").replace("T", " ")[:16]
+    return f"{label} {created}".strip()
+
+
+def _graft_run_editor_marker(run: dict[str, Any]) -> str:
+    return f"{run.get('id') or ''}|{run.get('updated_at') or ''}"
+
+
+def _sync_graft_current_pin_editor(run: dict[str, Any]) -> None:
+    marker = _graft_run_editor_marker(run)
+    if st.session_state.get("graft_pin_editor_run_id") == marker:
+        return
+    st.session_state.graft_pin_editor_run_id = marker
+    st.session_state.graft_pin_title = str(run.get("title") or _default_graft_pin_title(run))
+    st.session_state.graft_pin_notes = str(run.get("notes") or "")
+
+
+def _sync_graft_saved_pin_editor(run_id: str) -> dict[str, Any] | None:
+    if not run_id:
+        return None
+    try:
+        run = load_run(run_id)
+    except Exception as exc:
+        st.warning(f"Could not load saved pin: {exc}")
+        return None
+    marker = _graft_run_editor_marker(run)
+    if st.session_state.get("graft_saved_pin_editor_id") != marker:
+        st.session_state.graft_saved_pin_editor_id = marker
+        st.session_state.graft_saved_pin_title = str(run.get("title") or _default_graft_pin_title(run))
+        st.session_state.graft_saved_pin_notes = str(run.get("notes") or "")
+    return run
+
+
+def _reset_graft_pin_editors() -> None:
+    st.session_state.graft_pin_editor_run_id = ""
+    st.session_state.graft_saved_pin_editor_id = ""
+
+
+def _render_graft_saved_pins_section(run: dict[str, Any] | None) -> None:
+    st.subheader("Saved pins")
+    if isinstance(run, dict):
+        _sync_graft_current_pin_editor(run)
+        current_cols = st.columns([1.5, 2.5, 1])
+        with current_cols[0]:
+            st.text_input("Current pin title", key="graft_pin_title")
+        with current_cols[1]:
+            st.text_area("Current pin notes", key="graft_pin_notes", height=72)
+        with current_cols[2]:
+            st.caption("Current run")
+            label = "Update pin" if run.get("saved") else "Save pin"
+            if st.button(label, width="stretch", key="graft_save_pin"):
+                try:
+                    updated = save_run_pin(
+                        str(run["id"]),
+                        title=str(st.session_state.get("graft_pin_title") or ""),
+                        notes=str(st.session_state.get("graft_pin_notes") or ""),
+                    )
+                except Exception as exc:
+                    st.error(f"Could not save pin: {exc}")
+                else:
+                    st.session_state.graft_last_run = updated
+                    st.session_state.graft_status = "Saved pin."
+                    _reset_graft_pin_editors()
+                    st.rerun()
+
+    saved_runs = list_saved_runs()
+    if not saved_runs:
+        st.caption("No saved pins yet.")
+        return
+
+    saved_ids = [str(item["id"]) for item in saved_runs]
+    saved_labels = {
+        str(item["id"]): (
+            f"{item.get('title') or item.get('concept_label') or item['id']} "
+            f"({item.get('concept_label') or 'unknown concept'}, {str(item.get('updated_at') or item.get('created_at') or '')[:10]})"
+        )
+        for item in saved_runs
+    }
+    ensure_widget_choice("graft_selected_saved_pin", saved_ids, saved_ids[0])
+    selected_id = st.selectbox(
+        "Saved pin",
+        saved_ids,
+        format_func=lambda value: saved_labels.get(value, value),
+        key="graft_selected_saved_pin",
+    )
+    selected_run = _sync_graft_saved_pin_editor(str(selected_id))
+    if not selected_run:
+        return
+    st.caption(
+        " | ".join([
+            f"updated: {str(selected_run.get('updated_at') or selected_run.get('created_at') or '')[:19].replace('T', ' ')}",
+            f"concept: {selected_run.get('concept_label') or 'unknown'}",
+            f"mode: {MODE_LABELS.get(selected_run.get('steering_mode'), selected_run.get('steering_mode', ''))}",
+            f"scope: {SCOPE_LABELS.get(selected_run.get('token_scope'), selected_run.get('token_scope', ''))}",
+            f"strength x{float(selected_run.get('strength_multiplier') or 1.0):.2f}",
+        ])
+    )
+    edit_cols = st.columns([1.5, 2.5])
+    with edit_cols[0]:
+        st.text_input("Saved pin title", key="graft_saved_pin_title")
+    with edit_cols[1]:
+        st.text_area("Saved pin notes", key="graft_saved_pin_notes", height=72)
+    action_cols = st.columns(3)
+    with action_cols[0]:
+        if st.button("View + Load", width="stretch", key="graft_load_saved_pin"):
+            _load_graft_saved_run_into_state(selected_run)
+            st.rerun()
+    with action_cols[1]:
+        if st.button("Update selected", width="stretch", key="graft_update_saved_pin"):
+            try:
+                updated = save_run_pin(
+                    str(selected_run["id"]),
+                    title=str(st.session_state.get("graft_saved_pin_title") or ""),
+                    notes=str(st.session_state.get("graft_saved_pin_notes") or ""),
+                )
+            except Exception as exc:
+                st.error(f"Could not update saved pin: {exc}")
+            else:
+                if isinstance(run, dict) and run.get("id") == updated.get("id"):
+                    st.session_state.graft_last_run = updated
+                _reset_graft_pin_editors()
+                st.rerun()
+    with action_cols[2]:
+        if st.button("Unsave", width="stretch", key="graft_unsave_pin"):
+            try:
+                updated = unsave_run(str(selected_run["id"]))
+            except Exception as exc:
+                st.error(f"Could not unsave pin: {exc}")
+            else:
+                if isinstance(run, dict) and run.get("id") == updated.get("id"):
+                    st.session_state.graft_last_run = updated
+                _reset_graft_pin_editors()
+                st.rerun()
+
+
 def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: float, active_hidden_size: int = 0, auto_tune: bool = False) -> None:
     prompts = [line.strip() for line in str(st.session_state.get("graft_target_prompts") or "").splitlines() if line.strip()]
     if not prompts:
@@ -2605,14 +2784,15 @@ def render_graft_help() -> None:
             "6. **Tweaks** — **Autotune** reruns from your current strength and steps down automatically until "
             "output stops degrading; Invert / scope / Reset rerun instantly. If output is symbol soup, hit "
             "Autotune; if nothing changed, raise the strength slider and Run again.\n\n"
-            "Building a new concept dumps previous unpinned ones (**📌 Keep** protects a concept); each steering run "
-            "replaces the previous run record. Concepts are saved per model and reusable across sessions."
+            "Building a new concept dumps previous unkept ones (**Keep concept** protects a concept). Unsaved steering "
+            "runs are pruned by later runs; **Saved pins** preserve specific results with local titles and notes."
         )
 
 
 def render_activation_graft_section(model_meta: dict | None, local_glass_info: dict | None) -> None:
     ui.title_anchor("activation_graft", "Activation Graft")
     ui.section_header("Activation Graft", "Contrast prompt pairs into a concept vector, then graft it onto new prompts. Separate from the node-mapping workflow.")
+    _apply_graft_pending_controls()
     render_graft_help()
     steering_caps = ((local_glass_info or {}).get("capabilities") or {}).get("direct_activation_steering") or {}
     if not steering_caps.get("per_target_delta"):
@@ -2699,10 +2879,11 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     st.subheader("3 · Run steering")
     if not concepts:
         ui.empty_state("No concepts yet", "Build a concept above to enable steering.")
+        _render_graft_saved_pins_section(None)
         return
     concept_ids = [item["id"] for item in concepts]
     concept_labels = {
-        item["id"]: ("📌 " if item.get("pinned") else "") + f"{item['name']} ({item.get('model') or 'unknown model'}, {item['created_at'][:10]})"
+        item["id"]: ("Kept " if item.get("pinned") else "") + f"{item['name']} ({item.get('model') or 'unknown model'}, {item['created_at'][:10]})"
         for item in concepts
     }
     pinned_lookup = {item["id"]: bool(item.get("pinned")) for item in concepts}
@@ -2711,15 +2892,15 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         or (local_glass_info or {}).get("embedding_width")
         or 0
     )
-    st.caption("Pin · Concept · Steering mode · Run — scope comes from the concept's build settings")
+    st.caption("Keep concept · Concept · Steering mode · Run")
     run_cols = st.columns([0.7, 2.4, 1.4, 1])
     ensure_widget_choice("graft_selected_concept", concept_ids, st.session_state.get("graft_last_concept_id") or concept_ids[0])
     scope_lookup = {item["id"]: str(item.get("token_scope") or "all") for item in concepts}
     with run_cols[0]:
         current_selection = st.session_state.get("graft_selected_concept") or concept_ids[0]
         is_pinned = pinned_lookup.get(current_selection, False)
-        if st.button("Unpin" if is_pinned else "📌 Keep", width="stretch", key="graft_pin_concept",
-                     help="Pinned concepts survive new builds. Unpinned concepts are dumped each time you build a new one."):
+        if st.button("Release concept" if is_pinned else "Keep concept", width="stretch", key="graft_pin_concept",
+                     help="Kept concepts survive new builds. Unkept concepts are dumped each time you build a new one."):
             toggle_pinned_concept(current_selection)
             st.rerun()
     with run_cols[1]:
@@ -2731,10 +2912,16 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     with run_cols[3]:
         run_clicked = st.button("Run", width="stretch", type="primary", key="graft_run")
     scope = scope_lookup.get(selected_concept, "all")
-    st.caption(f"Scope (from concept): {SCOPE_LABELS.get(scope, scope)}")
-    pending_strength = st.session_state.pop("graft_strength_mult_pending", None)
-    if pending_strength is not None:
-        st.session_state.graft_strength_mult = float(pending_strength)
+    scope_source = "from concept"
+    override_concept = st.session_state.get("graft_run_scope_override_concept_id")
+    override_scope = st.session_state.get("graft_run_scope_override")
+    if override_concept == selected_concept and override_scope:
+        scope = str(st.session_state.graft_run_scope_override)
+        scope_source = "from loaded pin"
+    elif override_scope:
+        st.session_state.graft_run_scope_override = ""
+        st.session_state.graft_run_scope_override_concept_id = ""
+    st.caption(f"Scope ({scope_source}): {SCOPE_LABELS.get(scope, scope)}")
     strength_mult = st.slider(
         "Strength",
         min_value=0.1,
@@ -2748,12 +2935,15 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     st.caption("Ideal range: x0.8 - x1.4. Too weak = identical output, too strong = repetition loops, then symbol soup. The Autotune button in Tweaks finds the window for you.")
     if run_clicked:
         _run_graft_steering(selected_concept, mode, scope, float(strength_mult), active_hidden_size=active_hidden_size)
+        st.session_state.graft_run_scope_override = ""
+        st.session_state.graft_run_scope_override_concept_id = ""
         latest = st.session_state.get("graft_last_run")
         if isinstance(latest, dict) and latest.get("auto_tuned"):
             st.session_state.graft_strength_mult_pending = float(latest["strength_multiplier"])
 
     run = st.session_state.get("graft_last_run")
     if not isinstance(run, dict):
+        _render_graft_saved_pins_section(None)
         return
 
     st.subheader("4 · Results")
@@ -2821,6 +3011,8 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
                     (latest or {}).get("strength_multiplier", new_mult) if isinstance(latest, dict) else new_mult
                 )
                 st.rerun()
+
+    _render_graft_saved_pins_section(run)
 
 
 def restore_default_ui_settings() -> None:

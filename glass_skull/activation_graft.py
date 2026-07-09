@@ -13,6 +13,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -78,6 +79,11 @@ def _looks_degraded(baseline: str, steered: str) -> bool:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _new_run_id(label: str) -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    return f"{stamp}_{uuid.uuid4().hex[:8]}_{_slug(label)}"
 
 
 def _slug(text: str) -> str:
@@ -253,6 +259,19 @@ def toggle_pinned_concept(concept_id: str) -> bool:
     return pinned
 
 
+def keep_pinned_concept(concept_id: str) -> bool:
+    concept_id = str(concept_id or "").strip()
+    if not concept_id:
+        return False
+    pins = load_pinned_concepts()
+    if concept_id in pins:
+        return False
+    pins.add(concept_id)
+    GRAFT_PINS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    GRAFT_PINS_PATH.write_text(json.dumps(sorted(pins)), encoding="utf-8")
+    return True
+
+
 def prune_concepts(keep_ids: set[str]) -> list[str]:
     """Dump previous concepts except pinned ones and keep_ids (the newest)."""
     CONCEPT_DIR.mkdir(parents=True, exist_ok=True)
@@ -266,14 +285,99 @@ def prune_concepts(keep_ids: set[str]) -> list[str]:
 
 
 def prune_runs(keep_ids: set[str]) -> list[str]:
-    """Dump previous steering-run records except keep_ids (the newest)."""
+    """Dump previous unsaved steering-run records except keep_ids."""
     RUN_DIR.mkdir(parents=True, exist_ok=True)
+    keep = set(keep_ids)
     deleted = []
     for path in RUN_DIR.glob("*.json"):
-        if path.stem not in set(keep_ids):
+        try:
+            run = load_run(path.stem)
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if path.stem not in keep and not run.get("saved"):
             path.unlink(missing_ok=True)
             deleted.append(path.stem)
     return deleted
+
+
+def _run_with_metadata_defaults(run: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(run)
+    created_at = str(normalized.get("created_at") or "")
+    normalized["saved"] = bool(normalized.get("saved", False))
+    normalized["title"] = str(normalized.get("title") or "")
+    normalized["notes"] = str(normalized.get("notes") or "")
+    normalized["updated_at"] = str(normalized.get("updated_at") or created_at)
+    return normalized
+
+
+def save_run(run: dict[str, Any]) -> Path:
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    normalized = _run_with_metadata_defaults(run)
+    run_id = str(normalized.get("id") or "").strip()
+    if not run_id:
+        raise ValueError("Run is missing an id.")
+    path = RUN_DIR / f"{run_id}.json"
+    path.write_text(json.dumps(normalized), encoding="utf-8")
+    return path
+
+
+def load_run(run_id: str) -> dict[str, Any]:
+    path = RUN_DIR / f"{run_id}.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Run {run_id} is not a JSON object.")
+    payload.setdefault("id", path.stem)
+    return _run_with_metadata_defaults(payload)
+
+
+def list_saved_runs() -> list[dict[str, Any]]:
+    """Saved run summaries, newest update first."""
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    summaries = []
+    for path in RUN_DIR.glob("*.json"):
+        try:
+            run = load_run(path.stem)
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not run.get("saved"):
+            continue
+        results = run.get("results") if isinstance(run.get("results"), list) else []
+        summaries.append({
+            "id": run.get("id") or path.stem,
+            "title": run.get("title", ""),
+            "notes": run.get("notes", ""),
+            "created_at": run.get("created_at", ""),
+            "updated_at": run.get("updated_at", ""),
+            "concept_id": run.get("concept_id", ""),
+            "concept_label": run.get("concept_label", ""),
+            "steering_mode": run.get("steering_mode", ""),
+            "token_scope": run.get("token_scope", ""),
+            "strength_multiplier": run.get("strength_multiplier", 1.0),
+            "target_count": run.get("target_count", 0),
+            "norm_coverage": run.get("norm_coverage", 0.0),
+            "prompt_count": len(results),
+            "path": str(path),
+        })
+    return sorted(summaries, key=lambda item: (item.get("updated_at") or item.get("created_at") or "", item.get("id") or ""), reverse=True)
+
+
+def save_run_pin(run_id: str, title: str = "", notes: str = "") -> dict[str, Any]:
+    run = load_run(run_id)
+    run["saved"] = True
+    run["title"] = str(title or "")
+    run["notes"] = str(notes or "")
+    run["updated_at"] = _now_iso()
+    keep_pinned_concept(str(run.get("concept_id") or ""))
+    save_run(run)
+    return run
+
+
+def unsave_run(run_id: str) -> dict[str, Any]:
+    run = load_run(run_id)
+    run["saved"] = False
+    run["updated_at"] = _now_iso()
+    save_run(run)
+    return run
 
 
 def save_concept(concept: dict[str, Any]) -> Path:
@@ -468,9 +572,14 @@ def run_steering(
             **_diff_summary(baseline, steered),
         })
 
+    created_at = _now_iso()
     run = {
-        "id": f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{_slug(concept.get('name', 'run'))}",
-        "created_at": _now_iso(),
+        "id": _new_run_id(concept.get("name", "run")),
+        "created_at": created_at,
+        "saved": False,
+        "title": "",
+        "notes": "",
+        "updated_at": created_at,
         "concept_id": concept.get("id", ""),
         "concept_label": concept.get("name", ""),
         "steering_mode": mode,
@@ -482,7 +591,6 @@ def run_steering(
         "norm_coverage": plan["norm_coverage"],
         "results": results,
     }
-    RUN_DIR.mkdir(parents=True, exist_ok=True)
-    (RUN_DIR / f"{run['id']}.json").write_text(json.dumps(run), encoding="utf-8")
+    save_run(run)
     prune_runs({run["id"]})
     return run

@@ -1254,6 +1254,31 @@ def _assert_no_visible_legacy_steering_workflow() -> None:
     assert "Backend Capability Status" not in main_source
 
 
+def _assert_activation_graft_saved_pin_source_contract() -> None:
+    main_source = Path("main.py").read_text()
+    tree = ast.parse(main_source)
+    lines = main_source.splitlines()
+
+    def function_source(name: str) -> str:
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                return "\n".join(lines[node.lineno - 1:node.end_lineno])
+        raise AssertionError(f"missing function {name}")
+
+    saved_source = function_source("_render_graft_saved_pins_section")
+    render_source = function_source("render_activation_graft_section")
+    assert "Saved pins" in saved_source
+    assert "Save pin" in saved_source
+    assert "Update pin" in saved_source
+    assert "View + Load" in saved_source
+    assert "key=\"graft_pin_concept\"" in render_source
+    assert "Keep concept" in render_source
+    assert "📌 Keep" not in render_source
+    assert "_load_graft_saved_run_into_state" in main_source
+    load_helper_source = main_source.split("def _load_graft_saved_run_into_state", 1)[1].split("\ndef ", 1)[0]
+    assert "run_steering(" not in load_helper_source
+
+
 def _assert_node_annotation_round_trip() -> None:
     path = Path("data/node_annotations/smoke_annotations.json")
     path.unlink(missing_ok=True)
@@ -1844,6 +1869,7 @@ def main() -> None:
     assert "build_activation_patch_backend_payload(active_recipe" not in main_source
     _assert_single_server_contract(main_source)
     _assert_no_visible_legacy_steering_workflow()
+    _assert_activation_graft_saved_pin_source_contract()
     render_source = inspect.getsource(activation_map_view.render_activation_map)
     assert "st.iframe" not in render_source
     assert "declare_component" in render_source

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -170,6 +171,127 @@ def test_run_steering_produces_baseline_steered_and_diff_summary() -> None:
     assert (graft.RUN_DIR / f"{run['id']}.json").exists()
 
 
+def test_runs_created_at_same_instant_get_distinct_file_names(monkeypatch) -> None:
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+
+    class FixedDatetime:
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 1, 2, 3, 4, 5, 123456, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(graft, "datetime", FixedDatetime)
+
+    first = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
+    second = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
+
+    assert first["id"] != second["id"]
+    assert {path.stem for path in graft.RUN_DIR.glob("*.json")} == {second["id"]}
+
+
+def test_saving_run_preserves_it_across_later_runs() -> None:
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+    first = graft.run_steering("http://local", concept, ["p1"], "difference", chat_fn=fake_chat)
+
+    saved = graft.save_run_pin(first["id"], title="Keep this run", notes="worth comparing later")
+    second = graft.run_steering("http://local", concept, ["p2"], "difference", chat_fn=fake_chat)
+
+    assert saved["saved"] is True
+    assert saved["title"] == "Keep this run"
+    remaining = {path.stem for path in graft.RUN_DIR.glob("*.json")}
+    assert first["id"] in remaining
+    assert second["id"] in remaining
+    assert [item["id"] for item in graft.list_saved_runs()] == [first["id"]]
+
+
+def test_saving_run_preserves_associated_concept_across_later_builds() -> None:
+    pairs = graft.parse_prompt_pairs("a POS", "a")
+    kwargs = dict(layer_count=30, trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "r", template_fn=None)
+    concept = graft.build_concept("http://local", "saved-concept", pairs, **kwargs)
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+    run = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
+
+    graft.save_run_pin(run["id"], title="Saved with concept", notes="")
+    graft.build_concept("http://local", "newer-one", pairs, **kwargs)
+    graft.build_concept("http://local", "newer-two", pairs, **kwargs)
+
+    concepts = {item["id"]: item for item in graft.list_concepts()}
+    assert concept["id"] in concepts
+    assert concepts[concept["id"]]["pinned"] is True
+
+
+def test_run_pin_title_and_notes_edits_persist() -> None:
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+    run = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
+
+    graft.save_run_pin(run["id"], title="First title", notes="first note")
+    graft.save_run_pin(run["id"], title="Edited title", notes="edited\nnote")
+
+    loaded = graft.load_run(run["id"])
+    assert loaded["saved"] is True
+    assert loaded["title"] == "Edited title"
+    assert loaded["notes"] == "edited\nnote"
+    assert loaded["updated_at"]
+    persisted = json.loads((graft.RUN_DIR / f"{run['id']}.json").read_text(encoding="utf-8"))
+    assert persisted["title"] == "Edited title"
+    assert persisted["notes"] == "edited\nnote"
+
+
+def test_unsaved_run_pin_becomes_eligible_for_pruning() -> None:
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+    first = graft.run_steering("http://local", concept, ["p1"], "difference", chat_fn=fake_chat)
+    graft.save_run_pin(first["id"], title="Temporary", notes="")
+    second = graft.run_steering("http://local", concept, ["p2"], "difference", chat_fn=fake_chat)
+
+    unsaved = graft.unsave_run(first["id"])
+    third = graft.run_steering("http://local", concept, ["p3"], "difference", chat_fn=fake_chat)
+
+    remaining = {path.stem for path in graft.RUN_DIR.glob("*.json")}
+    assert unsaved["saved"] is False
+    assert first["id"] not in remaining
+    assert second["id"] not in remaining
+    assert third["id"] in remaining
+
+
+def test_legacy_run_json_loads_with_unsaved_metadata_defaults() -> None:
+    legacy = {
+        "id": "legacy_run",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "concept_id": "c1",
+        "concept_label": "legacy",
+        "steering_mode": "difference",
+        "token_scope": "generated",
+        "strength_multiplier": 1.0,
+        "target_count": 1,
+        "norm_coverage": 1.0,
+        "results": [],
+    }
+    graft.RUN_DIR.mkdir(parents=True, exist_ok=True)
+    (graft.RUN_DIR / "legacy_run.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    loaded = graft.load_run("legacy_run")
+
+    assert loaded["saved"] is False
+    assert loaded["title"] == ""
+    assert loaded["notes"] == ""
+    assert loaded["updated_at"] == "2026-01-01T00:00:00+00:00"
+    assert graft.list_saved_runs() == []
+
+
+def test_prune_runs_skips_unreadable_json() -> None:
+    graft.RUN_DIR.mkdir(parents=True, exist_ok=True)
+    corrupt = graft.RUN_DIR / "recoverable_saved_pin.json"
+    corrupt.write_text("{", encoding="utf-8")
+
+    deleted = graft.prune_runs(set())
+
+    assert deleted == []
+    assert corrupt.exists()
+
+
 def test_run_steering_auto_tunes_down_when_first_output_degrades() -> None:
     concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [10.0, 0.0]}}
     coherent_below = graft.TARGET_APPLY_NORM * 0.7  # deltas under this behave
@@ -229,7 +351,7 @@ def test_new_steering_run_dumps_previous_run_records() -> None:
     first = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
     second = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
     remaining = {path.stem for path in graft.RUN_DIR.glob("*.json")}
-    assert remaining == {second["id"]} or remaining == {first["id"], second["id"]} and first["id"] == second["id"]
+    assert remaining == {second["id"]}
 
 
 def test_degradation_flags_catch_repetition_and_empty() -> None:

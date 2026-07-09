@@ -422,6 +422,74 @@ def test_graft_concept_model_mismatch_is_caught_client_side() -> None:
     assert check(unknown_meta, 0) == ""
 
 
+def test_graft_saved_pin_recall_queues_controls_without_model_call() -> None:
+    st = FakeStreamlit()
+    namespace = base_namespace(st)
+    model_calls: list[dict[str, Any]] = []
+    namespace["run_steering"] = lambda *args, **kwargs: model_calls.append({"args": args, "kwargs": kwargs})
+    funcs = load_main_functions({"_load_graft_saved_run_into_state"}, namespace)
+    run = {
+        "id": "run-1",
+        "saved": True,
+        "concept_id": "concept-1",
+        "concept_label": "sarcasm",
+        "steering_mode": "inverse",
+        "token_scope": "all",
+        "strength_multiplier": 1.35,
+        "results": [{"prompt": "first prompt"}, {"prompt": "second prompt"}],
+    }
+
+    funcs["_load_graft_saved_run_into_state"](run)
+
+    assert model_calls == []
+    assert st.session_state.graft_last_run == run
+    assert st.session_state.graft_last_concept_id == "concept-1"
+    assert st.session_state.graft_selected_concept_pending == "concept-1"
+    assert st.session_state.graft_target_prompts_pending == "first prompt\nsecond prompt"
+    assert st.session_state.graft_mode_pending == "inverse"
+    assert "graft_scope_pending" not in st.session_state
+    assert st.session_state.graft_run_scope_override == "all"
+    assert st.session_state.graft_run_scope_override_concept_id == "concept-1"
+    assert st.session_state.graft_strength_mult_pending == 1.35
+
+
+def test_graft_pin_editors_resync_after_metadata_update() -> None:
+    st = FakeStreamlit()
+    namespace = base_namespace(st)
+    saved_runs = {
+        "run-1": {
+            "id": "run-1",
+            "concept_label": "c",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "title": "Original title",
+            "notes": "original notes",
+        }
+    }
+    namespace["load_run"] = lambda run_id: dict(saved_runs[run_id])
+    funcs = load_main_functions(
+        {"_default_graft_pin_title", "_graft_run_editor_marker", "_sync_graft_current_pin_editor", "_sync_graft_saved_pin_editor"},
+        namespace,
+    )
+
+    funcs["_sync_graft_current_pin_editor"](saved_runs["run-1"])
+    funcs["_sync_graft_saved_pin_editor"]("run-1")
+    saved_runs["run-1"] = {
+        **saved_runs["run-1"],
+        "updated_at": "2026-01-01T00:01:00+00:00",
+        "title": "Edited title",
+        "notes": "edited notes",
+    }
+
+    funcs["_sync_graft_current_pin_editor"](saved_runs["run-1"])
+    funcs["_sync_graft_saved_pin_editor"]("run-1")
+
+    assert st.session_state.graft_pin_title == "Edited title"
+    assert st.session_state.graft_pin_notes == "edited notes"
+    assert st.session_state.graft_saved_pin_title == "Edited title"
+    assert st.session_state.graft_saved_pin_notes == "edited notes"
+
+
 def test_steering_payload_supports_more_than_ten_targets() -> None:
     from glass_skull.direct_activation_steering import build_direct_activation_steering_payload
 
