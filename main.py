@@ -224,7 +224,7 @@ def init_state() -> None:
         "graft_concept_label": "",
         "graft_target_prompts": "",
         "graft_mode": "difference",
-        "graft_scope": "all",
+        "graft_scope": "generated",
         "graft_strength_mult": 1.0,
         "graft_last_concept_id": "",
         "graft_last_run": None,
@@ -2588,12 +2588,12 @@ def render_graft_help() -> None:
             "2. **Target prompts** — the *new, unrelated* prompts you want the concept applied to, one per line. "
             "These are not steered yet — the run generates both a plain baseline and a steered response for each.\n"
             "3. **Run steering** — pick a concept (it must match the active model), a mode "
-            "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), scope, "
-            "and **strength — the main driver** (x0.4 - x1.0 is the usual coherent window). "
-            "**Scope should almost always be Prompt + generation**: the concept was extracted from prompt-token "
-            "activations, so applying it to the prompt pass makes the model *read* the prompt as if the concept "
-            "were requested, and generation follows naturally. Generation-only injects a prompt-reading state "
-            "into response tokens — off-distribution, which mostly degrades output without shifting tone. Run.\n"
+            "(difference = apply the concept, inverse = push away from it, blends = weaker/stronger), and "
+            "**strength — the main driver** (x0.4 - x1.0 is the usual coherent window). Scope is set on the "
+            "concept at build time and applied automatically; the tweak buttons can override it per run. "
+            "Tip: prompt-derived concepts usually need **Prompt + generation** — the vector shifts how the "
+            "model *reads* the prompt, and generation follows. Generation-only often degrades output without "
+            "shifting tone. Run.\n"
             "4. **Results** — baseline vs steered side by side, with a change score and degradation flags.\n"
             "5. **Map** — which prompts moved most.\n"
             "6. **Tweaks** — **Autotune** reruns from your current strength and steps down automatically until "
@@ -2620,10 +2620,20 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         st.text_area("Positive prompts (one per line)", key="graft_positive_prompts", height=110, placeholder="Sarcastically explain why the sky is blue.\nWith dry sarcasm, describe how WiFi works.")
     with pair_cols[1]:
         st.text_area("Negative prompts (line-matched)", key="graft_negative_prompts", height=110, placeholder="Explain why the sky is blue.\nDescribe how WiFi works.")
-    build_cols = st.columns([2, 1])
+    build_cols = st.columns([2, 1.2, 1])
     with build_cols[0]:
         st.text_input("Concept label", key="graft_concept_label", placeholder="sarcasm")
     with build_cols[1]:
+        scope_ids = list(SCOPE_LABELS)
+        ensure_widget_choice("graft_scope", scope_ids, "generated")
+        st.selectbox(
+            "Scope",
+            scope_ids,
+            format_func=lambda value: SCOPE_LABELS.get(value, value),
+            key="graft_scope",
+            help="Which tokens get steered when this concept is applied. Stored with the concept and used automatically at run time. If steering seems inert, try Prompt + generation — prompt-derived concepts usually need the prompt pass.",
+        )
+    with build_cols[2]:
         build_clicked = st.button("Build concept", width="stretch", type="primary")
     if build_clicked:
         try:
@@ -2640,6 +2650,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
                         _graft_layer_count(model_meta, local_glass_info),
                         model_alias=st.session_state.llama_model_alias or None,
                         model_label=active_model_label(),
+                        token_scope=str(st.session_state.get("graft_scope") or "generated"),
                         progress=status.write,
                     )
                 except Exception as exc:
@@ -2670,6 +2681,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
                     f"layers: {stats.get('layer_count', 0)} ({stats.get('layer_strategy', '')})",
                     f"hidden size: {stats.get('hidden_size', 0)}",
                     f"vector norm: {float(stats.get('mean_norm') or 0):.2f}",
+                    f"scope: {SCOPE_LABELS.get(built.get('token_scope') or 'all', built.get('token_scope') or 'all')}",
                     "status: ready",
                 ])
             )
@@ -2688,9 +2700,10 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     }
     pinned_lookup = {item["id"]: bool(item.get("pinned")) for item in concepts}
     active_hidden_size = int((model_meta or {}).get("hiddenSize") or 0)
-    st.caption("Pin · Concept · Steering mode · Scope · Run")
-    run_cols = st.columns([0.7, 2, 1.4, 1.4, 1])
+    st.caption("Pin · Concept · Steering mode · Run — scope comes from the concept's build settings")
+    run_cols = st.columns([0.7, 2.4, 1.4, 1])
     ensure_widget_choice("graft_selected_concept", concept_ids, st.session_state.get("graft_last_concept_id") or concept_ids[0])
+    scope_lookup = {item["id"]: str(item.get("token_scope") or "all") for item in concepts}
     with run_cols[0]:
         current_selection = st.session_state.get("graft_selected_concept") or concept_ids[0]
         is_pinned = pinned_lookup.get(current_selection, False)
@@ -2705,11 +2718,9 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         ensure_widget_choice("graft_mode", mode_ids, "difference")
         mode = st.selectbox("Steering", mode_ids, format_func=lambda value: MODE_LABELS.get(value, value), key="graft_mode", label_visibility="collapsed")
     with run_cols[3]:
-        scope_ids = list(SCOPE_LABELS)
-        ensure_widget_choice("graft_scope", scope_ids, "all")
-        scope = st.selectbox("Scope", scope_ids, format_func=lambda value: SCOPE_LABELS.get(value, value), key="graft_scope", label_visibility="collapsed")
-    with run_cols[4]:
         run_clicked = st.button("Run", width="stretch", type="primary", key="graft_run")
+    scope = scope_lookup.get(selected_concept, "all")
+    st.caption(f"Scope (from concept): {SCOPE_LABELS.get(scope, scope)}")
     pending_strength = st.session_state.pop("graft_strength_mult_pending", None)
     if pending_strength is not None:
         st.session_state.graft_strength_mult = float(pending_strength)
@@ -2780,7 +2791,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         ("Invert", lambda m, s, x: ("inverse" if m != "inverse" else "difference", s, x), False),
         ("Generation only", lambda m, s, x: (m, "generated", x), False),
         ("Prompt + generation", lambda m, s, x: (m, "all", x), False),
-        ("Reset", lambda m, s, x: ("difference", "all", 1.0), False),
+        ("Reset", lambda m, s, x: ("difference", scope_lookup.get(str(run.get("concept_id") or ""), "all"), 1.0), False),
     ]
     for col, (label, adjust, tune) in zip(tweak_cols, tweaks):
         with col:

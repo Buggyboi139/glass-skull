@@ -46,6 +46,7 @@ MODE_LABELS = {
     "strong_blend": "Blend strongly",
 }
 SCOPE_LABELS = {
+    "prompt": "Prompt only",
     "generated": "Generation only",
     "all": "Prompt + generation",
 }
@@ -116,12 +117,14 @@ def build_concept(
     layer_count: int,
     model_alias: str | None = None,
     model_label: str = "",
+    token_scope: str = "generated",
     progress: Callable[[str], None] | None = None,
     max_new_tokens: int = 64,
     trace_fn: Callable[..., dict[str, Any]] = trace_glass_prompt,
     chat_fn: Callable[..., str] = chat_completion,
 ) -> dict[str, Any]:
-    """Trace each pair, average per-layer deltas, persist, return the concept."""
+    """Trace each pair, average per-layer deltas, persist, return the concept.
+    token_scope is stored on the concept and used automatically at run time."""
     layers = middle_layers(layer_count)
     note = progress or (lambda message: None)
 
@@ -161,6 +164,7 @@ def build_concept(
         "model": model_label,
         "created_at": _now_iso(),
         "prompt_pairs": pairs,
+        "token_scope": token_scope if token_scope in SCOPE_LABELS else "generated",
         "sample_response": sample_response,
         "concept_vectors": {str(layer): values for layer, values in vectors.items()},
         "summary_stats": {
@@ -251,6 +255,8 @@ def list_concepts() -> list[dict[str, Any]]:
             "model": concept.get("model", ""),
             "created_at": concept.get("created_at", ""),
             "summary_stats": concept.get("summary_stats", {}),
+            # concepts saved before scope-at-build default to the known-good mode
+            "token_scope": concept.get("token_scope") or "all",
             "pinned": concept_id in pins,
             "path": str(path),
         })
