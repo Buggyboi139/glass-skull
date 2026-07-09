@@ -2782,8 +2782,8 @@ def render_graft_help() -> None:
             "4. **Results** — baseline vs steered side by side, with a change score and degradation flags.\n"
             "5. **Map** — which prompts moved most.\n"
             "6. **Tweaks** — **Autotune** reruns from your current strength and steps down automatically until "
-            "output stops degrading; Invert / scope / Reset rerun instantly. If output is symbol soup, hit "
-            "Autotune; if nothing changed, raise the strength slider and Run again.\n\n"
+            "output quality stabilizes; Invert / scope / Reset rerun instantly. If output quality drops, use "
+            "Autotune; if the effect is too subtle, raise the strength slider and run again.\n\n"
             "Building a new concept dumps previous unkept ones (**Keep concept** protects a concept). Unsaved steering "
             "runs are pruned by later runs; **Saved pins** preserve specific results with local titles and notes."
         )
@@ -2794,9 +2794,6 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     ui.section_header("Activation Graft", "Contrast prompt pairs into a concept vector, then graft it onto new prompts. Separate from the node-mapping workflow.")
     _apply_graft_pending_controls()
     render_graft_help()
-    steering_caps = ((local_glass_info or {}).get("capabilities") or {}).get("direct_activation_steering") or {}
-    if not steering_caps.get("per_target_delta"):
-        st.warning("This server does not advertise per-target delta steering. Rebuild/restart the managed llama.cpp server to use Activation Graft.")
     if st.session_state.get("graft_status"):
         st.info(st.session_state.graft_status)
 
@@ -2928,11 +2925,9 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         max_value=3.0,
         step=0.05,
         key="graft_strength_mult",
-        help="Multiplier on the calibrated concept strength (x1.0 = ~6% of the model's own activation "
-             "magnitude at the concept layers, sized per model at build time). Below ~x0.7 changes get "
-             "subtle; above ~x1.5 output starts looping.",
+        help="Scales the learned concept vector before it is applied. Start near x1.0; lower values make the effect subtler, while higher values make it stronger and may reduce output quality.",
     )
-    st.caption("Ideal range: x0.8 - x1.4. Too weak = identical output, too strong = repetition loops, then symbol soup. The Autotune button in Tweaks finds the window for you.")
+    st.caption("Start near x1.0 and adjust gradually. Use Autotune if output quality drops.")
     if run_clicked:
         _run_graft_steering(selected_concept, mode, scope, float(strength_mult), active_hidden_size=active_hidden_size)
         st.session_state.graft_run_scope_override = ""

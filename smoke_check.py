@@ -1266,11 +1266,17 @@ def _assert_activation_graft_saved_pin_source_contract() -> None:
         raise AssertionError(f"missing function {name}")
 
     saved_source = function_source("_render_graft_saved_pins_section")
+    help_source = function_source("render_graft_help")
     render_source = function_source("render_activation_graft_section")
     assert "Saved pins" in saved_source
     assert "Save pin" in saved_source
     assert "Update pin" in saved_source
     assert "View + Load" in saved_source
+    assert "This server does not advertise" not in render_source
+    assert "Scales the learned concept vector before it is applied." in render_source
+    assert "symbol soup" not in render_source
+    assert "output starts looping" not in render_source
+    assert "symbol soup" not in help_source
     assert "key=\"graft_pin_concept\"" in render_source
     assert "Keep concept" in render_source
     assert "📌 Keep" not in render_source
