@@ -1,0 +1,2896 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d15ccfd99..812f62afa 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -22,6 +22,7 @@ add_library(llama
+             llama-hparams.cpp
+             llama-impl.cpp
+             llama-io.cpp
++            llama-lens.cpp
+             llama-kv-cache.cpp
+             llama-kv-cache-iswa.cpp
+             llama-kv-cache-dsa.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 17b7e3245..e3338b82c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4,6 +4,7 @@
+ #include "llama-arch.h"
+ #include "llama-graph.h"
+ #include "llama-impl.h"
++#include "llama-lens.h"
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
+@@ -72,8 +73,8 @@ llama_context::llama_context(
+     cparams.no_perf                 = params.no_perf;
+     cparams.warmup                  = false;
+ 
+-    cparams.embeddings_layer_inp.resize(hparams.n_layer(), false);
+-    embd_layer_inp.resize(hparams.n_layer());
++    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
++    embd_layer_inp.resize(hparams.n_layer() + 1);
+ 
+     cparams.ctx_type     = params.ctx_type;
+     cparams.pooling_type = params.pooling_type;
+@@ -1149,7 +1150,7 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
+     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+ 
+-    GGML_ASSERT(lid < model.hparams.n_layer());
++    GGML_ASSERT(lid <= model.hparams.n_layer());
+ 
+     cparams.embeddings_layer_inp[lid] = enable;
+ 
+@@ -1161,9 +1162,11 @@ void llama_context::set_activation_delta(
+         int32_t task_id,
+         const llama_activation_delta_target * targets,
+         size_t n_targets,
++        const llama_activation_projection * projections,
++        size_t n_projections,
+         int32_t prompt_tokens,
+         llama_activation_delta_token_scope token_scope) {
+-    activation_delta.enabled = n_targets > 0;
++    activation_delta.enabled = n_targets > 0 || n_projections > 0;
+     activation_delta.task_id = task_id;
+     activation_delta.prompt_tokens = std::max<int32_t>(0, prompt_tokens);
+     activation_delta.token_scope = token_scope;
+@@ -1172,6 +1175,11 @@ void llama_context::set_activation_delta(
+     } else {
+         activation_delta.targets.clear();
+     }
++    if (projections && n_projections > 0) {
++        activation_delta.projections.assign(projections, projections + n_projections);
++    } else {
++        activation_delta.projections.clear();
++    }
+     activation_delta.patch_targets.clear();
+     activation_delta.hits.clear();
+     activation_delta.patch_hits.clear();
+@@ -1190,6 +1198,7 @@ void llama_context::set_activation_patch(
+     activation_delta.prompt_tokens = std::max<int32_t>(0, prompt_tokens);
+     activation_delta.token_scope = token_scope;
+     activation_delta.targets.clear();
++    activation_delta.projections.clear();
+     if (targets && n_targets > 0) {
+         activation_delta.patch_targets.assign(targets, targets + n_targets);
+     } else {
+@@ -1207,6 +1216,7 @@ void llama_context::clear_activation_delta() {
+     activation_delta.prompt_tokens = 0;
+     activation_delta.token_scope = LLAMA_ACTIVATION_DELTA_SCOPE_ALL;
+     activation_delta.targets.clear();
++    activation_delta.projections.clear();
+     activation_delta.patch_targets.clear();
+     activation_delta.hits.clear();
+     activation_delta.patch_hits.clear();
+@@ -1222,6 +1232,252 @@ const std::vector<llama_activation_patch_hit> & llama_context::get_activation_pa
+     return activation_delta.patch_hits;
+ }
+ 
++bool llama_context::glass_lens_compute(
++        const llama_glass_lens & lens,
++        int32_t layer,
++        const float * hidden,
++        int32_t n_cells,
++        float * out_logits,
++        float * out_hidden,
++        std::string & error) {
++    const int32_t n_embd = (int32_t) model.hparams.n_embd;
++    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
++    const int32_t n_layer = (int32_t) model.hparams.n_layer();
++    if (!hidden || n_cells <= 0 || n_cells > 32 || lens.d_model != n_embd) {
++        error = "invalid lens compute input";
++        return false;
++    }
++    if (layer != n_layer && !lens.matrix(layer)) {
++        error = format("lens has no matrix for layer %d", layer);
++        return false;
++    }
++    if (!model.output || !model.output_norm) {
++        error = "model has no compatible output norm/head";
++        return false;
++    }
++
++    const size_t max_nodes = 128;
++    std::vector<uint8_t> meta(
++            ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false));
++    ggml_init_params params = {
++        /*.mem_size   =*/ meta.size(),
++        /*.mem_buffer =*/ meta.data(),
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++    if (!ctx) {
++        error = "failed to create lens graph context";
++        return false;
++    }
++    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), max_nodes, false);
++    ggml_tensor * inp = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, n_cells);
++    ggml_set_input(inp);
++    ggml_set_name(inp, "glass_lens_hidden_in");
++
++    ggml_tensor * cur = inp;
++    if (layer != n_layer) {
++        cur = ggml_mul_mat(ctx.get(), lens.matrix(layer), cur);
++        if (ggml_tensor * bias = lens.bias(layer)) {
++            cur = ggml_add(ctx.get(), cur, bias);
++        }
++    }
++    ggml_tensor * lens_hidden = cur;
++    if (out_hidden) {
++        ggml_set_output(lens_hidden);
++    }
++
++    cur = ggml_rms_norm(ctx.get(), cur, model.hparams.f_norm_rms_eps);
++    cur = ggml_mul(ctx.get(), cur, model.output_norm);
++    if (model.output_norm_b) {
++        cur = ggml_add(ctx.get(), cur, model.output_norm_b);
++    }
++    cur = ggml_mul_mat(ctx.get(), model.output, cur);
++    if (model.output_s) {
++        cur = ggml_mul(ctx.get(), cur, model.output_s);
++    }
++    if (model.output_b) {
++        cur = ggml_add(ctx.get(), cur, model.output_b);
++    }
++    if (model.hparams.f_final_logit_softcapping > 0.0f) {
++        cur = ggml_scale(ctx.get(), cur, 1.0f / model.hparams.f_final_logit_softcapping);
++        cur = ggml_tanh(ctx.get(), cur);
++        cur = ggml_scale(ctx.get(), cur, model.hparams.f_final_logit_softcapping);
++    }
++    ggml_tensor * logits = cur;
++    ggml_set_output(logits);
++    ggml_build_forward_expand(gf, logits);
++
++    synchronize();
++    ggml_backend_sched_reset(sched.get());
++    gf_res_prev->reset();
++    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
++        error = "failed to allocate lens graph";
++        return false;
++    }
++    ggml_backend_tensor_set(inp, hidden, 0, (size_t) n_embd * n_cells * sizeof(float));
++    const ggml_status status = graph_compute(gf, n_cells > 1);
++    if (status != GGML_STATUS_SUCCESS) {
++        error = format("lens graph compute failed: %d", status);
++        return false;
++    }
++    ggml_backend_sched_synchronize(sched.get());
++    if (out_hidden) {
++        ggml_backend_tensor_get(lens_hidden, out_hidden, 0, (size_t) n_embd * n_cells * sizeof(float));
++    }
++    if (out_logits) {
++        ggml_backend_tensor_get(logits, out_logits, 0, (size_t) n_vocab * n_cells * sizeof(float));
++    }
++    return true;
++}
++
++bool llama_context::glass_lens_fit_matrices(
++        const float * x,
++        const float * y,
++        int32_t n_positions,
++        float * out_gram,
++        float * out_cross,
++        std::string & error) {
++    const int32_t d = (int32_t) model.hparams.n_embd;
++    if (!x || !y || !out_gram || !out_cross || n_positions <= 0) {
++        error = "invalid lens fit matrix input";
++        return false;
++    }
++
++    const size_t max_nodes = 32;
++    std::vector<uint8_t> meta(
++            ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false));
++    ggml_init_params params = {
++        /*.mem_size   =*/ meta.size(),
++        /*.mem_buffer =*/ meta.data(),
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr graph_ctx { ggml_init(params) };
++    if (!graph_ctx) {
++        error = "failed to create lens fit graph context";
++        return false;
++    }
++    ggml_cgraph * gf = ggml_new_graph_custom(graph_ctx.get(), max_nodes, false);
++    ggml_tensor * inp_x = ggml_new_tensor_2d(graph_ctx.get(), GGML_TYPE_F32, d, n_positions);
++    ggml_tensor * inp_y = ggml_new_tensor_2d(graph_ctx.get(), GGML_TYPE_F32, d, n_positions);
++    ggml_set_input(inp_x);
++    ggml_set_input(inp_y);
++    ggml_set_name(inp_x, "glass_lens_fit_x");
++    ggml_set_name(inp_y, "glass_lens_fit_y");
++
++    ggml_tensor * x_t = ggml_cont(graph_ctx.get(), ggml_transpose(graph_ctx.get(), inp_x));
++    ggml_tensor * y_t = ggml_cont(graph_ctx.get(), ggml_transpose(graph_ctx.get(), inp_y));
++    ggml_tensor * gram = ggml_mul_mat(graph_ctx.get(), x_t, x_t);
++    // GGML ne[0] is contiguous. Reversing operands makes the downloaded
++    // row-major matrix index [x_dim, y_dim] == sum_position x*y.
++    ggml_tensor * cross = ggml_mul_mat(graph_ctx.get(), y_t, x_t);
++    ggml_set_output(gram);
++    ggml_set_output(cross);
++    ggml_build_forward_expand(gf, gram);
++    ggml_build_forward_expand(gf, cross);
++
++    synchronize();
++    ggml_backend_sched_reset(sched.get());
++    gf_res_prev->reset();
++    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
++        error = "failed to allocate lens fit graph";
++        return false;
++    }
++    const size_t input_bytes = (size_t) d * n_positions * sizeof(float);
++    ggml_backend_tensor_set(inp_x, x, 0, input_bytes);
++    ggml_backend_tensor_set(inp_y, y, 0, input_bytes);
++    const ggml_status status = graph_compute(gf, true);
++    if (status != GGML_STATUS_SUCCESS) {
++        error = format("lens fit graph compute failed: %d", status);
++        return false;
++    }
++    ggml_backend_sched_synchronize(sched.get());
++    const size_t matrix_bytes = (size_t) d * d * sizeof(float);
++    ggml_backend_tensor_get(gram, out_gram, 0, matrix_bytes);
++    ggml_backend_tensor_get(cross, out_cross, 0, matrix_bytes);
++    return true;
++}
++
++bool llama_context::glass_lens_direction(
++        const llama_glass_lens & lens,
++        int32_t layer,
++        llama_token token,
++        bool unit,
++        float * out,
++        std::string & error) {
++    const int32_t n_embd = (int32_t) model.hparams.n_embd;
++    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
++    const int32_t n_layer = (int32_t) model.hparams.n_layer();
++    if (!out || token < 0 || token >= n_vocab || lens.d_model != n_embd) {
++        error = "invalid lens direction input";
++        return false;
++    }
++    if (layer != n_layer && !lens.matrix(layer)) {
++        error = format("lens has no matrix for layer %d", layer);
++        return false;
++    }
++    if (!model.output || !model.output_norm) {
++        error = "model has no compatible output norm/head";
++        return false;
++    }
++
++    const size_t max_nodes = 64;
++    std::vector<uint8_t> meta(
++            ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false));
++    ggml_init_params params = {
++        /*.mem_size   =*/ meta.size(),
++        /*.mem_buffer =*/ meta.data(),
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++    if (!ctx) {
++        error = "failed to create lens direction graph context";
++        return false;
++    }
++    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), max_nodes, false);
++    ggml_tensor * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
++    ggml_set_input(ids);
++    ggml_set_name(ids, "glass_lens_token_id");
++    ggml_tensor * cur = ggml_get_rows(ctx.get(), model.output, ids);
++    cur = ggml_mul(ctx.get(), cur, model.output_norm);
++    if (layer != n_layer) {
++        ggml_tensor * jt = ggml_cont(ctx.get(), ggml_transpose(ctx.get(), lens.matrix(layer)));
++        cur = ggml_mul_mat(ctx.get(), jt, cur);
++    }
++    ggml_set_output(cur);
++    ggml_build_forward_expand(gf, cur);
++
++    synchronize();
++    ggml_backend_sched_reset(sched.get());
++    gf_res_prev->reset();
++    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
++        error = "failed to allocate lens direction graph";
++        return false;
++    }
++    ggml_backend_tensor_set(ids, &token, 0, sizeof(token));
++    const ggml_status status = graph_compute(gf, false);
++    if (status != GGML_STATUS_SUCCESS) {
++        error = format("lens direction graph compute failed: %d", status);
++        return false;
++    }
++    ggml_backend_sched_synchronize(sched.get());
++    ggml_backend_tensor_get(cur, out, 0, (size_t) n_embd * sizeof(float));
++    if (unit) {
++        double sum_sq = 0.0;
++        for (int32_t i = 0; i < n_embd; ++i) {
++            sum_sq += (double) out[i] * out[i];
++        }
++        const float norm = (float) std::sqrt(sum_sq);
++        if (!(norm > 0.0f)) {
++            error = "lens direction has zero norm";
++            return false;
++        }
++        for (int32_t i = 0; i < n_embd; ++i) {
++            out[i] /= norm;
++        }
++    }
++    return true;
++}
++
+ void llama_context::set_nextn_layer_offset(int32_t offset) {
+     cparams.nextn_layer_offset = offset;
+ }
+@@ -3781,9 +4037,11 @@ void llama_set_activation_delta(
+         int32_t task_id,
+         const llama_activation_delta_target * targets,
+         size_t n_targets,
++        const llama_activation_projection * projections,
++        size_t n_projections,
+         int32_t prompt_tokens,
+         llama_activation_delta_token_scope token_scope) {
+-    ctx->set_activation_delta(task_id, targets, n_targets, prompt_tokens, token_scope);
++    ctx->set_activation_delta(task_id, targets, n_targets, projections, n_projections, prompt_tokens, token_scope);
+ }
+ 
+ void llama_set_activation_patch(
+@@ -3842,6 +4100,101 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
+     return ctx->get_embeddings_layer_inp(lid);
+ }
+ 
++llama_glass_lens * llama_glass_lens_load(
++        const llama_model * model,
++        const char * path,
++        char * error,
++        size_t error_size) {
++    std::string message;
++    llama_glass_lens * lens = model && path ? llama_glass_lens_load_impl(*model, path, message) : nullptr;
++    if (!lens && error && error_size > 0) {
++        snprintf(error, error_size, "%s", message.empty() ? "invalid model or lens path" : message.c_str());
++    }
++    return lens;
++}
++
++void llama_glass_lens_free(llama_glass_lens * lens) {
++    delete lens;
++}
++
++int32_t llama_glass_lens_d_model(const llama_glass_lens * lens) {
++    return lens ? lens->d_model : 0;
++}
++
++int32_t llama_glass_lens_target_layer(const llama_glass_lens * lens) {
++    return lens ? lens->target_layer : -1;
++}
++
++int32_t llama_glass_lens_n_prompts(const llama_glass_lens * lens) {
++    return lens ? lens->n_prompts : 0;
++}
++
++size_t llama_glass_lens_n_layers(const llama_glass_lens * lens) {
++    return lens ? lens->layers.size() : 0;
++}
++
++int32_t llama_glass_lens_layer(const llama_glass_lens * lens, size_t index) {
++    return lens && index < lens->layers.size() ? lens->layers[index] : -1;
++}
++
++bool llama_glass_lens_has_layer(const llama_glass_lens * lens, int32_t layer) {
++    return lens && lens->matrix(layer) != nullptr;
++}
++
++int llama_glass_lens_compute(
++        llama_context * ctx,
++        const llama_glass_lens * lens,
++        int32_t layer,
++        const float * hidden,
++        int32_t n_cells,
++        float * out_logits,
++        float * out_hidden,
++        char * error,
++        size_t error_size) {
++    std::string message;
++    const bool ok = ctx && lens && ctx->glass_lens_compute(
++            *lens, layer, hidden, n_cells, out_logits, out_hidden, message);
++    if (!ok && error && error_size > 0) {
++        snprintf(error, error_size, "%s", message.empty() ? "invalid context or lens" : message.c_str());
++    }
++    return ok ? 0 : -1;
++}
++
++int llama_glass_lens_fit_matrices(
++        llama_context * ctx,
++        const float * x,
++        const float * y,
++        int32_t n_positions,
++        float * out_gram,
++        float * out_cross,
++        char * error,
++        size_t error_size) {
++    std::string message;
++    const bool ok = ctx && ctx->glass_lens_fit_matrices(
++            x, y, n_positions, out_gram, out_cross, message);
++    if (!ok && error && error_size > 0) {
++        snprintf(error, error_size, "%s", message.empty() ? "invalid context or fit vectors" : message.c_str());
++    }
++    return ok ? 0 : -1;
++}
++
++int llama_glass_lens_direction(
++        llama_context * ctx,
++        const llama_glass_lens * lens,
++        int32_t layer,
++        llama_token token,
++        bool unit,
++        float * out,
++        char * error,
++        size_t error_size) {
++    std::string message;
++    const bool ok = ctx && lens && ctx->glass_lens_direction(*lens, layer, token, unit, out, message);
++    if (!ok && error && error_size > 0) {
++        snprintf(error, error_size, "%s", message.empty() ? "invalid context or lens" : message.c_str());
++    }
++    return ok ? 0 : -1;
++}
++
+ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
+     return ctx->set_sampler(seq_id, smpl);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 9219a92fe..7f3cc689a 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ struct llama_model;
++struct llama_glass_lens;
+ class llama_batch_allocr;
+ 
+ class llama_io_read_i;
+@@ -120,6 +121,8 @@ struct llama_context {
+             int32_t task_id,
+             const llama_activation_delta_target * targets,
+             size_t n_targets,
++            const llama_activation_projection * projections,
++            size_t n_projections,
+             int32_t prompt_tokens,
+             llama_activation_delta_token_scope token_scope);
+     void set_activation_patch(
+@@ -131,6 +134,28 @@ struct llama_context {
+     void clear_activation_delta();
+     const std::vector<llama_activation_delta_hit> & get_activation_delta_hits() const;
+     const std::vector<llama_activation_patch_hit> & get_activation_patch_hits() const;
++    bool glass_lens_compute(
++            const llama_glass_lens & lens,
++            int32_t layer,
++            const float * hidden,
++            int32_t n_cells,
++            float * out_logits,
++            float * out_hidden,
++            std::string & error);
++    bool glass_lens_direction(
++            const llama_glass_lens & lens,
++            int32_t layer,
++            llama_token token,
++            bool unit,
++            float * out,
++            std::string & error);
++    bool glass_lens_fit_matrices(
++            const float * x,
++            const float * y,
++            int32_t n_positions,
++            float * out_gram,
++            float * out_cross,
++            std::string & error);
+     void set_causal_attn(bool value);
+     void set_warmup(bool value);
+ 
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 76ada18e7..a2b478c44 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -116,6 +116,50 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
+ // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
+ 
++struct llama_glass_lens;
++
++LLAMA_API struct llama_glass_lens * llama_glass_lens_load(
++        const struct llama_model * model,
++        const char * path,
++        char * error,
++        size_t error_size);
++LLAMA_API void llama_glass_lens_free(struct llama_glass_lens * lens);
++LLAMA_API int32_t llama_glass_lens_d_model(const struct llama_glass_lens * lens);
++LLAMA_API int32_t llama_glass_lens_target_layer(const struct llama_glass_lens * lens);
++LLAMA_API int32_t llama_glass_lens_n_prompts(const struct llama_glass_lens * lens);
++LLAMA_API size_t llama_glass_lens_n_layers(const struct llama_glass_lens * lens);
++LLAMA_API int32_t llama_glass_lens_layer(const struct llama_glass_lens * lens, size_t index);
++LLAMA_API bool llama_glass_lens_has_layer(const struct llama_glass_lens * lens, int32_t layer);
++LLAMA_API int llama_glass_lens_compute(
++        struct llama_context * ctx,
++        const struct llama_glass_lens * lens,
++        int32_t layer,
++        const float * hidden,
++        int32_t n_cells,
++        float * out_logits,
++        float * out_hidden,
++        char * error,
++        size_t error_size);
++LLAMA_API int llama_glass_lens_direction(
++        struct llama_context * ctx,
++        const struct llama_glass_lens * lens,
++        int32_t layer,
++        llama_token token,
++        bool unit,
++        float * out,
++        char * error,
++        size_t error_size);
++
++LLAMA_API int llama_glass_lens_fit_matrices(
++        struct llama_context * ctx,
++        const float * x,
++        const float * y,
++        int32_t n_positions,
++        float * out_gram,
++        float * out_cross,
++        char * error,
++        size_t error_size);
++
+ enum llama_activation_delta_token_scope : int32_t {
+     LLAMA_ACTIVATION_DELTA_SCOPE_ALL       = 0,
+     LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT    = 1,
+@@ -129,6 +173,11 @@ struct llama_activation_delta_target {
+     float   delta;
+ };
+ 
++struct llama_activation_projection {
++    int32_t layer;
++    std::vector<float> vector;
++};
++
+ struct llama_activation_delta_hit {
+     int32_t task_id;
+     int32_t layer;
+@@ -138,6 +187,7 @@ struct llama_activation_delta_hit {
+     int32_t token_phase;
+     float   signed_delta;
+     int32_t hit_count;
++    bool    project_out;
+ };
+ 
+ enum llama_activation_patch_mode : int32_t {
+@@ -180,6 +230,8 @@ LLAMA_API void llama_set_activation_delta(
+         int32_t task_id,
+         const struct llama_activation_delta_target * targets,
+         size_t n_targets,
++        const struct llama_activation_projection * projections,
++        size_t n_projections,
+         int32_t prompt_tokens,
+         enum llama_activation_delta_token_scope token_scope);
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8d4ce1359..82125a430 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -902,6 +902,12 @@ llm_graph_input_activation_delta::llm_graph_input_activation_delta(
+     } else {
+         bias_vec_values.resize((size_t) n_embd, 0.0f);
+         gate_values.resize((size_t) n_tokens, 0.0f);
++        if (state) {
++            const size_t n_projection = std::count_if(
++                    state->projections.begin(), state->projections.end(),
++                    [layer](const llama_activation_projection & item) { return item.layer == layer; });
++            projection_basis_values.resize((size_t) n_embd * n_projection, 0.0f);
++        }
+     }
+ }
+ 
+@@ -909,6 +915,7 @@ void llm_graph_input_activation_delta::set_input(const llama_ubatch * ubatch) {
+     if (!dense) {
+         std::fill(bias_vec_values.begin(), bias_vec_values.end(), 0.0f);
+         std::fill(gate_values.begin(), gate_values.end(), 0.0f);
++        std::fill(projection_basis_values.begin(), projection_basis_values.end(), 0.0f);
+ 
+         if (state && state->enabled && ubatch) {
+             for (int64_t i = 0; i < n_tokens && i < ubatch->n_tokens; ++i) {
+@@ -956,6 +963,56 @@ void llm_graph_input_activation_delta::set_input(const llama_ubatch * ubatch) {
+                         is_prompt ? LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT : LLAMA_ACTIVATION_DELTA_SCOPE_GENERATED,
+                         target.delta,
+                         node_end - node_start + 1,
++                        false,
++                    });
++                }
++            }
++
++            size_t basis_col = 0;
++            for (const auto & projection : state->projections) {
++                if (projection.layer != layer || projection.vector.size() != (size_t) n_embd) {
++                    continue;
++                }
++                float * dst = projection_basis_values.data() + basis_col * (size_t) n_embd;
++                std::copy(projection.vector.begin(), projection.vector.end(), dst);
++                for (size_t prev = 0; prev < basis_col; ++prev) {
++                    const float * q = projection_basis_values.data() + prev * (size_t) n_embd;
++                    double dot = 0.0;
++                    for (int64_t j = 0; j < n_embd; ++j) {
++                        dot += (double) dst[j] * q[j];
++                    }
++                    for (int64_t j = 0; j < n_embd; ++j) {
++                        dst[j] -= (float) dot * q[j];
++                    }
++                }
++                double norm2 = 0.0;
++                for (int64_t j = 0; j < n_embd; ++j) {
++                    norm2 += (double) dst[j] * dst[j];
++                }
++                if (norm2 > 1e-20) {
++                    const float inv_norm = 1.0f / std::sqrt((float) norm2);
++                    for (int64_t j = 0; j < n_embd; ++j) {
++                        dst[j] *= inv_norm;
++                    }
++                }
++                ++basis_col;
++
++                for (int64_t i = 0; i < n_tokens && i < ubatch->n_tokens; ++i) {
++                    if (gate_values[(size_t) i] == 0.0f || state->hits.size() >= LLAMA_ACTIVATION_DELTA_MAX_HIT_EVENTS) {
++                        continue;
++                    }
++                    const int32_t token_index = ubatch->pos ? ubatch->pos[i] : (int32_t) i;
++                    const bool is_prompt = token_index < state->prompt_tokens;
++                    state->hits.push_back({
++                        state->task_id,
++                        layer,
++                        0,
++                        (int32_t) n_embd - 1,
++                        token_index,
++                        is_prompt ? LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT : LLAMA_ACTIVATION_DELTA_SCOPE_GENERATED,
++                        0.0f,
++                        1,
++                        true,
+                     });
+                 }
+             }
+@@ -965,6 +1022,9 @@ void llm_graph_input_activation_delta::set_input(const llama_ubatch * ubatch) {
+         if (owns_gate) {
+             ggml_backend_tensor_set(gate, gate_values.data(), 0, gate_values.size()*sizeof(float));
+         }
++        if (projection_basis) {
++            ggml_backend_tensor_set(projection_basis, projection_basis_values.data(), 0, projection_basis_values.size()*sizeof(float));
++        }
+         return;
+     }
+ 
+@@ -1010,6 +1070,7 @@ void llm_graph_input_activation_delta::set_input(const llama_ubatch * ubatch) {
+                     is_prompt ? LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT : LLAMA_ACTIVATION_DELTA_SCOPE_GENERATED,
+                     target.delta,
+                     node_end - node_start + 1,
++                    false,
+                 });
+             }
+         }
+@@ -1329,12 +1390,27 @@ ggml_tensor * llm_graph_context::build_activation_delta(
+         }
+         inp->gate = activation_delta_gate;
+ 
++        const int64_t n_projection = (int64_t) inp->projection_basis_values.size() / cur->ne[0];
++        if (n_projection > 0) {
++            inp->projection_basis = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0], n_projection);
++            ggml_set_input(inp->projection_basis);
++            ggml_format_name(inp->projection_basis, "glass_skull_activation_projection_l%d", il);
++        }
++
+         ggml_tensor * bias_vec = inp->bias_vec;
+         ggml_tensor * gate = inp->gate;
++        ggml_tensor * projection_basis = inp->projection_basis;
+         res->add_input(std::move(inp));
+ 
+         ggml_tensor * delta = ggml_mul(ctx0, ggml_repeat(ctx0, bias_vec, cur), gate);
+         cur = ggml_add(ctx0, cur, delta); // cur = cur + bias_vec * gate
++        if (projection_basis) {
++            ggml_tensor * dots = ggml_mul_mat(ctx0, projection_basis, cur);
++            dots = ggml_mul(ctx0, dots, gate);
++            ggml_tensor * projected = ggml_mul_mat(
++                    ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, projection_basis)), dots);
++            cur = ggml_sub(ctx0, cur, projected);
++        }
+         cb(cur, "glass_skull_activation_delta", il);
+         return cur;
+     }
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index be3224b77..c50d5c15a 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -123,6 +123,7 @@ struct llama_activation_delta_runtime {
+     int32_t prompt_tokens = 0;
+     llama_activation_delta_token_scope token_scope = LLAMA_ACTIVATION_DELTA_SCOPE_ALL;
+     std::vector<llama_activation_delta_target> targets;
++    std::vector<llama_activation_projection> projections;
+     std::vector<llama_activation_delta_hit> hits;
+     std::vector<llama_activation_patch_target> patch_targets;
+     std::vector<llama_activation_patch_hit> patch_hits;
+@@ -136,6 +137,11 @@ struct llama_activation_delta_runtime {
+                 return true;
+             }
+         }
++        for (const auto & projection : projections) {
++            if (projection.layer == layer) {
++                return true;
++            }
++        }
+         for (const auto & target : patch_targets) {
+             if (target.layer == layer) {
+                 return true;
+@@ -651,10 +657,12 @@ public:
+     ggml_tensor * multiplier = nullptr;
+     ggml_tensor * bias = nullptr;
+     ggml_tensor * bias_vec = nullptr;
++    ggml_tensor * projection_basis = nullptr;
+     ggml_tensor * gate = nullptr;
+     std::vector<float> multiplier_values;
+     std::vector<float> bias_values;
+     std::vector<float> bias_vec_values;
++    std::vector<float> projection_basis_values;
+     std::vector<float> gate_values;
+ };
+ 
+diff --git a/src/llama-lens.cpp b/src/llama-lens.cpp
+new file mode 100644
+index 000000000..6c4acc119
+--- /dev/null
++++ b/src/llama-lens.cpp
+@@ -0,0 +1,150 @@
++#include "llama-lens.h"
++
++#include "llama-impl.h"
++#include "llama-mmap.h"
++#include "llama-model.h"
++
++#include <algorithm>
++#include <cstring>
++#include <stdexcept>
++
++ggml_tensor * llama_glass_lens::matrix(int32_t layer) const {
++    const auto it = jacobians.find(layer);
++    return it == jacobians.end() ? nullptr : it->second;
++}
++
++ggml_tensor * llama_glass_lens::bias(int32_t layer) const {
++    const auto it = biases.find(layer);
++    return it == biases.end() ? nullptr : it->second;
++}
++
++static int32_t lens_get_i32(const gguf_context * ctx, const char * key, int32_t fallback) {
++    const int id = gguf_find_key(ctx, key);
++    if (id < 0) {
++        return fallback;
++    }
++    switch (gguf_get_kv_type(ctx, id)) {
++        case GGUF_TYPE_UINT32: return (int32_t) gguf_get_val_u32(ctx, id);
++        case GGUF_TYPE_INT32:  return gguf_get_val_i32(ctx, id);
++        default: throw std::runtime_error(std::string("invalid integer metadata: ") + key);
++    }
++}
++
++static std::string lens_get_string(const gguf_context * ctx, const char * key, const std::string & fallback = {}) {
++    const int id = gguf_find_key(ctx, key);
++    if (id < 0) {
++        return fallback;
++    }
++    if (gguf_get_kv_type(ctx, id) != GGUF_TYPE_STRING) {
++        throw std::runtime_error(std::string("invalid string metadata: ") + key);
++    }
++    return gguf_get_val_str(ctx, id);
++}
++
++llama_glass_lens * llama_glass_lens_load_impl(
++        const llama_model & model,
++        const char * path,
++        std::string & error) {
++    try {
++        ggml_context * ctx_init = nullptr;
++        gguf_init_params params = {
++            /*.no_alloc =*/ true,
++            /*.ctx      =*/ &ctx_init,
++        };
++        gguf_context_ptr ctx_gguf { gguf_init_from_file(path, params) };
++        if (!ctx_gguf || !ctx_init) {
++            throw std::runtime_error("failed to open lens GGUF");
++        }
++        ggml_context_ptr ctx_meta { ctx_init };
++
++        if (lens_get_string(ctx_gguf.get(), "general.architecture") != "jlens") {
++            throw std::runtime_error("lens GGUF architecture must be jlens");
++        }
++
++        auto lens = std::make_unique<llama_glass_lens>();
++        lens->d_model = lens_get_i32(ctx_gguf.get(), "jlens.d_model", -1);
++        lens->target_layer = lens_get_i32(ctx_gguf.get(), "jlens.target_layer", -1);
++        lens->n_prompts = lens_get_i32(ctx_gguf.get(), "jlens.n_prompts", 0);
++        lens->fit_method = lens_get_string(ctx_gguf.get(), "jlens.fit_method", "regression");
++        lens->base_model = lens_get_string(ctx_gguf.get(), "jlens.base_model");
++        if (lens->d_model != (int32_t) model.hparams.n_embd) {
++            throw std::runtime_error(format("lens d_model %d does not match model n_embd %u", lens->d_model, model.hparams.n_embd));
++        }
++
++        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        if (!cpu_dev) {
++            throw std::runtime_error("no CPU backend available for lens");
++        }
++        auto * buft = ggml_backend_dev_buffer_type(cpu_dev);
++
++        const int n_tensors = gguf_get_n_tensors(ctx_gguf.get());
++        ggml_init_params tensor_params = {
++            /*.mem_size   =*/ (size_t) std::max(1, n_tensors) * ggml_tensor_overhead(),
++            /*.mem_buffer =*/ nullptr,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context_ptr ctx { ggml_init(tensor_params) };
++        if (!ctx) {
++            throw std::runtime_error("failed to create lens tensor context");
++        }
++
++        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tensors;
++        for (ggml_tensor * src = ggml_get_first_tensor(ctx_meta.get()); src; src = ggml_get_next_tensor(ctx_meta.get(), src)) {
++            const std::string name = src->name;
++            const std::string j_prefix = "jlens.J.";
++            const std::string b_prefix = "jlens.b.";
++            if (name.rfind(j_prefix, 0) != 0 && name.rfind(b_prefix, 0) != 0) {
++                continue;
++            }
++            const bool is_j = name.rfind(j_prefix, 0) == 0;
++            const int32_t layer = std::stoi(name.substr(is_j ? j_prefix.size() : b_prefix.size()));
++            if (is_j) {
++                if (src->type != GGML_TYPE_F16 || src->ne[0] != lens->d_model || src->ne[1] != lens->d_model) {
++                    throw std::runtime_error(format("%s must be f16 [%d,%d]", name.c_str(), lens->d_model, lens->d_model));
++                }
++            } else if (src->type != GGML_TYPE_F32 || src->ne[0] != lens->d_model || ggml_n_dims(src) != 1) {
++                throw std::runtime_error(format("%s must be f32 [%d]", name.c_str(), lens->d_model));
++            }
++            ggml_tensor * dst = ggml_dup_tensor(ctx.get(), src);
++            ggml_set_name(dst, src->name);
++            tensors.push_back({ src, dst });
++            if (is_j) {
++                lens->jacobians[layer] = dst;
++                lens->layers.push_back(layer);
++            } else {
++                lens->biases[layer] = dst;
++            }
++        }
++        if (lens->jacobians.empty()) {
++            throw std::runtime_error("lens GGUF contains no jlens.J.<layer> tensors");
++        }
++        std::sort(lens->layers.begin(), lens->layers.end());
++        lens->layers.erase(std::unique(lens->layers.begin(), lens->layers.end()), lens->layers.end());
++
++        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
++        if (!buf) {
++            throw std::runtime_error("failed to allocate lens tensor buffer");
++        }
++
++        llama_file file(path, "rb");
++        std::vector<uint8_t> read_buf;
++        for (const auto & pair : tensors) {
++            ggml_tensor * src = pair.first;
++            ggml_tensor * dst = pair.second;
++            const int index = gguf_find_tensor(ctx_gguf.get(), src->name);
++            const size_t offset = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), index);
++            const size_t size = ggml_nbytes(src);
++            read_buf.resize(size);
++            file.seek(offset, SEEK_SET);
++            file.read_raw(read_buf.data(), size);
++            ggml_backend_tensor_set(dst, read_buf.data(), 0, size);
++        }
++
++        lens->ctxs.emplace_back(std::move(ctx));
++        lens->bufs.emplace_back(std::move(buf));
++        return lens.release();
++    } catch (const std::exception & e) {
++        error = e.what();
++        return nullptr;
++    }
++}
+diff --git a/src/llama-lens.h b/src/llama-lens.h
+new file mode 100644
+index 000000000..d93907827
+--- /dev/null
++++ b/src/llama-lens.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include "ggml-cpp.h"
++
++#include <cstdint>
++#include <map>
++#include <string>
++#include <vector>
++
++struct ggml_tensor;
++struct llama_model;
++
++struct llama_glass_lens {
++    int32_t d_model = 0;
++    int32_t target_layer = -1;
++    int32_t n_prompts = 0;
++    std::string fit_method;
++    std::string base_model;
++    std::vector<int32_t> layers;
++    std::map<int32_t, ggml_tensor *> jacobians;
++    std::map<int32_t, ggml_tensor *> biases;
++    std::vector<ggml_context_ptr> ctxs;
++    std::vector<ggml_backend_buffer_ptr> bufs;
++
++    ggml_tensor * matrix(int32_t layer) const;
++    ggml_tensor * bias(int32_t layer) const;
++};
++
++llama_glass_lens * llama_glass_lens_load_impl(
++        const llama_model & model,
++        const char * path,
++        std::string & error);
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index 21ac60daa..4450f0027 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -402,6 +402,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
+         inpL = cur;
+     }
+     cur = inpL;
++    res->t_layer_inp[n_layer] = cur;
+ 
+     cur = build_norm(cur,
+             model.output_norm, nullptr,
+diff --git a/src/models/llama.cpp b/src/models/llama.cpp
+index b5b576042..7efa8f0fd 100644
+--- a/src/models/llama.cpp
++++ b/src/models/llama.cpp
+@@ -228,6 +228,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
+         inpL = cur;
+     }
+     cur = inpL;
++    res->t_layer_inp[n_layer] = cur;
+ 
+     cur = build_norm(cur,
+             model.output_norm, NULL,
+diff --git a/src/models/openai-moe.cpp b/src/models/openai-moe.cpp
+index 74f23a561..133424fad 100644
+--- a/src/models/openai-moe.cpp
++++ b/src/models/openai-moe.cpp
+@@ -154,6 +154,7 @@ llama_model_openai_moe::graph::graph(const llama_model & model, const llm_graph_
+         inpL = cur;
+     }
+     cur = inpL;
++    res->t_layer_inp[n_layer] = cur;
+ 
+     cur = build_norm(cur,
+             model.output_norm, NULL,
+diff --git a/src/models/qwen3.cpp b/src/models/qwen3.cpp
+index b84980a72..3b1ca9aa7 100644
+--- a/src/models/qwen3.cpp
++++ b/src/models/qwen3.cpp
+@@ -142,6 +142,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+         inpL = cur;
+     }
+     cur = inpL;
++    res->t_layer_inp[n_layer] = cur;
+ 
+     cur = build_norm(cur,
+             model.output_norm, NULL,
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index b66195eb5..cf155d36e 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -206,6 +206,7 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
+         inpL = cur;
+     }
+     cur = inpL;
++    res->t_layer_inp[n_layer] = cur;
+ 
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 47e849e76..c2fc8f9c7 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -229,6 +229,7 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
+         inpL = cur;
+     }
+     cur = inpL;
++    res->t_layer_inp[n_layer] = cur;
+ 
+     // post-norm hidden state feeds both the LM head and the MTP seed below
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
+index 824e23362..ade04dbb7 100644
+--- a/src/models/qwen3moe.cpp
++++ b/src/models/qwen3moe.cpp
+@@ -162,6 +162,7 @@ llama_model_qwen3moe::graph::graph(const llama_model & model, const llm_graph_pa
+         inpL = cur;
+     }
+     cur = inpL;
++    res->t_layer_inp[n_layer] = cur;
+ 
+     cur = build_norm(cur,
+             model.output_norm, NULL,
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5b57e7301..83a92f048 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -24,6 +24,9 @@
+ #include <cinttypes>
+ #include <exception>
+ #include <memory>
++#include <numeric>
++#include <thread>
++#include <type_traits>
+ #include <filesystem>
+ #include <utility>
+ #include <fstream>
+@@ -41,6 +44,18 @@ using json = nlohmann::ordered_json;
+ 
+ constexpr int HTTP_POLLING_SECONDS = 1;
+ 
++static uint64_t glass_lens_fit_max_bytes() {
++    double max_gb = 12.0;
++    if (const char * value = std::getenv("GLASS_SKULL_LENS_FIT_MAX_GB")) {
++        char * end = nullptr;
++        const double parsed = std::strtod(value, &end);
++        if (end != value && parsed > 0.0 && std::isfinite(parsed)) {
++            max_gb = parsed;
++        }
++    }
++    return (uint64_t) (max_gb * (double) (1ull << 30));
++}
++
+ static uint32_t server_n_outputs_max(const common_params & params) {
+     const uint32_t n_batch  = params.n_batch;
+ 
+@@ -920,6 +935,10 @@ public:
+         }
+     }
+ 
++    bool has_glass_lens() const {
++        return glass_lens != nullptr;
++    }
++
+ private:
+     // note: accessing these fields outside of this class is not thread-safe
+     // use server_context methods instead
+@@ -976,6 +995,30 @@ private:
+     bool active_glass_trace = false;
+     int active_glass_trace_task = -1;
+     std::vector<int32_t> active_glass_trace_layers;
++    llama_glass_lens * glass_lens = nullptr;
++    std::string glass_lens_path;
++    struct glass_lens_fit_layer_stats {
++        std::vector<float> gram_f32;
++        std::vector<float> cross_f32;
++        std::vector<double> gram_f64;
++        std::vector<double> cross_f64;
++        std::vector<double> sx;
++        double h_ss = 0.0;
++    };
++    struct glass_lens_fit_session {
++        std::string id;
++        std::vector<int32_t> layers;
++        int32_t skip_first = 16;
++        int32_t max_positions = 128;
++        std::string accum_dtype = "f32";
++        int32_t d = 0;
++        int64_t n_samples = 0;
++        int32_t n_prompts = 0;
++        bool finalized = false;
++        std::map<int32_t, glass_lens_fit_layer_stats> stats;
++        std::vector<double> sy;
++    };
++    std::unique_ptr<glass_lens_fit_session> glass_lens_fit;
+ 
+     json json_ui_settings = json::object();
+ 
+@@ -1007,6 +1050,10 @@ private:
+         active_glass_trace = false;
+         active_glass_trace_task = -1;
+         active_glass_trace_layers.clear();
++        llama_glass_lens_free(glass_lens);
++        glass_lens = nullptr;
++        glass_lens_path.clear();
++        glass_lens_fit.reset();
+ 
+         spec.reset();
+         ctx_dft.reset();
+@@ -1159,6 +1206,8 @@ private:
+ 
+         std::vector<llama_activation_delta_target> hook_targets;
+         hook_targets.reserve(steering.targets.size());
++        std::vector<llama_activation_projection> projections;
++        projections.reserve(steering.project_out.size());
+ 
+         for (const auto & target : steering.targets) {
+             if (target.layer < 0 || target.layer >= n_layer) {
+@@ -1187,6 +1236,32 @@ private:
+             });
+         }
+ 
++        for (const auto & projection : steering.project_out) {
++            if (projection.layer < 0 || projection.layer >= n_layer) {
++                error = string_format(
++                    "glass_skull.direct_activation_steering project_out layer %d is outside model layers L0-L%d",
++                    projection.layer,
++                    n_layer - 1);
++                return false;
++            }
++            if (projection.vector.size() != (size_t) n_embd) {
++                error = string_format(
++                    "glass_skull.direct_activation_steering project_out vector width %zu does not match model width %d",
++                    projection.vector.size(),
++                    n_embd);
++                return false;
++            }
++            double norm2 = 0.0;
++            for (float value : projection.vector) {
++                norm2 += (double) value * value;
++            }
++            if (norm2 <= 0.0) {
++                error = "glass_skull.direct_activation_steering project_out vectors must be non-zero";
++                return false;
++            }
++            projections.push_back({projection.layer, projection.vector});
++        }
++
+         llama_activation_delta_token_scope scope = LLAMA_ACTIVATION_DELTA_SCOPE_ALL;
+         if (steering.token_scope == "prompt") {
+             scope = LLAMA_ACTIVATION_DELTA_SCOPE_PROMPT;
+@@ -1194,14 +1269,19 @@ private:
+             scope = LLAMA_ACTIVATION_DELTA_SCOPE_GENERATED;
+         }
+ 
+-        llama_set_activation_delta(ctx_tgt, task.id, hook_targets.data(), hook_targets.size(), task.n_tokens(), scope);
++        llama_set_activation_delta(
++                ctx_tgt, task.id,
++                hook_targets.data(), hook_targets.size(),
++                projections.data(), projections.size(),
++                task.n_tokens(), scope);
+         active_request_steering = true;
+         active_request_direct_activation_steering = true;
+         active_request_activation_patch = false;
+         active_request_steering_task = task.id;
+-        SRV_INF("enabled hook-level Glass Skull activation steering: task = %d, targets = %zu, strength = %.4f, token_scope = %s, activation_space = resid_pre\n",
++        SRV_INF("enabled hook-level Glass Skull activation steering: task = %d, targets = %zu, project_out = %zu, strength = %.4f, token_scope = %s, activation_space = resid_pre\n",
+                 task.id,
+                 steering.targets.size(),
++                steering.project_out.size(),
+                 steering.strength,
+                 steering.token_scope.c_str());
+         return true;
+@@ -1445,6 +1525,348 @@ private:
+         };
+     }
+ 
++    json glass_lens_state_json() const {
++        json layers = json::array();
++        if (glass_lens) {
++            for (size_t i = 0; i < llama_glass_lens_n_layers(glass_lens); ++i) {
++                layers.push_back(llama_glass_lens_layer(glass_lens, i));
++            }
++        }
++        return {
++            {"attached", glass_lens != nullptr},
++            {"path", glass_lens ? json(glass_lens_path) : json(nullptr)},
++            {"d_model", glass_lens ? llama_glass_lens_d_model(glass_lens) : 0},
++            {"target_layer", glass_lens ? llama_glass_lens_target_layer(glass_lens) : -1},
++            {"n_prompts", glass_lens ? llama_glass_lens_n_prompts(glass_lens) : 0},
++            {"layers", std::move(layers)},
++        };
++    }
++
++    bool load_glass_lens(const std::string & path, std::string & error) {
++        char message[512] = {};
++        llama_glass_lens * loaded = llama_glass_lens_load(model_tgt, path.c_str(), message, sizeof(message));
++        if (!loaded) {
++            error = message[0] ? message : "failed to load lens";
++            return false;
++        }
++        llama_glass_lens_free(glass_lens);
++        glass_lens = loaded;
++        glass_lens_path = path;
++        return true;
++    }
++
++    void clear_glass_lens() {
++        llama_glass_lens_free(glass_lens);
++        glass_lens = nullptr;
++        glass_lens_path.clear();
++    }
++
++    json begin_glass_lens_fit(const server_task::glass_lens_fit_params & params, std::string & error) {
++        if (glass_lens_fit) {
++            error = "a Jacobian lens fit session is already active";
++            return {};
++        }
++        const int32_t d = llama_model_n_embd(model_tgt);
++        const int32_t n_layer = llama_model_n_layer(model_tgt);
++        std::vector<int32_t> layers = params.layers;
++        std::sort(layers.begin(), layers.end());
++        layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
++        if (layers.empty()) {
++            error = "lens fit layers must not be empty";
++            return {};
++        }
++        for (int32_t layer : layers) {
++            if (layer < 0 || layer >= n_layer) {
++                error = string_format("lens fit source layer %d is out of range [0, %d)", layer, n_layer);
++                return {};
++            }
++        }
++        if (params.accum_dtype != "f32" && params.accum_dtype != "f64") {
++            error = "lens fit accum_dtype must be f32 or f64";
++            return {};
++        }
++        const uint64_t matrix_values = (uint64_t) layers.size() * 2 * d * d;
++        const size_t matrix_element_size = params.accum_dtype == "f32" ? sizeof(float) : sizeof(double);
++        const uint64_t estimated_bytes = matrix_values * matrix_element_size +
++                (uint64_t) (layers.size() + 1) * d * sizeof(double);
++        const uint64_t max_bytes = glass_lens_fit_max_bytes();
++        if (estimated_bytes > max_bytes) {
++            error = string_format(
++                    "lens fit requires %.2f GiB, exceeding the %.2f GiB limit",
++                    estimated_bytes / (double) (1ull << 30),
++                    max_bytes / (double) (1ull << 30));
++            return {};
++        }
++
++        auto session = std::make_unique<glass_lens_fit_session>();
++        session->id = string_format("lens-fit-%" PRId64, ggml_time_us());
++        session->layers = layers;
++        session->skip_first = std::max(0, params.skip_first);
++        session->max_positions = std::max(1, params.max_positions);
++        session->accum_dtype = params.accum_dtype;
++        session->d = d;
++        session->sy.assign(d, 0.0);
++        for (int32_t layer : layers) {
++            auto & stats = session->stats[layer];
++            if (params.accum_dtype == "f32") {
++                stats.gram_f32.assign((size_t) d * d, 0.0f);
++                stats.cross_f32.assign((size_t) d * d, 0.0f);
++            } else {
++                stats.gram_f64.assign((size_t) d * d, 0.0);
++                stats.cross_f64.assign((size_t) d * d, 0.0);
++            }
++            stats.sx.assign(d, 0.0);
++        }
++        const std::string id = session->id;
++        glass_lens_fit = std::move(session);
++        return {
++            {"session_id", id},
++            {"layers", layers},
++            {"d", d},
++            {"target_layer", n_layer},
++            {"estimated_bytes", estimated_bytes},
++        };
++    }
++
++    bool check_glass_lens_fit(const std::string & session_id, std::string & error) const {
++        if (!glass_lens_fit || glass_lens_fit->id != session_id) {
++            error = "unknown Jacobian lens fit session";
++            return false;
++        }
++        return true;
++    }
++
++    json glass_lens_fit_summary() const {
++        const auto & session = *glass_lens_fit;
++        json sx = json::object();
++        json h_rms = json::object();
++        for (int32_t layer : session.layers) {
++            const auto & stats = session.stats.at(layer);
++            sx[std::to_string(layer)] = stats.sx;
++            h_rms[std::to_string(layer)] = session.n_samples > 0
++                ? std::sqrt(stats.h_ss / session.n_samples)
++                : 0.0;
++        }
++        return {
++            {"session_id", session.id},
++            {"layers", session.layers},
++            {"d", session.d},
++            {"target_layer", llama_model_n_layer(model_tgt)},
++            {"n_samples", session.n_samples},
++            {"n_prompts", session.n_prompts},
++            {"sx", std::move(sx)},
++            {"sy", session.sy},
++            {"h_rms", std::move(h_rms)},
++        };
++    }
++
++    json accumulate_glass_lens_fit(
++            const std::string & session_id,
++            const std::vector<glass_trace_layer_input> & rows,
++            int32_t n_tokens,
++            std::string & error) {
++        if (!check_glass_lens_fit(session_id, error)) {
++            return {};
++        }
++        auto & session = *glass_lens_fit;
++        if (session.finalized) {
++            error = "Jacobian lens fit session is already finalized";
++            return {};
++        }
++        std::map<std::pair<int32_t, int32_t>, const std::vector<float> *> vectors;
++        for (const auto & row : rows) {
++            if ((int32_t) row.vector.size() == session.d) {
++                vectors[{row.layer, row.token_index}] = &row.vector;
++            }
++        }
++        const int32_t target_layer = llama_model_n_layer(model_tgt);
++        const int32_t stop = std::min(session.max_positions, n_tokens - 1);
++        std::vector<int32_t> positions;
++        for (int32_t pos = session.skip_first; pos < stop; ++pos) {
++            const auto y_it = vectors.find({target_layer, pos});
++            if (y_it == vectors.end()) {
++                continue;
++            }
++            bool complete = true;
++            for (int32_t layer : session.layers) {
++                complete &= vectors.find({layer, pos}) != vectors.end();
++            }
++            if (!complete) {
++                continue;
++            }
++            positions.push_back(pos);
++            const auto & y = *y_it->second;
++            for (int32_t j = 0; j < session.d; ++j) {
++                session.sy[j] += y[j];
++            }
++        }
++        if (positions.empty()) {
++            return {
++                {"session_id", session.id},
++                {"n_positions_used", 0},
++                {"n_samples_total", session.n_samples},
++                {"n_prompts_total", session.n_prompts},
++            };
++        }
++        std::vector<float> packed_y((size_t) positions.size() * session.d);
++        for (size_t p = 0; p < positions.size(); ++p) {
++            const auto & y = *vectors.at({target_layer, positions[p]});
++            std::copy(y.begin(), y.end(), packed_y.begin() + p * session.d);
++        }
++        for (int32_t layer : session.layers) {
++            auto & stats = session.stats[layer];
++            std::vector<double> h_ss_by_dim(session.d, 0.0);
++            auto accumulate = [&](auto & gram, auto & cross) {
++                using value_type = typename std::decay_t<decltype(gram)>::value_type;
++                auto worker = [&](int32_t i_begin, int32_t i_end) {
++                    for (int32_t i = i_begin; i < i_end; ++i) {
++                        value_type * gram_row = gram.data() + (size_t) i * session.d;
++                        value_type * cross_row = cross.data() + (size_t) i * session.d;
++                        double sx_i = 0.0;
++                        double h_ss_i = 0.0;
++                        for (int32_t pos : positions) {
++                            const auto & x = *vectors.at({layer, pos});
++                            const auto & y = *vectors.at({target_layer, pos});
++                            const double xi = x[i];
++                            sx_i += xi;
++                            h_ss_i += xi * xi;
++                            for (int32_t j = 0; j < session.d; ++j) {
++                                gram_row[j] += (value_type) (xi * x[j]);
++                                cross_row[j] += (value_type) (xi * y[j]);
++                            }
++                        }
++                        stats.sx[i] += sx_i;
++                        h_ss_by_dim[i] = h_ss_i;
++                    }
++                };
++                const int32_t n_workers = std::max<int32_t>(
++                        1, std::min<int32_t>(session.d, (int32_t) std::thread::hardware_concurrency()));
++                const int32_t chunk = (session.d + n_workers - 1) / n_workers;
++                std::vector<std::thread> workers;
++                workers.reserve(n_workers);
++                for (int32_t worker_id = 0; worker_id < n_workers; ++worker_id) {
++                    const int32_t begin = worker_id * chunk;
++                    const int32_t end = std::min(session.d, begin + chunk);
++                    if (begin < end) {
++                        workers.emplace_back(worker, begin, end);
++                    }
++                }
++                for (auto & thread : workers) {
++                    thread.join();
++                }
++            };
++            if (session.accum_dtype == "f32") {
++                std::vector<float> packed_x((size_t) positions.size() * session.d);
++                for (size_t p = 0; p < positions.size(); ++p) {
++                    const auto & x = *vectors.at({layer, positions[p]});
++                    std::copy(x.begin(), x.end(), packed_x.begin() + p * session.d);
++                    for (int32_t i = 0; i < session.d; ++i) {
++                        const double xi = x[i];
++                        stats.sx[i] += xi;
++                        h_ss_by_dim[i] += xi * xi;
++                    }
++                }
++                std::vector<float> gram((size_t) session.d * session.d);
++                std::vector<float> cross((size_t) session.d * session.d);
++                char fit_error[512] = {};
++                if (llama_glass_lens_fit_matrices(
++                            ctx_tgt,
++                            packed_x.data(), packed_y.data(), (int32_t) positions.size(),
++                            gram.data(), cross.data(), fit_error, sizeof(fit_error)) != 0) {
++                    error = fit_error[0] ? fit_error : "lens fit matrix computation failed";
++                    return {};
++                }
++                for (size_t i = 0; i < gram.size(); ++i) {
++                    stats.gram_f32[i] += gram[i];
++                    stats.cross_f32[i] += cross[i];
++                }
++            } else {
++                accumulate(stats.gram_f64, stats.cross_f64);
++            }
++            stats.h_ss += std::accumulate(h_ss_by_dim.begin(), h_ss_by_dim.end(), 0.0);
++        }
++        const int32_t used = (int32_t) positions.size();
++        session.n_samples += used;
++        session.n_prompts += used > 0 ? 1 : 0;
++        return {
++            {"session_id", session.id},
++            {"n_positions_used", used},
++            {"n_samples_total", session.n_samples},
++            {"n_prompts_total", session.n_prompts},
++        };
++    }
++
++    json glass_lens_readout_json(const server_task::glass_lens_readout_params & params, std::string & error) {
++        if (!glass_lens) {
++            error = "no Jacobian lens is attached";
++            return {};
++        }
++        const int32_t n_embd = llama_model_n_embd(model_tgt);
++        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++        if (params.n_vectors <= 0 || params.n_vectors > 64 ||
++                params.vectors.size() != (size_t) params.n_vectors * n_embd) {
++            error = "lens readout vectors have invalid shape";
++            return {};
++        }
++
++        std::vector<float> logits((size_t) params.n_vectors * n_vocab);
++        std::vector<float> hidden(params.return_hidden ? (size_t) params.n_vectors * n_embd : 0);
++        char message[512] = {};
++        if (llama_glass_lens_compute(
++                    ctx_tgt, glass_lens, params.layer, params.vectors.data(), params.n_vectors,
++                    logits.data(), hidden.empty() ? nullptr : hidden.data(), message, sizeof(message)) != 0) {
++            error = message[0] ? message : "lens readout failed";
++            return {};
++        }
++
++        json readouts = json::array();
++        const int32_t top_k = std::max(1, std::min(params.top_k, n_vocab));
++        std::vector<int32_t> ids(n_vocab);
++        std::iota(ids.begin(), ids.end(), 0);
++        for (int32_t row = 0; row < params.n_vectors; ++row) {
++            const float * row_logits = logits.data() + (size_t) row * n_vocab;
++            std::partial_sort(ids.begin(), ids.begin() + top_k, ids.end(), [&](int32_t a, int32_t b) {
++                return row_logits[a] > row_logits[b];
++            });
++            const float max_logit = *std::max_element(row_logits, row_logits + n_vocab);
++            double denom = 0.0;
++            for (int32_t i = 0; i < n_vocab; ++i) {
++                denom += std::exp((double) row_logits[i] - max_logit);
++            }
++            json top_tokens = json::array();
++            for (int32_t i = 0; i < top_k; ++i) {
++                const llama_token token = ids[i];
++                std::string piece = common_token_to_piece(vocab, token);
++                json piece_json = piece;
++                if (!is_valid_utf8(piece)) {
++                    piece_json = json::array();
++                    for (unsigned char c : piece) {
++                        piece_json.push_back((int) c);
++                    }
++                }
++                top_tokens.push_back({
++                    {"id", token},
++                    {"piece", std::move(piece_json)},
++                    {"logit", row_logits[token]},
++                    {"prob", std::exp((double) row_logits[token] - max_logit) / denom},
++                });
++            }
++            json item = {{"top_tokens", std::move(top_tokens)}};
++            if (params.return_hidden) {
++                item["hidden"] = std::vector<float>(
++                        hidden.begin() + (size_t) row * n_embd,
++                        hidden.begin() + (size_t) (row + 1) * n_embd);
++            }
++            if (params.return_logits) {
++                item["logits"] = std::vector<float>(
++                        logits.begin() + (size_t) row * n_vocab,
++                        logits.begin() + (size_t) (row + 1) * n_vocab);
++            }
++            readouts.push_back(std::move(item));
++        }
++        return {{"layer", params.layer}, {"readouts", std::move(readouts)}};
++    }
++
+     bool begin_glass_trace(const server_task & task, std::string & error) {
+         if (task.params.glass_trace.layers.empty()) {
+             error = "glass_skull.trace.layers must contain at least one layer";
+@@ -1452,10 +1874,27 @@ private:
+         }
+ 
+         const int32_t n_layer = llama_model_n_layer(model_tgt);
++        if (task.params.glass_trace.lens.enabled && !glass_lens) {
++            error = "glass_skull.trace requested lens annotations but no lens is attached";
++            return false;
++        }
++        const auto & lens_params = task.params.glass_trace.lens;
++        const int32_t n_tokens = task.n_tokens();
++        const int32_t lens_start = lens_params.position_start < 0
++            ? std::max(0, n_tokens + lens_params.position_start)
++            : std::min(n_tokens, lens_params.position_start);
++        const int32_t lens_end = lens_params.position_end < 0
++            ? (lens_params.position_end == -1 ? n_tokens - 1 : n_tokens + lens_params.position_end)
++            : lens_params.position_end;
++        const size_t lens_positions = lens_end >= lens_start ? (size_t) (lens_end - lens_start + 1) : 0;
++        if (lens_params.enabled && task.params.glass_trace.layers.size() * lens_positions > 16384) {
++            error = "glass_skull.trace lens request exceeds 16384 cells";
++            return false;
++        }
+         active_glass_trace_layers.clear();
+         for (int32_t layer : task.params.glass_trace.layers) {
+-            if (layer < 0 || layer >= n_layer) {
+-                error = string_format("glass_skull.trace layer %d is out of range [0, %d)", layer, n_layer);
++            if (layer < 0 || layer > n_layer) {
++                error = string_format("glass_skull.trace layer %d is out of range [0, %d]", layer, n_layer);
+                 active_glass_trace_layers.clear();
+                 return false;
+             }
+@@ -1535,12 +1974,12 @@ private:
+ 
+                 glass_trace_layer_input item;
+                 item.layer = layer;
+-                item.stream = "resid_pre";
++                item.stream = layer == llama_model_n_layer(model_tgt) ? "resid_final" : "resid_pre";
+                 item.token_index = token_index;
+                 item.token = batch_view.token[i];
+                 item.norm = (float) std::sqrt(sum_sq);
+                 item.top_dims = glass_trace_top_dims(row, n_embd, slot.task->params.glass_trace.top_k);
+-                if (slot.task->params.glass_trace.include_vectors) {
++                if (slot.task->params.glass_trace.include_vectors || slot.task->params.glass_trace.lens.enabled) {
+                     item.vector.assign(row, row + n_embd);
+                 }
+                 slot.glass_trace_rows.push_back(std::move(item));
+@@ -2824,6 +3263,7 @@ private:
+                     phase,
+                     hits[i].signed_delta,
+                     hits[i].hit_count,
++                    hits[i].project_out ? "project_out" : "add_delta",
+                 });
+                 steering.hook_total_hit_count += hits[i].hit_count;
+             }
+@@ -2915,6 +3355,61 @@ private:
+         res->top_k = slot.task->params.glass_trace.top_k;
+         res->include_vectors = slot.task->params.glass_trace.include_vectors;
+ 
++        const auto & lens_params = slot.task->params.glass_trace.lens;
++        if (lens_params.enabled) {
++            const int32_t n_tokens = slot.task->n_tokens();
++            const int32_t pos_start = lens_params.position_start < 0
++                ? std::max(0, n_tokens + lens_params.position_start)
++                : lens_params.position_start;
++            const int32_t pos_end = lens_params.position_end < 0
++                ? (lens_params.position_end == -1 ? n_tokens - 1 : n_tokens + lens_params.position_end)
++                : lens_params.position_end;
++            std::map<int32_t, std::vector<size_t>> by_layer;
++            for (size_t i = 0; i < res->layer_inputs.size(); ++i) {
++                const auto & row = res->layer_inputs[i];
++                if (row.token_index >= pos_start && row.token_index <= pos_end) {
++                    by_layer[row.layer].push_back(i);
++                }
++            }
++            for (const auto & entry : by_layer) {
++                for (size_t begin = 0; begin < entry.second.size(); begin += 32) {
++                    const size_t end = std::min(begin + 32, entry.second.size());
++                    server_task::glass_lens_readout_params readout;
++                    readout.layer = entry.first;
++                    readout.top_k = lens_params.top_k;
++                    readout.return_hidden = lens_params.return_hidden;
++                    readout.return_logits = lens_params.return_logits;
++                    readout.n_vectors = (int32_t) (end - begin);
++                    for (size_t j = begin; j < end; ++j) {
++                        const auto & vector = res->layer_inputs[entry.second[j]].vector;
++                        readout.vectors.insert(readout.vectors.end(), vector.begin(), vector.end());
++                    }
++                    std::string error;
++                    json data = glass_lens_readout_json(readout, error);
++                    if (!error.empty()) {
++                        send_error(*slot.task, error, ERROR_TYPE_INVALID_REQUEST);
++                        return;
++                    }
++                    const auto & items = data.at("readouts");
++                    for (size_t j = begin; j < end; ++j) {
++                        res->layer_inputs[entry.second[j]].lens = items[j - begin];
++                    }
++                }
++            }
++        }
++        if (!slot.task->params.glass_trace.fit_session_id.empty()) {
++            std::string error;
++            res->fit_result = accumulate_glass_lens_fit(
++                    slot.task->params.glass_trace.fit_session_id,
++                    res->layer_inputs,
++                    slot.task->n_tokens(),
++                    error);
++            if (!error.empty()) {
++                send_error(*slot.task, error, ERROR_TYPE_INVALID_REQUEST);
++                return;
++            }
++        }
++
+         SLT_DBG(slot, "%s", "sending Glass Skull trace\n");
+ 
+         queue_results.send(std::move(res));
+@@ -3209,6 +3704,180 @@ private:
+                     res->data = glass_steering_state_json();
+                     queue_results.send(std::move(res));
+                 } break;
++            case SERVER_TASK_TYPE_GLASS_LENS_GET:
++                {
++                    auto res = std::make_unique<server_task_result_json>();
++                    res->id = task.id;
++                    res->data = glass_lens_state_json();
++                    queue_results.send(std::move(res));
++                } break;
++            case SERVER_TASK_TYPE_GLASS_LENS_SET:
++                {
++                    if (active_request_steering || active_glass_trace || any_slot_processing()) {
++                        SRV_DBG("Glass Skull lens attach requires idle server, defer task, id_task = %d\n", task.id);
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++                    std::string error;
++                    if (!load_glass_lens(task.glass_lens_path, error)) {
++                        send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    auto res = std::make_unique<server_task_result_json>();
++                    res->id = task.id;
++                    res->data = glass_lens_state_json();
++                    queue_results.send(std::move(res));
++                } break;
++            case SERVER_TASK_TYPE_GLASS_LENS_CLEAR:
++                {
++                    if (active_request_steering || active_glass_trace || any_slot_processing()) {
++                        SRV_DBG("Glass Skull lens detach requires idle server, defer task, id_task = %d\n", task.id);
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++                    clear_glass_lens();
++                    auto res = std::make_unique<server_task_result_json>();
++                    res->id = task.id;
++                    res->data = glass_lens_state_json();
++                    queue_results.send(std::move(res));
++                } break;
++            case SERVER_TASK_TYPE_GLASS_LENS_READOUT:
++                {
++                    if (active_request_steering || active_glass_trace || any_slot_processing()) {
++                        SRV_DBG("Glass Skull lens readout requires idle server, defer task, id_task = %d\n", task.id);
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++                    std::string error;
++                    json data = glass_lens_readout_json(task.glass_lens_readout, error);
++                    if (!error.empty()) {
++                        send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    auto res = std::make_unique<server_task_result_json>();
++                    res->id = task.id;
++                    res->data = std::move(data);
++                    queue_results.send(std::move(res));
++                } break;
++            case SERVER_TASK_TYPE_GLASS_LENS_DIRECTION:
++                {
++                    if (active_request_steering || active_glass_trace || any_slot_processing()) {
++                        SRV_DBG("Glass Skull lens direction requires idle server, defer task, id_task = %d\n", task.id);
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++                    if (!glass_lens) {
++                        send_error(task, "no Jacobian lens is attached", ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    std::vector<float> direction(llama_model_n_embd(model_tgt));
++                    char message[512] = {};
++                    if (llama_glass_lens_direction(
++                                ctx_tgt, glass_lens,
++                                task.glass_lens_direction.layer,
++                                task.glass_lens_direction.token,
++                                task.glass_lens_direction.unit,
++                                direction.data(), message, sizeof(message)) != 0) {
++                        send_error(task, message[0] ? message : "lens direction failed", ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    std::string piece = common_token_to_piece(vocab, task.glass_lens_direction.token);
++                    json piece_json = piece;
++                    if (!is_valid_utf8(piece)) {
++                        piece_json = json::array();
++                        for (unsigned char c : piece) {
++                            piece_json.push_back((int) c);
++                        }
++                    }
++                    auto res = std::make_unique<server_task_result_json>();
++                    res->id = task.id;
++                    res->data = {
++                        {"layer", task.glass_lens_direction.layer},
++                        {"token_id", task.glass_lens_direction.token},
++                        {"piece", std::move(piece_json)},
++                        {"unit", task.glass_lens_direction.unit},
++                        {"vector", std::move(direction)},
++                    };
++                    queue_results.send(std::move(res));
++                } break;
++            case SERVER_TASK_TYPE_GLASS_LENS_FIT_CONTROL:
++                {
++                    if (active_request_steering || active_glass_trace || any_slot_processing()) {
++                        SRV_DBG("Glass Skull lens fit control requires idle server, defer task, id_task = %d\n", task.id);
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++                    std::string error;
++                    json data;
++                    const std::string & op = task.glass_lens_fit.op;
++                    if (op == "begin") {
++                        data = begin_glass_lens_fit(task.glass_lens_fit, error);
++                    } else if (op == "prepare") {
++                        if (check_glass_lens_fit(task.glass_lens_fit.session_id, error)) {
++                            data = {
++                                {"session_id", glass_lens_fit->id},
++                                {"layers", glass_lens_fit->layers},
++                                {"target_layer", llama_model_n_layer(model_tgt)},
++                            };
++                        }
++                    } else if (op == "finalize") {
++                        if (check_glass_lens_fit(task.glass_lens_fit.session_id, error)) {
++                            glass_lens_fit->finalized = true;
++                            data = glass_lens_fit_summary();
++                        }
++                    } else if (op == "abort") {
++                        if (!task.glass_lens_fit.session_id.empty() &&
++                                !check_glass_lens_fit(task.glass_lens_fit.session_id, error)) {
++                            data = {};
++                        } else {
++                            const std::string id = glass_lens_fit ? glass_lens_fit->id : task.glass_lens_fit.session_id;
++                            glass_lens_fit.reset();
++                            data = {{"aborted", true}, {"session_id", id}};
++                        }
++                    } else {
++                        error = "unknown Jacobian lens fit operation";
++                    }
++                    if (!error.empty()) {
++                        send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    auto res = std::make_unique<server_task_result_json>();
++                    res->id = task.id;
++                    res->data = std::move(data);
++                    queue_results.send(std::move(res));
++                } break;
++            case SERVER_TASK_TYPE_GLASS_LENS_FIT_MATRIX:
++                {
++                    std::string error;
++                    if (!check_glass_lens_fit(task.glass_lens_fit.session_id, error)) {
++                        send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    const auto stats_it = glass_lens_fit->stats.find(task.glass_lens_fit.matrix_layer);
++                    if (stats_it == glass_lens_fit->stats.end()) {
++                        send_error(task, "fit matrix layer was not requested", ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    const bool want_gram = task.glass_lens_fit.matrix_kind == "gram";
++                    if (!want_gram && task.glass_lens_fit.matrix_kind != "cross") {
++                        send_error(task, "fit matrix kind must be gram or cross", ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    auto res = std::make_unique<server_task_result_glass_lens_matrix>();
++                    res->id = task.id;
++                    res->d = glass_lens_fit->d;
++                    if (glass_lens_fit->accum_dtype == "f32") {
++                        const auto & source = want_gram ? stats_it->second.gram_f32 : stats_it->second.cross_f32;
++                        res->values = source;
++                    } else {
++                        const auto & source = want_gram ? stats_it->second.gram_f64 : stats_it->second.cross_f64;
++                        res->values.resize(source.size());
++                        std::transform(source.begin(), source.end(), res->values.begin(), [](double value) {
++                            return (float) value;
++                        });
++                    }
++                    queue_results.send(std::move(res));
++                } break;
+             case SERVER_TASK_TYPE_CANCEL:
+                 {
+                     // release slot linked with the task id
+@@ -5140,6 +5809,14 @@ static json format_response_glass_skull_capabilities(const server_context_meta &
+                 {"vectors", true},
+             }},
+         }},
++        {"jacobian_lens", {
++            {"supported", true},
++            {"attached", false},
++            {"fit", {{"supported", true}, {"max_bytes", glass_lens_fit_max_bytes()}}},
++            {"readout_detail", {"top_tokens", "logits", "hidden"}},
++            {"final_residual_layer_id", meta.model_n_layer},
++            {"lens_format", "jlens-gguf-v1"},
++        }},
+         {"direct_activation_steering", {
+             {"supported", true},
+             {"mechanism", "hook_level_activation_delta"},
+@@ -5166,6 +5843,12 @@ static json format_response_glass_skull_capabilities(const server_context_meta &
+             }},
+             {"multiple_targets", true},
+             {"per_target_delta", true},
++            {"project_out", {
++                {"supported", true},
++                {"form", "per_layer_vector"},
++                {"orthonormalized", true},
++                {"max_layers", 16},
++            }},
+             {"guards", {
+                 {"exclusive_execution", true},
+                 {"prompt_cache_reuse", false},
+@@ -5832,13 +6515,9 @@ void server_routes::init_routes() {
+ 
+     this->get_glass_skull_info = [this](const server_http_req &) {
+         auto res = create_response(true);
+-
+-        // this endpoint can be accessed during sleeping
+-        // the next LOC is to avoid someone accidentally use ctx_server
+-        bool ctx_server; // do NOT delete this line
+-        GGML_UNUSED(ctx_server);
+-
+-        res->ok(format_response_glass_skull_info(*meta, params));
++        json response = format_response_glass_skull_info(*meta, params);
++        response["capabilities"]["jacobian_lens"]["attached"] = ctx_server.has_glass_lens();
++        res->ok(response);
+         return res;
+     };
+ 
+@@ -5927,6 +6606,308 @@ void server_routes::init_routes() {
+         return res;
+     };
+ 
++    this->get_glass_skull_lens = [this](const server_http_req & req) {
++        auto res = create_response();
++        auto & rd = res->rd;
++        {
++            server_task task(SERVER_TASK_TYPE_GLASS_LENS_GET);
++            task.id = rd.get_new_id();
++            rd.post_task(std::move(task));
++        }
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++        res->ok(result->to_json());
++        return res;
++    };
++
++    this->post_glass_skull_lens = [this](const server_http_req & req) {
++        auto res = create_response();
++        const json body = json::parse(req.body);
++        if (!body.contains("path") || !body.at("path").is_string() || body.at("path").get<std::string>().empty()) {
++            res->error(format_error_response("\"path\" must be a non-empty string", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        auto & rd = res->rd;
++        {
++            server_task task(SERVER_TASK_TYPE_GLASS_LENS_SET);
++            task.id = rd.get_new_id();
++            task.glass_lens_path = body.at("path").get<std::string>();
++            rd.post_task(std::move(task));
++        }
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++        res->ok(result->to_json());
++        return res;
++    };
++
++    this->delete_glass_skull_lens = [this](const server_http_req & req) {
++        auto res = create_response();
++        auto & rd = res->rd;
++        {
++            server_task task(SERVER_TASK_TYPE_GLASS_LENS_CLEAR);
++            task.id = rd.get_new_id();
++            rd.post_task(std::move(task));
++        }
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++        res->ok(result->to_json());
++        return res;
++    };
++
++    this->post_glass_skull_lens_readout = [this](const server_http_req & req) {
++        auto res = create_response();
++        const json body = json::parse(req.body);
++        if (!body.contains("layer") || !body.at("layer").is_number_integer()) {
++            res->error(format_error_response("\"layer\" must be an integer", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        if (!body.contains("vectors") || !body.at("vectors").is_array() || body.at("vectors").empty() || body.at("vectors").size() > 64) {
++            res->error(format_error_response("\"vectors\" must contain 1 to 64 vectors", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++
++        server_task task(SERVER_TASK_TYPE_GLASS_LENS_READOUT);
++        task.glass_lens_readout.layer = body.at("layer").get<int32_t>();
++        task.glass_lens_readout.top_k = std::max(1, std::min(64, json_value(body, "top_k", 5)));
++        task.glass_lens_readout.n_vectors = (int32_t) body.at("vectors").size();
++        for (const auto & vector : body.at("vectors")) {
++            if (!vector.is_array() || vector.size() != (size_t) meta->model_n_embd_inp) {
++                res->error(format_error_response(
++                        string_format("each vector must contain %d values", meta->model_n_embd_inp),
++                        ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++            for (const auto & value : vector) {
++                if (!value.is_number()) {
++                    res->error(format_error_response("lens vectors must contain only numbers", ERROR_TYPE_INVALID_REQUEST));
++                    return res;
++                }
++                task.glass_lens_readout.vectors.push_back(value.get<float>());
++            }
++        }
++        if (body.contains("return")) {
++            if (!body.at("return").is_array()) {
++                res->error(format_error_response("\"return\" must be an array", ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++            for (const auto & value : body.at("return")) {
++                if (!value.is_string()) {
++                    continue;
++                }
++                const std::string name = value.get<std::string>();
++                task.glass_lens_readout.return_hidden |= name == "hidden";
++                task.glass_lens_readout.return_logits |= name == "logits";
++            }
++        }
++
++        auto & rd = res->rd;
++        task.id = rd.get_new_id();
++        rd.post_task(std::move(task));
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++        res->ok(result->to_json());
++        return res;
++    };
++
++    this->post_glass_skull_lens_direction = [this](const server_http_req & req) {
++        auto res = create_response();
++        const json body = json::parse(req.body);
++        if (!body.contains("layer") || !body.at("layer").is_number_integer() ||
++                !body.contains("token_id") || !body.at("token_id").is_number_integer()) {
++            res->error(format_error_response("\"layer\" and \"token_id\" must be integers", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        const int32_t token = body.at("token_id").get<int32_t>();
++        if (token < 0 || token >= meta->model_vocab_n_tokens) {
++            res->error(format_error_response("token_id is out of range", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        auto & rd = res->rd;
++        {
++            server_task task(SERVER_TASK_TYPE_GLASS_LENS_DIRECTION);
++            task.id = rd.get_new_id();
++            task.glass_lens_direction.layer = body.at("layer").get<int32_t>();
++            task.glass_lens_direction.token = token;
++            task.glass_lens_direction.unit = json_value(body, "unit", true);
++            rd.post_task(std::move(task));
++        }
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++        res->ok(result->to_json());
++        return res;
++    };
++
++    this->post_glass_skull_lens_fit = [this](const server_http_req & req) {
++        auto res = create_response();
++        const json body = json::parse(req.body);
++        const std::string op = json_value(body, "op", std::string());
++        if (op.empty()) {
++            res->error(format_error_response("\"op\" is required", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++
++        if (op == "accumulate") {
++            const std::string session_id = json_value(body, "session_id", std::string());
++            if (session_id.empty() || !body.contains("prompt")) {
++                res->error(format_error_response("accumulate requires session_id and prompt", ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++            server_response_reader prep_rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
++            server_task prepare(SERVER_TASK_TYPE_GLASS_LENS_FIT_CONTROL);
++            prepare.id = prep_rd.get_new_id();
++            prepare.glass_lens_fit.op = "prepare";
++            prepare.glass_lens_fit.session_id = session_id;
++            prep_rd.post_task(std::move(prepare));
++            auto prepared = prep_rd.next(req.should_stop);
++            if (!prepared) {
++                GGML_ASSERT(req.should_stop());
++                return res;
++            }
++            if (prepared->is_error()) {
++                res->error(prepared->to_json());
++                return res;
++            }
++            const json prep = prepared->to_json();
++            std::vector<int32_t> layers = prep.at("layers").get<std::vector<int32_t>>();
++            layers.push_back(prep.at("target_layer").get<int32_t>());
++
++            std::vector<server_tokens> prompts = tokenize_input_prompts(
++                    ctx_server.vocab, ctx_server.mctx, body.at("prompt"), true, true);
++            if (prompts.size() != 1 || prompts[0].size() != prompts[0].get_text_tokens().size()) {
++                res->error(format_error_response("lens fit accumulate requires one text-only prompt", ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++            auto & rd = res->rd;
++            server_task task(SERVER_TASK_TYPE_GLASS_TRACE);
++            task.id = rd.get_new_id();
++            task.tokens = std::move(prompts[0]);
++            task.params.glass_trace.layers = std::move(layers);
++            task.params.glass_trace.top_k = 0;
++            task.params.glass_trace.include_vectors = true;
++            task.params.glass_trace.fit_session_id = session_id;
++            task.params.cache_prompt = false;
++            task.params.n_cache_reuse = 0;
++            rd.post_task(std::move(task));
++            auto result = rd.next(req.should_stop);
++            if (!result) {
++                GGML_ASSERT(req.should_stop());
++                return res;
++            }
++            if (result->is_error()) {
++                res->error(result->to_json());
++                return res;
++            }
++            res->ok(result->to_json());
++            return res;
++        }
++
++        server_task task(SERVER_TASK_TYPE_GLASS_LENS_FIT_CONTROL);
++        task.glass_lens_fit.op = op;
++        task.glass_lens_fit.session_id = json_value(body, "session_id", std::string());
++        if (op == "begin") {
++            if (!body.contains("layers") || !body.at("layers").is_array()) {
++                res->error(format_error_response("begin requires a layers array", ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++            task.glass_lens_fit.layers = body.at("layers").get<std::vector<int32_t>>();
++            task.glass_lens_fit.skip_first = json_value(body, "skip_first", 16);
++            task.glass_lens_fit.max_positions = json_value(body, "max_positions", 128);
++            task.glass_lens_fit.accum_dtype = json_value(body, "accum_dtype", std::string("f32"));
++        }
++        auto & rd = res->rd;
++        task.id = rd.get_new_id();
++        rd.post_task(std::move(task));
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++        res->ok(result->to_json());
++        return res;
++    };
++
++    this->get_glass_skull_lens_fit_matrix = [this](const server_http_req & req) {
++        auto res = create_response();
++        const std::string session_id = req.get_param("session_id");
++        const std::string layer_text = req.get_param("layer");
++        const std::string kind = req.get_param("kind");
++        if (session_id.empty() || layer_text.empty() || (kind != "gram" && kind != "cross")) {
++            res->error(format_error_response("session_id, layer, and kind=gram|cross are required", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        int32_t layer = -1;
++        try {
++            layer = std::stoi(layer_text);
++        } catch (const std::exception &) {
++            res->error(format_error_response("layer must be an integer", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        auto & rd = res->rd;
++        server_task task(SERVER_TASK_TYPE_GLASS_LENS_FIT_MATRIX);
++        task.id = rd.get_new_id();
++        task.glass_lens_fit.session_id = session_id;
++        task.glass_lens_fit.matrix_layer = layer;
++        task.glass_lens_fit.matrix_kind = kind;
++        rd.post_task(std::move(task));
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++        auto * matrix = dynamic_cast<server_task_result_glass_lens_matrix *>(result.get());
++        GGML_ASSERT(matrix != nullptr);
++        res->content_type = "application/octet-stream";
++        res->headers["X-Glass-Dims"] = string_format("%d,%d", matrix->d, matrix->d);
++        res->headers["X-Glass-Dtype"] = "float32";
++        res->data.assign(
++                reinterpret_cast<const char *>(matrix->values.data()),
++                matrix->values.size() * sizeof(float));
++        return res;
++    };
++
+     this->post_glass_skull_trace = [this](const server_http_req & req) {
+         auto res = create_response();
+ 
+@@ -5943,6 +6924,39 @@ void server_routes::init_routes() {
+             const bool with_pieces   = json_value(body, "with_pieces", false);
+             const int32_t top_k      = std::max(0, json_value(body, "top_k", 8));
+             const bool include_vectors = json_value(body, "include_vectors", true);
++            task_params::glass_trace_params::lens_params lens_params;
++            if (body.contains("lens")) {
++                if (!body.at("lens").is_object()) {
++                    res->error(format_error_response("\"lens\" must be an object", ERROR_TYPE_INVALID_REQUEST));
++                    return res;
++                }
++                const auto & lens = body.at("lens");
++                lens_params.enabled = true;
++                lens_params.top_k = std::max(1, std::min(64, json_value(lens, "top_k", 5)));
++                lens_params.position_start = json_value(lens, "position_start", 0);
++                lens_params.position_end = json_value(lens, "position_end", -1);
++                if (lens.contains("return")) {
++                    if (!lens.at("return").is_array()) {
++                        res->error(format_error_response("lens.return must be an array", ERROR_TYPE_INVALID_REQUEST));
++                        return res;
++                    }
++                    for (const auto & value : lens.at("return")) {
++                        if (!value.is_string()) {
++                            res->error(format_error_response("lens.return entries must be strings", ERROR_TYPE_INVALID_REQUEST));
++                            return res;
++                        }
++                        const std::string name = value.get<std::string>();
++                        if (name == "hidden") {
++                            lens_params.return_hidden = true;
++                        } else if (name == "logits") {
++                            lens_params.return_logits = true;
++                        } else if (name != "top_tokens") {
++                            res->error(format_error_response("lens.return supports top_tokens, hidden, or logits", ERROR_TYPE_INVALID_REQUEST));
++                            return res;
++                        }
++                    }
++                }
++            }
+ 
+             bool capture_layer_inputs = body.contains("layers");
+             if (body.contains("capture")) {
+@@ -5978,9 +6992,9 @@ void server_routes::init_routes() {
+                         return res;
+                     }
+                     const int32_t layer_idx = layer.get<int32_t>();
+-                    if (layer_idx < 0 || layer_idx >= meta->model_n_layer) {
++                    if (layer_idx < 0 || layer_idx > meta->model_n_layer) {
+                         res->error(format_error_response(
+-                            string_format("layer index %d is out of range [0, %d)", layer_idx, meta->model_n_layer),
++                            string_format("layer index %d is out of range [0, %d]", layer_idx, meta->model_n_layer),
+                             ERROR_TYPE_INVALID_REQUEST));
+                         return res;
+                     }
+@@ -6047,6 +7061,7 @@ void server_routes::init_routes() {
+                 }},
+                 {"capabilities", format_response_glass_skull_capabilities(*meta, params)},
+             };
++            response["capabilities"]["jacobian_lens"]["attached"] = ctx_server.has_glass_lens();
+ 
+             if (capture_layer_inputs) {
+                 if (contains_media) {
+@@ -6069,6 +7084,7 @@ void server_routes::init_routes() {
+                         task.params.glass_trace.layers = layers;
+                         task.params.glass_trace.top_k = top_k;
+                         task.params.glass_trace.include_vectors = include_vectors;
++                        task.params.glass_trace.lens = lens_params;
+                         task.params.cache_prompt = false;
+                         task.params.n_cache_reuse = 0;
+                         tasks.push_back(std::move(task));
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index f6123789c..1cf00c158 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -155,6 +155,13 @@ struct server_routes {
+     server_http_context::handler_t get_glass_skull_steering;
+     server_http_context::handler_t post_glass_skull_steering;
+     server_http_context::handler_t delete_glass_skull_steering;
++    server_http_context::handler_t get_glass_skull_lens;
++    server_http_context::handler_t post_glass_skull_lens;
++    server_http_context::handler_t delete_glass_skull_lens;
++    server_http_context::handler_t post_glass_skull_lens_readout;
++    server_http_context::handler_t post_glass_skull_lens_direction;
++    server_http_context::handler_t post_glass_skull_lens_fit;
++    server_http_context::handler_t get_glass_skull_lens_fit_matrix;
+     server_http_context::handler_t post_tokenize;
+     server_http_context::handler_t post_detokenize;
+     server_http_context::handler_t post_embeddings;
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index 1d04af5ae..1e3d4af38 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -285,13 +285,13 @@ static void parse_glass_skull_direct_activation_steering(task_params & params, c
+         return;
+     }
+ 
+-    if (!direct->contains("targets")) {
+-        throw std::invalid_argument("glass_skull.direct_activation_steering.targets is required");
++    if (!direct->contains("targets") && !direct->contains("project_out")) {
++        throw std::invalid_argument("glass_skull.direct_activation_steering requires targets or project_out");
+     }
+ 
+     std::vector<task_params::direct_activation_steering_target> targets;
+     std::set<std::string> seen;
+-    const json & raw_targets = direct->at("targets");
++    const json raw_targets = direct->contains("targets") ? direct->at("targets") : json::array();
+     if (raw_targets.is_string()) {
+         for (const std::string & node_id : split_direct_activation_target_string(raw_targets.get<std::string>())) {
+             append_direct_activation_target(targets, seen, parse_direct_activation_node_id(node_id));
+@@ -310,6 +310,38 @@ static void parse_glass_skull_direct_activation_steering(task_params & params, c
+         throw std::invalid_argument("glass_skull.direct_activation_steering.targets must be a node ID string or an array");
+     }
+ 
++    std::vector<task_params::direct_activation_steering_params::projection> projections;
++    std::set<int32_t> projection_layers;
++    if (direct->contains("project_out")) {
++        const json & raw_projections = direct->at("project_out");
++        if (!raw_projections.is_array()) {
++            throw std::invalid_argument("glass_skull.direct_activation_steering.project_out must be an array");
++        }
++        for (const json & item : raw_projections) {
++            if (!item.is_object() || !item.contains("layer") || !item.at("layer").is_number_integer() ||
++                    !item.contains("vector") || !item.at("vector").is_array()) {
++                throw std::invalid_argument("glass_skull.direct_activation_steering.project_out entries require integer layer and vector array");
++            }
++            task_params::direct_activation_steering_params::projection projection;
++            projection.layer = item.at("layer").get<int32_t>();
++            for (const json & value : item.at("vector")) {
++                if (!value.is_number()) {
++                    throw std::invalid_argument("glass_skull.direct_activation_steering.project_out vector values must be numbers");
++                }
++                const float scalar = value.get<float>();
++                if (!std::isfinite(scalar)) {
++                    throw std::invalid_argument("glass_skull.direct_activation_steering.project_out vector values must be finite");
++                }
++                projection.vector.push_back(scalar);
++            }
++            projection_layers.insert(projection.layer);
++            projections.push_back(std::move(projection));
++        }
++        if (projection_layers.size() > 16) {
++            throw std::invalid_argument("glass_skull.direct_activation_steering.project_out supports at most 16 layers");
++        }
++    }
++
+     const std::string direction = lower_copy(trim_copy(json_value(*direct, "direction", std::string("toward"))));
+     if (direction != "toward" && direction != "away") {
+         throw std::invalid_argument("glass_skull.direct_activation_steering.direction must be 'toward' or 'away'");
+@@ -323,6 +355,7 @@ static void parse_glass_skull_direct_activation_steering(task_params & params, c
+     const float magnitude = std::fabs(json_value(*direct, "strength", 1.0f));
+     params.direct_activation_steering.enabled = true;
+     params.direct_activation_steering.targets = std::move(targets);
++    params.direct_activation_steering.project_out = std::move(projections);
+     params.direct_activation_steering.direction = direction;
+     params.direct_activation_steering.strength = direction == "toward" ? magnitude : -magnitude;
+     params.direct_activation_steering.token_scope = token_scope;
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index bdba4ff4b..0493cc09d 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -42,6 +42,15 @@ static json direct_activation_targets_to_json(const std::vector<task_params::dir
+     return data;
+ }
+ 
++static json direct_activation_projections_to_json(
++        const std::vector<task_params::direct_activation_steering_params::projection> & projections) {
++    json data = json::array();
++    for (const auto & projection : projections) {
++        data.push_back({{"layer", projection.layer}, {"vector", projection.vector}});
++    }
++    return data;
++}
++
+ static json direct_activation_hook_to_json(const task_params::direct_activation_steering_params & steering) {
+     json events = json::array();
+     for (const auto & hit : steering.hook_hits) {
+@@ -54,6 +63,7 @@ static json direct_activation_hook_to_json(const task_params::direct_activation_
+             {"token_phase", hit.token_phase},
+             {"signed_delta", hit.signed_delta},
+             {"hit_count", hit.hit_count},
++            {"mode", hit.mode},
+         });
+     }
+ 
+@@ -186,6 +196,7 @@ json task_params::to_json(bool only_metrics) const {
+             res["glass_skull.direct_activation_steering"] = {
+                 {"enabled", direct_activation_steering.enabled},
+                 {"targets", direct_activation_targets_to_json(direct_activation_steering.targets)},
++                {"project_out", direct_activation_projections_to_json(direct_activation_steering.project_out)},
+                 {"direction", direct_activation_steering.direction},
+                 {"strength", direct_activation_steering.strength},
+                 {"token_scope", direct_activation_steering.token_scope},
+@@ -275,6 +286,7 @@ json task_params::to_json(bool only_metrics) const {
+         glass_skull["direct_activation_steering"] = {
+             {"enabled", direct_activation_steering.enabled},
+             {"targets", direct_activation_targets_to_json(direct_activation_steering.targets)},
++            {"project_out", direct_activation_projections_to_json(direct_activation_steering.project_out)},
+             {"direction", direct_activation_steering.direction},
+             {"strength", direct_activation_steering.strength},
+             {"token_scope", direct_activation_steering.token_scope},
+@@ -1649,6 +1661,9 @@ json server_task_result_rerank::to_json() {
+ // server_task_result_glass_trace
+ //
+ json server_task_result_glass_trace::to_json() {
++    if (fit_result.is_object()) {
++        return fit_result;
++    }
+     json rows = json::array();
+     for (const auto & row : layer_inputs) {
+         json top_dims = json::array();
+@@ -1672,6 +1687,18 @@ json server_task_result_glass_trace::to_json() {
+         if (include_vectors) {
+             item["vector"] = row.vector;
+         }
++        if (row.lens.is_object()) {
++            item["lens"] = row.lens;
++            if (row.lens.contains("top_tokens")) {
++                item["lens_top_tokens"] = row.lens["top_tokens"];
++            }
++            if (row.lens.contains("hidden")) {
++                item["lens_hidden"] = row.lens["hidden"];
++            }
++            if (row.lens.contains("logits")) {
++                item["lens_logits"] = row.lens["logits"];
++            }
++        }
+         rows.push_back(std::move(item));
+     }
+ 
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 204b8174d..9093d456c 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -33,6 +33,13 @@ enum server_task_type {
+     SERVER_TASK_TYPE_GLASS_STEERING_GET,
+     SERVER_TASK_TYPE_GLASS_STEERING_SET,
+     SERVER_TASK_TYPE_GLASS_STEERING_CLEAR,
++    SERVER_TASK_TYPE_GLASS_LENS_GET,
++    SERVER_TASK_TYPE_GLASS_LENS_SET,
++    SERVER_TASK_TYPE_GLASS_LENS_CLEAR,
++    SERVER_TASK_TYPE_GLASS_LENS_READOUT,
++    SERVER_TASK_TYPE_GLASS_LENS_DIRECTION,
++    SERVER_TASK_TYPE_GLASS_LENS_FIT_CONTROL,
++    SERVER_TASK_TYPE_GLASS_LENS_FIT_MATRIX,
+ };
+ 
+ // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
+@@ -95,6 +102,11 @@ struct task_params {
+     };
+ 
+     struct direct_activation_steering_params {
++        struct projection {
++            int32_t layer = -1;
++            std::vector<float> vector;
++        };
++
+         struct hook_hit {
+             int32_t task_id = -1;
+             int32_t layer = -1;
+@@ -104,10 +116,12 @@ struct task_params {
+             std::string token_phase;
+             float signed_delta = 0.0f;
+             int32_t hit_count = 0;
++            std::string mode = "add_delta";
+         };
+ 
+         bool enabled = false;
+         std::vector<direct_activation_steering_target> targets;
++        std::vector<projection> project_out;
+         std::string direction = "toward";
+         float strength = 0.0f;
+         std::string token_scope = "all";
+@@ -159,6 +173,15 @@ struct task_params {
+     activation_patch_params activation_patch;
+ 
+     struct glass_trace_params {
++        struct lens_params {
++            bool enabled = false;
++            int32_t top_k = 5;
++            bool return_hidden = false;
++            bool return_logits = false;
++            int32_t position_start = 0;
++            int32_t position_end = -1;
++        } lens;
++        std::string fit_session_id;
+         std::vector<int32_t> layers;
+         int32_t top_k = 8;
+         bool include_vectors = true;
+@@ -275,6 +298,30 @@ struct server_task {
+     std::map<int, float> set_lora; // mapping adapter ID -> scale
+ 
+     task_params::request_steering_params glass_steering;
++    std::string glass_lens_path;
++    struct glass_lens_readout_params {
++        int32_t layer = -1;
++        int32_t top_k = 5;
++        bool return_hidden = false;
++        bool return_logits = false;
++        std::vector<float> vectors;
++        int32_t n_vectors = 0;
++    } glass_lens_readout;
++    struct glass_lens_direction_params {
++        int32_t layer = -1;
++        llama_token token = LLAMA_TOKEN_NULL;
++        bool unit = true;
++    } glass_lens_direction;
++    struct glass_lens_fit_params {
++        std::string op;
++        std::string session_id;
++        std::vector<int32_t> layers;
++        int32_t skip_first = 16;
++        int32_t max_positions = 128;
++        std::string accum_dtype = "f32";
++        int32_t matrix_layer = -1;
++        std::string matrix_kind;
++    } glass_lens_fit;
+ 
+     server_task() = default;
+ 
+@@ -607,6 +654,7 @@ struct glass_trace_layer_input {
+     float norm = 0.0f;
+     std::vector<std::pair<int32_t, float>> top_dims;
+     std::vector<float> vector;
++    json lens = nullptr;
+ };
+ 
+ struct server_task_result_glass_trace : server_task_result {
+@@ -614,10 +662,18 @@ struct server_task_result_glass_trace : server_task_result {
+     int32_t n_embd = 0;
+     int32_t top_k = 8;
+     bool include_vectors = true;
++    json fit_result = nullptr;
+ 
+     virtual json to_json() override;
+ };
+ 
++struct server_task_result_glass_lens_matrix : server_task_result {
++    std::vector<float> values;
++    int32_t d = 0;
++
++    virtual json to_json() override { return nullptr; }
++};
++
+ struct server_task_result_error : server_task_result {
+     error_type err_type = ERROR_TYPE_SERVER;
+     std::string err_msg;
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index b04d8ccdf..12bd8da7f 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -174,6 +174,13 @@ int llama_server(int argc, char ** argv) {
+         routes.get_glass_skull_steering    = models_routes->proxy_get;
+         routes.post_glass_skull_steering   = models_routes->proxy_post;
+         routes.delete_glass_skull_steering = models_routes->proxy_delete;
++        routes.get_glass_skull_lens        = models_routes->proxy_get;
++        routes.post_glass_skull_lens       = models_routes->proxy_post;
++        routes.delete_glass_skull_lens     = models_routes->proxy_delete;
++        routes.post_glass_skull_lens_readout = models_routes->proxy_post;
++        routes.post_glass_skull_lens_direction = models_routes->proxy_post;
++        routes.post_glass_skull_lens_fit = models_routes->proxy_post;
++        routes.get_glass_skull_lens_fit_matrix = models_routes->proxy_get;
+         routes.get_lora_adapters           = models_routes->proxy_get;
+         routes.post_lora_adapters          = models_routes->proxy_post;
+         routes.get_slots                   = models_routes->proxy_get;
+@@ -202,6 +209,13 @@ int llama_server(int argc, char ** argv) {
+     ctx_http.get ("/glass-skull/steering",     ex_wrapper(routes.get_glass_skull_steering));
+     ctx_http.post("/glass-skull/steering",     ex_wrapper(routes.post_glass_skull_steering));
+     ctx_http.del ("/glass-skull/steering",     ex_wrapper(routes.delete_glass_skull_steering));
++    ctx_http.get ("/glass-skull/lens",         ex_wrapper(routes.get_glass_skull_lens));
++    ctx_http.post("/glass-skull/lens",         ex_wrapper(routes.post_glass_skull_lens));
++    ctx_http.del ("/glass-skull/lens",         ex_wrapper(routes.delete_glass_skull_lens));
++    ctx_http.post("/glass-skull/lens/readout", ex_wrapper(routes.post_glass_skull_lens_readout));
++    ctx_http.post("/glass-skull/lens/direction", ex_wrapper(routes.post_glass_skull_lens_direction));
++    ctx_http.post("/glass-skull/lens/fit", ex_wrapper(routes.post_glass_skull_lens_fit));
++    ctx_http.get ("/glass-skull/lens/fit/matrix", ex_wrapper(routes.get_glass_skull_lens_fit_matrix));
+     ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy
+     ctx_http.post("/completions",              ex_wrapper(routes.post_completions));
+     ctx_http.post("/v1/completions",           ex_wrapper(routes.post_completions_oai));
+diff --git a/tools/server/tests/unit/test_glass_skull.py b/tools/server/tests/unit/test_glass_skull.py
+index cce8058a5..bd3b88030 100644
+--- a/tools/server/tests/unit/test_glass_skull.py
++++ b/tools/server/tests/unit/test_glass_skull.py
+@@ -1,5 +1,6 @@
+ import math
+ 
++import numpy as np
+ import pytest
+ 
+ from utils import *
+@@ -58,6 +59,273 @@ def test_glass_skull_trace_layer_inputs():
+         assert len(row["top_dims"]) <= 4
+ 
+ 
++def test_glass_skull_trace_final_residual():
++    global server
++    server.start()
++    info = server.make_request("GET", "/glass-skull/info")
++    assert info.status_code == 200
++    final_layer = info.body["layers"]
++
++    res = server.make_request("POST", "/glass-skull/trace", data={
++        "prompt": "hello",
++        "layers": [final_layer],
++        "streams": ["resid_pre"],
++        "with_pieces": True,
++        "include_vectors": True,
++    })
++    assert res.status_code == 200
++    prompt_tokens = res.body["prompt"]["traces"][0]["tokens"]
++    rows = res.body["layer_inputs"]
++    assert len(rows) == len(prompt_tokens)
++    assert {row["layer"] for row in rows} == {final_layer}
++    assert {row["stream"] for row in rows} == {"resid_final"}
++
++
++def _write_identity_lens(path, d_model, layer):
++    import gguf
++
++    writer = gguf.GGUFWriter(str(path), arch="jlens")
++    writer.add_uint32("jlens.format_version", 1)
++    writer.add_uint32("jlens.d_model", d_model)
++    writer.add_uint32("jlens.n_prompts", 0)
++    writer.add_int32("jlens.target_layer", layer)
++    writer.add_array("jlens.source_layers", [layer])
++    writer.add_string("jlens.fit_method", "identity")
++    writer.add_tensor(f"jlens.J.{layer}", np.eye(d_model, dtype=np.float16))
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++
++
++def test_glass_skull_lens_attach_and_detach(tmp_path):
++    global server
++    server.start()
++    info = server.make_request("GET", "/glass-skull/info")
++    d_model = info.body["embedding_width"]
++    final_layer = info.body["layers"]
++    lens_path = tmp_path / "identity.gguf"
++    _write_identity_lens(lens_path, d_model, final_layer)
++
++    status = server.make_request("GET", "/glass-skull/lens")
++    assert status.status_code == 200
++    assert status.body["attached"] is False
++
++    attached = server.make_request("POST", "/glass-skull/lens", data={"path": str(lens_path)})
++    assert attached.status_code == 200
++    assert attached.body["attached"] is True
++    assert attached.body["d_model"] == d_model
++    assert attached.body["layers"] == [final_layer]
++
++    detached = server.make_request("DELETE", "/glass-skull/lens")
++    assert detached.status_code == 200
++    assert detached.body["attached"] is False
++
++
++def test_glass_skull_lens_identity_readout(tmp_path):
++    global server
++    server.start()
++    info = server.make_request("GET", "/glass-skull/info")
++    d_model = info.body["embedding_width"]
++    final_layer = info.body["layers"]
++    lens_path = tmp_path / "identity.gguf"
++    _write_identity_lens(lens_path, d_model, final_layer)
++    attached = server.make_request("POST", "/glass-skull/lens", data={"path": str(lens_path)})
++    assert attached.status_code == 200
++
++    trace = server.make_request("POST", "/glass-skull/trace", data={
++        "prompt": "hello",
++        "layers": [final_layer],
++        "streams": ["resid_pre"],
++        "include_vectors": True,
++    })
++    assert trace.status_code == 200
++    vector = trace.body["layer_inputs"][-1]["vector"]
++
++    readout = server.make_request("POST", "/glass-skull/lens/readout", data={
++        "layer": final_layer,
++        "vectors": [vector],
++        "top_k": 5,
++        "return": ["top_tokens", "hidden"],
++    })
++    assert readout.status_code == 200
++    assert len(readout.body["readouts"]) == 1
++    item = readout.body["readouts"][0]
++    assert item["hidden"] == pytest.approx(vector, abs=2e-3)
++    assert len(item["top_tokens"]) == 5
++    assert all(math.isfinite(token["logit"]) and math.isfinite(token["prob"]) for token in item["top_tokens"])
++    assert item["top_tokens"][0]["prob"] >= item["top_tokens"][-1]["prob"]
++
++    server.make_request("DELETE", "/glass-skull/lens")
++
++
++def test_glass_skull_lens_direction_is_unit_vector(tmp_path):
++    global server
++    server.start()
++    info = server.make_request("GET", "/glass-skull/info")
++    d_model = info.body["embedding_width"]
++    final_layer = info.body["layers"]
++    lens_path = tmp_path / "identity.gguf"
++    _write_identity_lens(lens_path, d_model, final_layer)
++    assert server.make_request("POST", "/glass-skull/lens", data={"path": str(lens_path)}).status_code == 200
++
++    direction = server.make_request("POST", "/glass-skull/lens/direction", data={
++        "layer": final_layer,
++        "token_id": 0,
++        "unit": True,
++    })
++    assert direction.status_code == 200
++    assert direction.body["layer"] == final_layer
++    assert direction.body["token_id"] == 0
++    assert len(direction.body["vector"]) == d_model
++    assert np.linalg.norm(direction.body["vector"]) == pytest.approx(1.0, abs=1e-5)
++
++    server.make_request("DELETE", "/glass-skull/lens")
++
++
++def test_glass_skull_trace_lens_annotations_without_raw_vectors(tmp_path):
++    global server
++    server.start()
++    info = server.make_request("GET", "/glass-skull/info")
++    d_model = info.body["embedding_width"]
++    final_layer = info.body["layers"]
++    lens_path = tmp_path / "identity.gguf"
++    _write_identity_lens(lens_path, d_model, final_layer)
++    assert server.make_request("POST", "/glass-skull/lens", data={"path": str(lens_path)}).status_code == 200
++
++    trace = server.make_request("POST", "/glass-skull/trace", data={
++        "prompt": "hello",
++        "layers": [final_layer],
++        "streams": ["resid_pre"],
++        "with_pieces": True,
++        "include_vectors": False,
++        "lens": {"top_k": 3, "return": ["top_tokens", "hidden"]},
++    })
++    assert trace.status_code == 200
++    assert trace.body["layer_inputs"]
++    for row in trace.body["layer_inputs"]:
++        assert "vector" not in row
++        assert len(row["lens"]["top_tokens"]) == 3
++        assert len(row["lens"]["hidden"]) == d_model
++    completion = server.make_request("POST", "/completion", data={
++        "prompt": "hello",
++        "n_predict": 1,
++        "temperature": 0.0,
++        "return_tokens": True,
++        "cache_prompt": False,
++    })
++    assert completion.status_code == 200
++    assert trace.body["layer_inputs"][-1]["lens"]["top_tokens"][0]["id"] == completion.body["tokens"][0]
++
++    server.make_request("DELETE", "/glass-skull/lens")
++
++
++def test_glass_skull_lens_fit_session_and_binary_matrix():
++    global server
++    server.start()
++    info = server.make_request("GET", "/glass-skull/info")
++    d_model = info.body["embedding_width"]
++    final_layer = info.body["layers"]
++    prompt = "hello world"
++    trace = server.make_request("POST", "/glass-skull/trace", data={
++        "prompt": prompt,
++        "layers": [0, final_layer],
++        "streams": ["resid_pre"],
++        "include_vectors": True,
++    })
++    assert trace.status_code == 200
++    source_rows = sorted(
++        (row for row in trace.body["layer_inputs"] if row["layer"] == 0),
++        key=lambda row: row["token_index"],
++    )[:-1]
++    target_rows = sorted(
++        (row for row in trace.body["layer_inputs"] if row["layer"] == final_layer),
++        key=lambda row: row["token_index"],
++    )[:-1]
++    expected_x = np.asarray([row["vector"] for row in source_rows], dtype=np.float32)
++    expected_y = np.asarray([row["vector"] for row in target_rows], dtype=np.float32)
++
++    begin = server.make_request("POST", "/glass-skull/lens/fit", data={
++        "op": "begin",
++        "layers": [0],
++        "skip_first": 0,
++        "max_positions": 8,
++        "accum_dtype": "f32",
++    })
++    assert begin.status_code == 200
++    session_id = begin.body["session_id"]
++    f32_estimated_bytes = begin.body["estimated_bytes"]
++    assert f32_estimated_bytes > 0
++
++    duplicate = server.make_request("POST", "/glass-skull/lens/fit", data={
++        "op": "begin", "layers": [0], "skip_first": 0, "max_positions": 8,
++    })
++    assert duplicate.status_code == 400
++
++    accumulated = server.make_request("POST", "/glass-skull/lens/fit", data={
++        "op": "accumulate",
++        "session_id": session_id,
++        "prompt": prompt,
++    })
++    assert accumulated.status_code == 200
++    assert accumulated.body["n_positions_used"] > 0
++
++    finalized = server.make_request("POST", "/glass-skull/lens/fit", data={
++        "op": "finalize", "session_id": session_id,
++    })
++    assert finalized.status_code == 200
++    assert finalized.body["d"] == d_model
++    assert finalized.body["n_samples"] == accumulated.body["n_samples_total"]
++    assert len(finalized.body["sx"]["0"]) == d_model
++    assert len(finalized.body["sy"]) == d_model
++
++    matrix = requests.get(
++        f"http://{server.server_host}:{server.server_port}/glass-skull/lens/fit/matrix",
++        params={"session_id": session_id, "layer": 0, "kind": "gram"},
++    )
++    assert matrix.status_code == 200
++    assert matrix.headers["Content-Type"] == "application/octet-stream"
++    values = np.frombuffer(matrix.content, dtype=np.float32).reshape(d_model, d_model)
++    assert np.all(np.isfinite(values))
++    assert values == pytest.approx(values.T, abs=1e-4)
++    assert values == pytest.approx(expected_x.T @ expected_x, rel=2e-4, abs=2e-3)
++
++    cross = requests.get(
++        f"http://{server.server_host}:{server.server_port}/glass-skull/lens/fit/matrix",
++        params={"session_id": session_id, "layer": 0, "kind": "cross"},
++    )
++    assert cross.status_code == 200
++    cross_values = np.frombuffer(cross.content, dtype=np.float32).reshape(d_model, d_model)
++
++    aborted = server.make_request("POST", "/glass-skull/lens/fit", data={
++        "op": "abort", "session_id": session_id,
++    })
++    assert aborted.status_code == 200
++    expected_cross = expected_x.T @ expected_y
++    cross_error = cross_values - expected_cross
++    cosine = np.vdot(cross_values, expected_cross) / (
++        np.linalg.norm(cross_values) * np.linalg.norm(expected_cross)
++    )
++    # Separate MoE/Vulkan decodes are not bit-deterministic at the final
++    # residual. The exact Gram check above validates source indexing; this
++    # checks that Cross keeps the expected X.T@Y orientation despite that drift.
++    assert cosine > 0.97
++    assert np.max(np.abs(cross_error)) < 0.03
++
++    f64_begin = server.make_request("POST", "/glass-skull/lens/fit", data={
++        "op": "begin",
++        "layers": [0],
++        "skip_first": 0,
++        "max_positions": 8,
++        "accum_dtype": "f64",
++    })
++    assert f64_begin.status_code == 200
++    assert f64_begin.body["estimated_bytes"] > f32_estimated_bytes * 1.9
++    assert server.make_request("POST", "/glass-skull/lens/fit", data={
++        "op": "abort", "session_id": f64_begin.body["session_id"],
++    }).status_code == 200
++
++
+ def test_glass_skull_trace_unsupported_stream_fails_closed():
+     global server
+     server.start()
+@@ -173,6 +441,55 @@ def test_glass_skull_direct_activation_steering_contract_and_request_parsing():
+     assert parsed["token_scope"] == "all"
+ 
+ 
++def test_glass_skull_direct_activation_project_out_contract_validation_and_hits():
++    global server
++    server.start()
++
++    info = server.make_request("GET", "/glass-skull/info")
++    d_model = info.body["embedding_width"]
++    project_out = info.body["capabilities"]["direct_activation_steering"]["project_out"]
++    assert project_out == {
++        "supported": True,
++        "form": "per_layer_vector",
++        "orthonormalized": True,
++        "max_layers": 16,
++    }
++
++    invalid = server.make_request("POST", "/completion", data={
++        "prompt": "hello",
++        "n_predict": 0,
++        "glass_skull": {"direct_activation_steering": {
++            "enabled": True,
++            "targets": [],
++            "project_out": [{"layer": 0, "vector": [1.0]}],
++        }},
++    })
++    assert invalid.status_code == 400
++    assert "vector width" in invalid.body["error"]["message"]
++
++    vector = [0.0] * d_model
++    vector[0] = 1.0
++    response = server.make_request("POST", "/completion", data={
++        "prompt": "hello world",
++        "n_predict": 1,
++        "verbose": True,
++        "glass_skull": {"direct_activation_steering": {
++            "enabled": True,
++            "targets": [],
++            "project_out": [{"layer": 0, "vector": vector}],
++            "token_scope": "prompt",
++        }},
++    })
++    assert response.status_code == 200
++    parsed = response.body["generation_settings"]["glass_skull"]["direct_activation_steering"]
++    assert parsed["project_out"][0]["layer"] == 0
++    events = parsed["hook"]["events"]
++    projection_events = [event for event in events if event["mode"] == "project_out"]
++    assert projection_events
++    assert {event["layer"] for event in projection_events} == {0}
++    assert {event["token_phase"] for event in projection_events} == {"prompt"}
++
++
+ def test_glass_skull_direct_activation_steering_metadata_alternate_and_validation():
+     global server
+     server.start()

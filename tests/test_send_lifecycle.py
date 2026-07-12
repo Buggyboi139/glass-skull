@@ -404,6 +404,55 @@ def test_map_multi_select_dedupes_truncates_and_ignores_replayed_event() -> None
     assert st.session_state.direct_steering_targets == "L5-N5"
 
 
+def test_graft_layer_count_prefers_live_server_info_over_gguf_meta() -> None:
+    funcs = load_main_functions({"_graft_layer_count"}, {})
+    layer_count = funcs["_graft_layer_count"]
+
+    # the server knows what is actually loaded; GGUF meta may describe a
+    # previously selected model
+    assert layer_count({"layerCount": 60}, {"layers": 40}) == 40
+    assert layer_count({"layerCount": 48}, {}) == 48
+    assert layer_count({}, {"model": {"n_layer": 36}}) == 36
+
+
+def test_graft_layer_count_returns_zero_instead_of_guessing() -> None:
+    # a silent fixed fallback once built 40-layer-model concepts at the
+    # 32-layer band (12-22); unknown depth must block the build instead
+    funcs = load_main_functions({"_graft_layer_count"}, {})
+    layer_count = funcs["_graft_layer_count"]
+
+    assert layer_count(None, None) == 0
+    assert layer_count({}, {}) == 0
+    assert layer_count({"layerCount": 0}, {"model": {"id": "x"}}) == 0
+    assert layer_count({}, {"layers": [1, 2, 3]}) == 0
+    assert layer_count({}, {"layers": True}) == 0
+    assert layer_count({}, {"layers": "not-a-number"}) == 0
+
+
+def test_graft_build_glass_info_fetch_is_live_and_failure_safe() -> None:
+    st = FakeStreamlit()
+    st.session_state.llama_url = "http://local:8080"
+    st.session_state.llama_model_alias = "qwen-alias"
+    calls: list[dict[str, Any]] = []
+
+    def fake_get_glass_info(base_url: str, model_alias: str | None = None, timeout: float = 5.0) -> dict[str, Any]:
+        calls.append({"base_url": base_url, "model_alias": model_alias})
+        return {"layers": 40, "embedding_width": 2048}
+
+    namespace = {"st": st, "get_glass_info": fake_get_glass_info, "Any": Any}
+    funcs = load_main_functions({"_fetch_graft_glass_info"}, namespace)
+
+    info = funcs["_fetch_graft_glass_info"]()
+    assert info == {"layers": 40, "embedding_width": 2048}
+    assert calls == [{"base_url": "http://local:8080", "model_alias": "qwen-alias"}]
+
+    def broken_get_glass_info(base_url: str, model_alias: str | None = None, timeout: float = 5.0) -> dict[str, Any]:
+        raise RuntimeError("server offline")
+
+    namespace["get_glass_info"] = broken_get_glass_info
+    assert funcs["_fetch_graft_glass_info"]() == {}
+
+
 def test_graft_concept_model_mismatch_is_caught_client_side() -> None:
     namespace = {"active_model_label": lambda: "model-B", "Any": Any}
     funcs = load_main_functions({"_graft_concept_model_error"}, namespace)

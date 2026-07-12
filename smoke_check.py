@@ -410,6 +410,7 @@ def _assert_model_layer_contracts(summary: dict, local_meta: dict) -> None:
             "model_identity_diagnostics",
             "clear_model_dependent_state",
             "invalidate_model_dependent_state",
+            "invalidate_live_model_dependent_state",
             "invalidate_if_model_backend_changed",
             "model_backend_snapshot",
         },
@@ -494,6 +495,34 @@ def _assert_model_layer_contracts(summary: dict, local_meta: dict) -> None:
     assert first_run_state["activeModelFingerprint"] == "/models/gemma-4-31b.gguf|gemma-live"
     assert first_run_state["last_behavior_artifact"] == {"run_id": "saved"}
     assert first_run_state["local_dashboard_trace"] == {"trace": True}
+    live_state = _SessionState(
+        activeLiveModelFingerprint="/models/qwen.gguf|qwen-live|2048|40",
+        jlens_chat_messages=[{"role": "user", "content": "stale"}],
+        jlens_interventions=[{"kind": "ablate"}],
+        jlens_last_trace={"old": True},
+    )
+    assert funcs["invalidate_live_model_dependent_state"](live_state, {
+        "model": {"path": "/models/gemma.gguf", "id": "gemma-live"},
+        "embedding_width": 5376,
+        "layers": 62,
+    }) is True
+    assert live_state["jlens_chat_messages"] == []
+    assert live_state["jlens_interventions"] == []
+    assert live_state["jlens_last_trace"] is None
+    live_state["jlens_chat_messages"] = [{"role": "user", "content": "new model"}]
+    assert funcs["invalidate_live_model_dependent_state"](live_state, {
+        "model": {"path": "/models/gemma.gguf", "id": "gemma-live"},
+        "embedding_width": 5376,
+        "layers": 62,
+    }) is False
+    assert live_state["jlens_chat_messages"] == [{"role": "user", "content": "new model"}]
+    first_live_state = _SessionState(jlens_chat_messages=[{"role": "user", "content": "keep"}])
+    assert funcs["invalidate_live_model_dependent_state"](first_live_state, {
+        "model": {"path": "/models/gemma.gguf", "id": "gemma-live"},
+        "embedding_width": 5376,
+        "layers": 62,
+    }) is False
+    assert first_live_state["jlens_chat_messages"] == [{"role": "user", "content": "keep"}]
     namespace["st"] = types.SimpleNamespace(session_state=_SessionState(modelArtifactsInvalidated=True))
     namespace["latest_saved_behavior_artifact"] = lambda: {"run_id": "old_saved_model"}
     funcs = _load_main_functions({"latest_behavior_artifact"}, namespace)
@@ -889,6 +918,59 @@ def _assert_interactive_app_controls() -> None:
     run_clean(app)
     assert any(area.label == "Positive prompts (one per line)" for area in app.text_area)
     assert not any(area.label == "Prompts, one per line" for area in app.text_area)
+    get_widget(app.segmented_control, "Workspace").set_value("chat")
+    run_clean(app)
+    assert app.session_state["graft_chat_concept"] == "none"
+    assert any(select.label == "Activation graft" for select in app.selectbox)
+    assert any(button.label == "Clear" for button in app.button)
+    assert any(button.label == "Send" for button in app.button)
+    assert not any(area.label == "Positive prompts (one per line)" for area in app.text_area)
+    # temporary strength slider only exists while a graft is loaded
+    assert not any(slider.label == "Temporary strength (this chat only)" for slider in app.slider)
+    # benchmark picker (the ➕ popover) lists Q/A files from the repo tests/ dir
+    assert any(select.label == "Benchmark" for select in app.selectbox)
+    assert any(button.label == "Run benchmark" for button in app.button)
+    assert "sample_qa.example.jsonl" in str(get_widget(app.selectbox, "Benchmark").options)
+    assert any(number.label == "Questions to run" for number in app.number_input)
+    # baseline option only makes sense while a graft is loaded
+    assert not any(checkbox.label == "Run baseline (without the graft)" for checkbox in app.checkbox)
+    chat_concept_dir = Path(os.environ["GLASS_SKULL_DATA_DIR"]) / "activation_graft" / "concepts"
+    chat_concept_dir.mkdir(parents=True, exist_ok=True)
+    (chat_concept_dir / "smoke_chat_concept.json").write_text(json.dumps({
+        "id": "smoke_chat_concept",
+        "name": "smoke concept",
+        "model": "",
+        "created_at": "2026-07-09T00:00:00+00:00",
+        "token_scope": "generated",
+        "concept_vectors": {"5": [1.0, 0.0]},
+        "summary_stats": {"hidden_size": 0},
+    }), encoding="utf-8")
+    run_clean(app)
+    get_widget(app.selectbox, "Activation graft").select("smoke_chat_concept")
+    run_clean(app)
+    strength_slider = get_widget(app.slider, "Temporary strength (this chat only)")
+    assert app.session_state["graft_chat_strength"] == 1.0  # seeded from graft defaults (no saved pin)
+    assert any(checkbox.label == "Run baseline (without the graft)" for checkbox in app.checkbox)
+    strength_slider.set_value(1.75)
+    run_clean(app)
+    assert app.session_state["graft_chat_strength"] == 1.75
+    from glass_skull.ui_settings import PERSISTED_UI_KEYS as _persisted_keys
+    assert "graft_chat_strength" not in _persisted_keys  # temporary: never persisted or saved back
+    get_widget(app.selectbox, "Activation graft").select("none")
+    run_clean(app)
+    assert not any(slider.label == "Temporary strength (this chat only)" for slider in app.slider)
+    app.session_state["graft_chat_messages"] = [{"role": "user", "content": "hi", "ts": "00:00:00"}]
+    run_clean(app)
+    get_widget(app.button, "Clear").click()
+    run_clean(app)
+    assert app.session_state["graft_chat_messages"] == []
+    get_widget(app.segmented_control, "Workspace").set_value("jlens")
+    run_clean(app)
+    assert any(field.label == "Corpus file" for field in app.text_input)
+    assert any(button.label == "Fit lens" for button in app.button)
+    assert any(button.label == "Attach" for button in app.button)
+    assert any(button.label == "Send" for button in app.button)
+    assert any(number.label == "Lens top-k" for number in app.number_input)
     get_widget(app.segmented_control, "Workspace").set_value("micro")
     run_clean(app)
     get_widget(app.segmented_control, "Mode").set_value("Batch run")

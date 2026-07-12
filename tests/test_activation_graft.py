@@ -221,6 +221,81 @@ def test_saving_run_preserves_associated_concept_across_later_builds() -> None:
     assert concepts[concept["id"]]["pinned"] is True
 
 
+def test_unsaving_last_pin_releases_concept_globally() -> None:
+    pairs = graft.parse_prompt_pairs("a POS", "a")
+    kwargs = dict(layer_count=30, trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "r", template_fn=None)
+    concept = graft.build_concept("http://local", "tied", pairs, **kwargs)
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+    run = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
+    graft.save_run_pin(run["id"], title="Tied pin", notes="")
+    assert concept["id"] in graft.load_pinned_concepts()
+
+    unsaved = graft.unsave_run(run["id"])
+
+    assert unsaved["released_concept_id"] == concept["id"]
+    assert concept["id"] not in graft.load_pinned_concepts()
+    # the transient marker must not be persisted
+    persisted = json.loads((graft.RUN_DIR / f"{run['id']}.json").read_text(encoding="utf-8"))
+    assert "released_concept_id" not in persisted
+    # with keep and pin both gone, the next build prunes the concept
+    graft.build_concept("http://local", "successor", pairs, **kwargs)
+    assert concept["id"] not in {item["id"] for item in graft.list_concepts()}
+
+
+def test_unsave_keeps_concept_while_another_pin_references_it() -> None:
+    concept = {"id": "c-shared", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+    first = graft.run_steering("http://local", concept, ["p1"], "difference", chat_fn=fake_chat)
+    graft.save_run_pin(first["id"], title="one", notes="")
+    second = graft.run_steering("http://local", concept, ["p2"], "difference", chat_fn=fake_chat)
+    graft.save_run_pin(second["id"], title="two", notes="")
+
+    unsaved = graft.unsave_run(first["id"])
+
+    assert "released_concept_id" not in unsaved
+    assert "c-shared" in graft.load_pinned_concepts()
+
+    graft.unsave_run(second["id"])
+    assert "c-shared" not in graft.load_pinned_concepts()
+
+
+def test_release_concept_unsaves_every_linked_pin() -> None:
+    concept = {"id": "c-rel", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
+    other = {"id": "c-other", "name": "o", "concept_vectors": {"5": [1.0, 0.0]}}
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+    first = graft.run_steering("http://local", concept, ["p1"], "difference", chat_fn=fake_chat)
+    graft.save_run_pin(first["id"], title="one", notes="")
+    second = graft.run_steering("http://local", concept, ["p2"], "difference", chat_fn=fake_chat)
+    graft.save_run_pin(second["id"], title="two", notes="")
+    unrelated = graft.run_steering("http://local", other, ["p3"], "difference", chat_fn=fake_chat)
+    graft.save_run_pin(unrelated["id"], title="other concept", notes="")
+
+    released = graft.release_concept("c-rel")
+
+    assert sorted(released["unsaved_run_ids"]) == sorted([first["id"], second["id"]])
+    assert "c-rel" not in graft.load_pinned_concepts()
+    assert graft.load_run(first["id"])["saved"] is False
+    assert graft.load_run(second["id"])["saved"] is False
+    # pins for other concepts are untouched
+    assert graft.load_run(unrelated["id"])["saved"] is True
+    assert "c-other" in graft.load_pinned_concepts()
+
+
+def test_prune_concepts_protects_saved_run_concepts_without_pin_entry() -> None:
+    pairs = graft.parse_prompt_pairs("a POS", "a")
+    kwargs = dict(layer_count=30, trace_fn=_fake_trace_factory(), chat_fn=lambda *a, **k: "r", template_fn=None)
+    concept = graft.build_concept("http://local", "orphan-guard", pairs, **kwargs)
+    fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
+    run = graft.run_steering("http://local", concept, ["p"], "difference", chat_fn=fake_chat)
+    graft.save_run_pin(run["id"], title="pin", notes="")
+    # simulate a desynced pins file (hand-edited or legacy)
+    graft.GRAFT_PINS_PATH.write_text("[]", encoding="utf-8")
+
+    graft.build_concept("http://local", "successor", pairs, **kwargs)
+
+    assert concept["id"] in {item["id"] for item in graft.list_concepts()}
+
+
 def test_run_pin_title_and_notes_edits_persist() -> None:
     concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
     fake_chat = lambda *a, **k: "steered text" if k.get("direct_activation_steering") else "base text"
@@ -358,3 +433,42 @@ def test_degradation_flags_catch_repetition_and_empty() -> None:
     assert graft._degradation_flags("") == ["empty output"]
     assert "heavy repetition" in graft._degradation_flags("claro claro claro claro claro claro")
     assert graft._degradation_flags("a perfectly normal sentence with variety") == []
+
+
+def test_latest_saved_run_for_concept_prefers_newest_saved_pin() -> None:
+    def _write_run(run_id: str, concept_id: str, saved: bool, updated_at: str, strength: float) -> None:
+        graft.save_run({
+            "id": run_id,
+            "concept_id": concept_id,
+            "saved": saved,
+            "created_at": updated_at,
+            "updated_at": updated_at,
+            "steering_mode": "difference",
+            "token_scope": "generated",
+            "strength_multiplier": strength,
+            "results": [],
+        })
+
+    _write_run("old_pin", "c1", True, "2026-07-01T00:00:00+00:00", 0.8)
+    _write_run("new_pin", "c1", True, "2026-07-02T00:00:00+00:00", 1.6)
+    _write_run("newest_but_unsaved", "c1", False, "2026-07-03T00:00:00+00:00", 2.0)
+    _write_run("other_concept_pin", "c2", True, "2026-07-04T00:00:00+00:00", 1.0)
+
+    pin = graft.latest_saved_run_for_concept("c1")
+    assert pin is not None
+    assert pin["id"] == "new_pin"  # newest SAVED pin wins; unsaved runs are ignored
+    assert pin["strength_multiplier"] == 1.6
+    assert graft.latest_saved_run_for_concept("c2")["id"] == "other_concept_pin"
+    assert graft.latest_saved_run_for_concept("no-such-concept") is None
+    assert graft.latest_saved_run_for_concept("") is None
+
+
+def test_append_concept_benchmark_accumulates_notes() -> None:
+    graft.save_concept({"id": "c1", "name": "c", "concept_vectors": {"5": [1.0]}})
+    note = {"benchmark": "sample_qa.jsonl", "score": 0.8, "correct": 4, "asked": 5, "total": 5, "strength": 1.0}
+    graft.append_concept_benchmark("c1", note)
+    graft.append_concept_benchmark("c1", {**note, "score": 0.6})
+    saved = graft.load_concept("c1")
+    assert [n["score"] for n in saved["benchmark_results"]] == [0.8, 0.6]
+    summary = next(item for item in graft.list_concepts() if item["id"] == "c1")
+    assert [n["score"] for n in summary["benchmark_results"]] == [0.8, 0.6]

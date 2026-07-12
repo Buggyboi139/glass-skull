@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from glass_skull.experiment_store import prune_experiments
 from glass_skull.ui_settings import (
@@ -57,6 +58,13 @@ def test_keep_ui_settings_alive_reassigns_only_present_keys() -> None:
     assert state["direct_steering_targets"] == "L1-N1"
     assert set(state) == {"direct_steering_targets", "other"}
     assert "direct_steering_strength" in PERSISTED_UI_KEYS
+
+
+def test_jacobian_corpus_widget_key_is_persisted() -> None:
+    assert "jlens_fit_corpus_path" in PERSISTED_UI_KEYS
+    assert "jlens_fit_corpus" not in PERSISTED_UI_KEYS
+    main_source = Path("main.py").read_text(encoding="utf-8")
+    assert 'value=str(sample_path), key="jlens_fit_corpus_path"' not in main_source
 
 
 def test_prune_experiments_deletes_oldest_until_under_cap(tmp_path, monkeypatch) -> None:

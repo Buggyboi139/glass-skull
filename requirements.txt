@@ -2,3 +2,4 @@ streamlit
 plotly
 pandas
 numpy
+gguf>=0.10

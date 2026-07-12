@@ -84,7 +84,7 @@ requirements_available() {
 import importlib.util
 import sys
 
-required = ("streamlit", "plotly", "pandas", "numpy")
+required = ("streamlit", "plotly", "pandas", "numpy", "gguf")
 missing = [name for name in required if importlib.util.find_spec(name) is None]
 if missing:
     print("Missing Python packages: " + ", ".join(missing), file=sys.stderr)

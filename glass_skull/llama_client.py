@@ -85,6 +85,26 @@ def _request_text(
         raise RuntimeError(f"Request failed for {url}: {exc.reason}") from exc
 
 
+def _request_bytes(
+    method: str,
+    url: str,
+    timeout: float = 120.0,
+) -> bytes:
+    headers = {
+        "Accept": "application/octet-stream",
+        "User-Agent": "glass-skull/0.7",
+    }
+    req = urllib.request.Request(url, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:1000]}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Request failed for {url}: {exc.reason}") from exc
+
+
 def _request_json(
     method: str,
     url: str,
@@ -524,6 +544,48 @@ def activation_patch_diagnostic(glass_info: dict[str, Any] | None) -> str:
             return str(reason or "Activation patch capability is present but not marked supported.")
     return "This llama.cpp server does not advertise activation patching; recipe save/load and baseline comparison are available only."
 
+
+def jacobian_lens_supported(glass_info: dict[str, Any] | None) -> bool:
+    if not isinstance(glass_info, dict):
+        return False
+    capabilities = glass_info.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return False
+    lens = capabilities.get("jacobian_lens")
+    return isinstance(lens, dict) and lens.get("supported") is True
+
+
+def jacobian_lens_fit_supported(glass_info: dict[str, Any] | None) -> bool:
+    if not jacobian_lens_supported(glass_info):
+        return False
+    lens = glass_info["capabilities"]["jacobian_lens"]  # type: ignore[index]
+    fit = lens.get("fit")
+    return isinstance(fit, dict) and fit.get("supported") is True
+
+
+def final_residual_layer_id(glass_info: dict[str, Any] | None) -> int | None:
+    """Pseudo-layer index of the residual entering the final norm, when the
+    server advertises it (lens fit target; also traceable like any layer)."""
+    if not jacobian_lens_supported(glass_info):
+        return None
+    lens = glass_info["capabilities"]["jacobian_lens"]  # type: ignore[index]
+    value = lens.get("final_residual_layer_id")
+    return int(value) if isinstance(value, (int, float)) else None
+
+
+def steering_project_out_supported(glass_info: dict[str, Any] | None) -> bool:
+    if not isinstance(glass_info, dict):
+        return False
+    capabilities = glass_info.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return False
+    steering = capabilities.get("direct_activation_steering")
+    if not isinstance(steering, dict):
+        return False
+    project_out = steering.get("project_out")
+    return isinstance(project_out, dict) and project_out.get("supported") is True
+
+
 def _coerce_layers(layers: list[int] | None) -> list[int] | None:
     if layers is None:
         return None
@@ -549,6 +611,7 @@ def _glass_trace_payload(
     top_k: int | None = None,
     with_pieces: bool | None = None,
     include_vectors: bool | None = True,
+    lens: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"prompt": prompt}
 
@@ -568,6 +631,8 @@ def _glass_trace_payload(
         payload["with_pieces"] = bool(with_pieces)
     if include_vectors is not None:
         payload["include_vectors"] = bool(include_vectors)
+    if lens is not None:
+        payload["lens"] = dict(lens)
     payload["capture"] = {
         "prompt_tokens": True,
         "layer_inputs": bool(layers is not None or streams is not None),
@@ -761,6 +826,40 @@ def apply_chat_template(
     return str(rendered) if isinstance(rendered, str) and rendered.strip() else ""
 
 
+def apply_chat_template_messages(
+    base_url: str,
+    messages: list[dict[str, str]],
+    system_prompt: str | None = None,
+    model_alias: str | None = None,
+    timeout: float = 30.0,
+) -> str:
+    """Render a full conversation through the server's chat template with the
+    same system prompt and reasoning-off kwargs as chat_completion(). Returns
+    "" when the endpoint is unavailable."""
+    base_url = normalize_base_url(base_url)
+    rendered_messages = [{"role": "system", "content": system_prompt or LOCAL_DIRECT_SYSTEM_PROMPT}]
+    rendered_messages.extend(
+        {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+        for m in messages
+        if m.get("role") != "system"
+    )
+    payload: dict[str, Any] = {"messages": rendered_messages, **REASONING_OFF_PARAMS}
+    model_id = _resolve_model_id(base_url, model_alias)
+    if model_id:
+        payload["model"] = model_id
+    try:
+        result = _request_json(
+            "POST",
+            _join_url(base_url, "/apply-template"),
+            payload=payload,
+            timeout=timeout,
+        )
+    except Exception:
+        return ""
+    rendered = result.get("prompt") if isinstance(result, dict) else None
+    return str(rendered) if isinstance(rendered, str) and rendered.strip() else ""
+
+
 def trace_glass_prompt(
     base_url: str,
     prompt: str,
@@ -771,6 +870,7 @@ def trace_glass_prompt(
     top_k: int | None = None,
     with_pieces: bool | None = None,
     include_vectors: bool | None = True,
+    lens: dict[str, Any] | None = None,
     timeout: float = 300.0,
 ) -> dict[str, Any]:
     """Request a local llama.cpp trace payload.
@@ -789,6 +889,7 @@ def trace_glass_prompt(
         top_k=top_k,
         with_pieces=with_pieces,
         include_vectors=include_vectors,
+        lens=lens,
     )
     result = _request_json_object(
         "POST",
@@ -802,6 +903,197 @@ def trace_glass_prompt(
         raise RuntimeError(str(reason))
     _validate_trace_response(result, "Glass Skull trace request")
     return result
+
+
+def _lens_url(base_url: str, path: str, model_alias: str | None) -> str:
+    url = _join_url(base_url, path)
+    if model_alias:
+        url = _append_query(url, {"model": str(model_alias).strip()})
+    return url
+
+
+def get_lens_status(base_url: str, model_alias: str | None = None, timeout: float = 10.0) -> dict[str, Any]:
+    return _request_json_object(
+        "GET",
+        _lens_url(base_url, "/glass-skull/lens", model_alias),
+        timeout=timeout,
+        context="Jacobian lens status request",
+    )
+
+
+def attach_lens(base_url: str, lens_path: str, model_alias: str | None = None, timeout: float = 60.0) -> dict[str, Any]:
+    payload: dict[str, Any] = {"path": str(lens_path)}
+    if model_alias:
+        payload["model"] = str(model_alias).strip()
+    return _request_json_object(
+        "POST",
+        _lens_url(base_url, "/glass-skull/lens", model_alias),
+        payload=payload,
+        timeout=timeout,
+        context="Jacobian lens attach request",
+    )
+
+
+def detach_lens(base_url: str, model_alias: str | None = None, timeout: float = 30.0) -> dict[str, Any]:
+    return _request_json_object(
+        "DELETE",
+        _lens_url(base_url, "/glass-skull/lens", model_alias),
+        timeout=timeout,
+        context="Jacobian lens detach request",
+    )
+
+
+def lens_direction(
+    base_url: str,
+    layer: int,
+    token_id: int,
+    unit: bool = True,
+    model_alias: str | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Lens direction v_t = J_l^T (gamma * W_U[t]) in layer-l residual space."""
+    payload: dict[str, Any] = {"layer": int(layer), "token_id": int(token_id), "unit": bool(unit)}
+    if model_alias:
+        payload["model"] = str(model_alias).strip()
+    return _request_json_object(
+        "POST",
+        _lens_url(base_url, "/glass-skull/lens/direction", model_alias),
+        payload=payload,
+        timeout=timeout,
+        context="Jacobian lens direction request",
+    )
+
+
+def lens_readout(
+    base_url: str,
+    layer: int,
+    vectors: list[list[float]],
+    top_k: int = 5,
+    model_alias: str | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Read arbitrary residual-space vectors through the lens + model head."""
+    payload: dict[str, Any] = {"layer": int(layer), "vectors": vectors, "top_k": int(top_k)}
+    if model_alias:
+        payload["model"] = str(model_alias).strip()
+    return _request_json_object(
+        "POST",
+        _lens_url(base_url, "/glass-skull/lens/readout", model_alias),
+        payload=payload,
+        timeout=timeout,
+        context="Jacobian lens readout request",
+    )
+
+
+def lens_fit_begin(
+    base_url: str,
+    layers: list[int],
+    skip_first: int = 16,
+    max_positions: int = 128,
+    accum_dtype: str = "f32",
+    model_alias: str | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "op": "begin",
+        "layers": _coerce_layers(layers),
+        "skip_first": int(skip_first),
+        "max_positions": int(max_positions),
+        "accum_dtype": str(accum_dtype),
+    }
+    if model_alias:
+        payload["model"] = str(model_alias).strip()
+    return _request_json_object(
+        "POST",
+        _lens_url(base_url, "/glass-skull/lens/fit", model_alias),
+        payload=payload,
+        timeout=timeout,
+        context="Jacobian lens fit begin",
+    )
+
+
+def lens_fit_accumulate(
+    base_url: str,
+    session_id: str,
+    prompt: str,
+    model_alias: str | None = None,
+    timeout: float = 600.0,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"op": "accumulate", "session_id": str(session_id), "prompt": str(prompt)}
+    if model_alias:
+        payload["model"] = str(model_alias).strip()
+    return _request_json_object(
+        "POST",
+        _lens_url(base_url, "/glass-skull/lens/fit", model_alias),
+        payload=payload,
+        timeout=timeout,
+        context="Jacobian lens fit accumulate",
+    )
+
+
+def lens_fit_finalize(
+    base_url: str,
+    session_id: str,
+    model_alias: str | None = None,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"op": "finalize", "session_id": str(session_id)}
+    if model_alias:
+        payload["model"] = str(model_alias).strip()
+    return _request_json_object(
+        "POST",
+        _lens_url(base_url, "/glass-skull/lens/fit", model_alias),
+        payload=payload,
+        timeout=timeout,
+        context="Jacobian lens fit finalize",
+    )
+
+
+def lens_fit_abort(
+    base_url: str,
+    session_id: str | None = None,
+    model_alias: str | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"op": "abort"}
+    if session_id:
+        payload["session_id"] = str(session_id)
+    if model_alias:
+        payload["model"] = str(model_alias).strip()
+    return _request_json_object(
+        "POST",
+        _lens_url(base_url, "/glass-skull/lens/fit", model_alias),
+        payload=payload,
+        timeout=timeout,
+        context="Jacobian lens fit abort",
+    )
+
+
+def lens_fit_matrix(
+    base_url: str,
+    session_id: str,
+    layer: int,
+    kind: str,
+    model_alias: str | None = None,
+    timeout: float = 300.0,
+):
+    """Fetch one accumulated [d, d] f32 matrix (gram|cross) as a numpy array."""
+    import numpy as np
+
+    if kind not in ("gram", "cross"):
+        raise ValueError(f"Unknown fit matrix kind: {kind!r}")
+    url = _append_query(
+        _join_url(base_url, "/glass-skull/lens/fit/matrix"),
+        {"session_id": str(session_id), "layer": str(int(layer)), "kind": kind},
+    )
+    if model_alias:
+        url = _append_query(url, {"model": str(model_alias).strip()})
+    raw = _request_bytes("GET", url, timeout=timeout)
+    values = np.frombuffer(raw, dtype=np.float32)
+    d = int(len(values) ** 0.5)
+    if d * d != len(values):
+        raise RuntimeError(f"Fit matrix response is not square: {len(values)} floats")
+    return values.reshape(d, d).copy()
 
 
 def list_model_items(base_url: str, timeout: float = 5.0) -> list[dict[str, Any]]:

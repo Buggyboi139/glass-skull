@@ -247,6 +247,11 @@ def load_pinned_concepts() -> set[str]:
     return {str(item) for item in payload} if isinstance(payload, list) else set()
 
 
+def _write_pins(pins: set[str]) -> None:
+    GRAFT_PINS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    GRAFT_PINS_PATH.write_text(json.dumps(sorted(pins)), encoding="utf-8")
+
+
 def toggle_pinned_concept(concept_id: str) -> bool:
     pins = load_pinned_concepts()
     pinned = str(concept_id) not in pins
@@ -254,8 +259,7 @@ def toggle_pinned_concept(concept_id: str) -> bool:
         pins.add(str(concept_id))
     else:
         pins.discard(str(concept_id))
-    GRAFT_PINS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    GRAFT_PINS_PATH.write_text(json.dumps(sorted(pins)), encoding="utf-8")
+    _write_pins(pins)
     return pinned
 
 
@@ -267,15 +271,43 @@ def keep_pinned_concept(concept_id: str) -> bool:
     if concept_id in pins:
         return False
     pins.add(concept_id)
-    GRAFT_PINS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    GRAFT_PINS_PATH.write_text(json.dumps(sorted(pins)), encoding="utf-8")
+    _write_pins(pins)
     return True
 
 
+def saved_run_concept_ids() -> set[str]:
+    """Concept ids referenced by at least one saved steering run."""
+    return {str(item.get("concept_id") or "") for item in list_saved_runs()} - {""}
+
+
+def release_concept(concept_id: str) -> dict[str, Any]:
+    """Globally release a concept: unsave every pin that references it, then
+    drop its keep. Saved pins and kept concepts are one unit — releasing the
+    concept must not leave pins pointing at a soon-to-be-pruned concept."""
+    concept_id = str(concept_id or "").strip()
+    unsaved_run_ids: list[str] = []
+    if concept_id:
+        for item in list_saved_runs():
+            if str(item.get("concept_id") or "") != concept_id:
+                continue
+            run = load_run(str(item["id"]))
+            run["saved"] = False
+            run["updated_at"] = _now_iso()
+            save_run(run)
+            unsaved_run_ids.append(str(item["id"]))
+        pins = load_pinned_concepts()
+        if concept_id in pins:
+            pins.discard(concept_id)
+            _write_pins(pins)
+    return {"concept_id": concept_id, "unsaved_run_ids": unsaved_run_ids}
+
+
 def prune_concepts(keep_ids: set[str]) -> list[str]:
-    """Dump previous concepts except pinned ones and keep_ids (the newest)."""
+    """Dump previous concepts except keep_ids (the newest), kept ones, and
+    concepts still referenced by a saved run — a saved pin must never outlive
+    its concept, even if the pins file is out of sync."""
     CONCEPT_DIR.mkdir(parents=True, exist_ok=True)
-    keep = set(keep_ids) | load_pinned_concepts()
+    keep = set(keep_ids) | load_pinned_concepts() | saved_run_concept_ids()
     deleted = []
     for path in CONCEPT_DIR.glob("*.json"):
         if path.stem not in keep:
@@ -361,6 +393,19 @@ def list_saved_runs() -> list[dict[str, Any]]:
     return sorted(summaries, key=lambda item: (item.get("updated_at") or item.get("created_at") or "", item.get("id") or ""), reverse=True)
 
 
+def latest_saved_run_for_concept(concept_id: str) -> dict[str, Any] | None:
+    """Newest saved pin referencing the concept, so callers outside the graft
+    tab (e.g. chat) can reuse its tested mode/scope/strength instead of
+    guessing defaults."""
+    concept_id = str(concept_id or "").strip()
+    if not concept_id:
+        return None
+    for item in list_saved_runs():
+        if str(item.get("concept_id") or "") == concept_id:
+            return item
+    return None
+
+
 def save_run_pin(run_id: str, title: str = "", notes: str = "") -> dict[str, Any]:
     run = load_run(run_id)
     run["saved"] = True
@@ -377,7 +422,31 @@ def unsave_run(run_id: str) -> dict[str, Any]:
     run["saved"] = False
     run["updated_at"] = _now_iso()
     save_run(run)
+    # saved pins and kept concepts are one unit: unsaving the last pin for a
+    # concept releases the concept's keep with it
+    concept_id = str(run.get("concept_id") or "")
+    if concept_id and concept_id not in saved_run_concept_ids():
+        pins = load_pinned_concepts()
+        if concept_id in pins:
+            pins.discard(concept_id)
+            _write_pins(pins)
+            # transient marker for the UI; written after save_run on purpose
+            run["released_concept_id"] = concept_id
     return run
+
+
+def append_concept_benchmark(concept_id: str, note: dict[str, Any]) -> dict[str, Any]:
+    """Append an auto-graded benchmark note to a concept and persist it.
+    Notes accumulate on the concept file (`benchmark_results`) so grades
+    survive across sessions and travel with the concept."""
+    concept = load_concept(str(concept_id))
+    notes = concept.get("benchmark_results")
+    if not isinstance(notes, list):
+        notes = []
+    notes.append(dict(note))
+    concept["benchmark_results"] = notes
+    save_concept(concept)
+    return concept
 
 
 def save_concept(concept: dict[str, Any]) -> Path:
@@ -406,6 +475,7 @@ def list_concepts() -> list[dict[str, Any]]:
             "summary_stats": concept.get("summary_stats", {}),
             # concepts saved before scope-at-build default to the known-good mode
             "token_scope": concept.get("token_scope") or "all",
+            "benchmark_results": concept.get("benchmark_results") if isinstance(concept.get("benchmark_results"), list) else [],
             "pinned": concept_id in pins,
             "path": str(path),
         })

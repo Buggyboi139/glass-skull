@@ -7,10 +7,13 @@ patched llama.cpp server. It captures `/glass-skull/trace` data, visualizes
 activation paths, stores local run artifacts, and sends direct activation
 steering or activation patch payloads back to the same local server.
 
-The Command Deck has two workspace tabs behind a persisted segmented control:
-"Micro - Node Mapping" (the original Run/Map/Steer/Reports flow) and
-"Activation Graft" (contrast-pair concept steering). Keep them separate; the
-graft workflow must not leak controls into or alter the micro workflow.
+The Command Deck has four workspace tabs behind a persisted segmented
+control: "Micro - Node Mapping" (the original Run/Map/Steer/Reports flow),
+"Activation Graft" (contrast-pair concept steering), "Jacobian Lens"
+(layer-wise readout and intervention), and "Chat" (a minimal chat that can
+apply a saved graft concept to every reply). Keep them separate; the graft,
+lens, and chat workflows must not leak controls into or alter the micro
+workflow.
 
 The app intentionally avoids hosted model APIs. Chat, trace data, model
 metadata, steering, reports, annotations, logs, and run artifacts
@@ -182,12 +185,36 @@ Important environment variables:
 ## UI Guidance
 
 The Command Deck opens with a "Workspace" segmented control (key
-`command_deck_tab`, persisted) that switches between the two top-level tabs:
+`command_deck_tab`, persisted) that switches between the top-level tabs:
 
 - `Micro - Node Mapping`: the original flow with sections from
   `glass_skull/ui_local.py` (`Run`, `Map`, `Steer`, `Reports`) plus Settings.
 - `Activation Graft`: Build Concept -> Target Prompts -> Run Steering ->
   Results -> Map -> Tweaks, plus Settings.
+- `Jacobian Lens`: attach or fit a model-specific lens, chat through it,
+  inspect layer-by-token readouts, and build steer/suppress/ablate
+  interventions, plus Settings.
+- `Chat`: deliberately minimal — a graft dropdown (saved concepts or "No
+  graft"), a banner stating exactly what is applied, the message history,
+  Send, Clear, and a temporary strength slider (shown only while a graft is
+  loaded). No other controls. Applied settings come from the concept's
+  newest saved pin (`latest_saved_run_for_concept`) or graft defaults;
+  wrong-model concepts are blocked client-side via
+  `_graft_concept_model_error` before sending. The slider seeds from the
+  loaded graft's strength, applies to sends only, is session-only
+  (`graft_chat_strength`, intentionally NOT in `PERSISTED_UI_KEYS`), and
+  must never write back to pins, concepts, or graft tab defaults. Chat
+  replies use their own generation budget (`GRAFT_CHAT_MAX_NEW_TOKENS`,
+  short-story / ~3-paragraph sized) and history window
+  (`GRAFT_CHAT_HISTORY_MESSAGES`), not the micro tab's `max_new_tokens`.
+  The ➕ popover runs simple Q/A benchmarks (`glass_skull/benchmarks.py`)
+  found under `tests/` (question count selectable; optional baseline run
+  without the graft, saved on the graft with `mode: "baseline"`) and
+  appends the grade to the concept's
+  `benchmark_results` via `append_concept_benchmark`; benchmark chat rows
+  use role `benchmark`, which `chat_completion` never forwards to the
+  model. Keep the runner deliberately simple: files that don't parse as
+  question+answer items are skipped, no per-benchmark adapters.
 
 A keyed segmented control is used instead of `st.tabs` because `st.tabs`
 resets to the first tab on every rerun. Only the active tab renders, so any
@@ -220,11 +247,21 @@ Activation Graft guidance:
 - Graft applies concepts through the per-target-delta steering contract and
   bypasses the manual-UI 64-target cap by constructing its payload directly;
   that is intentional (thousands of dims per layer across the middle band).
+- Saved pins and kept concepts are one lifecycle unit: `save_run_pin` keeps
+  the concept, unsaving the last pin for a concept releases its keep
+  (`unsave_run`), and `release_concept` unsaves every linked pin before
+  dropping the keep. `prune_concepts` additionally protects any concept
+  referenced by a saved run, so a saved pin can never outlive its concept.
 - The graft layer band comes from `_graft_layer_count()` in `main.py`, which
   must read the TOP-LEVEL `layers` field of `/glass-skull/info` (the `model`
-  sub-object has no depth). Its 32-layer fallback once built a 60-layer
-  model's concept at layers 12-22 instead of 24-42 — early-layer steering
-  degrades output without shifting tone.
+  sub-object has no depth). Live server info outranks GGUF-derived
+  `model_meta`, and the build click fetches `/glass-skull/info` fresh via
+  `_fetch_graft_glass_info()` — session-held `llama_status.glass_info` is
+  None on a fresh session and stale after restarts, which once silently
+  built 40-layer-model concepts at layers 12-22 (a 32-layer fallback band)
+  instead of 16-28; early-layer steering degrades output without shifting
+  tone. An unknown depth must BLOCK the build (`_graft_layer_count`
+  returns 0; never reintroduce a fixed fallback).
 
 Map interactions to preserve:
 
@@ -299,3 +336,11 @@ pinned runs are never deleted.
 Do not remove or rewrite local runtime artifacts as part of normal code changes.
 When tests need writeable data, prefer temp directories through
 `GLASS_SKULL_DATA_DIR`.
+
+## Jacobian Lens
+
+- The `jlens` command-deck workspace is isolated from Micro, Graft, and Chat state. Model/backend changes must clear its messages, trace, selection, interventions, and attached-lens UI state.
+- Lens files live under `data/jlens/lenses/<model-basename>-d<embedding-width>/` and use the jlens GGUF v1 schema. The tracked corpus default is `data/jlens/corpus/sample_corpus.txt`.
+- A live server capability check gates attach, fit, direction, and project-out actions. Never send `project_out` to a server that does not advertise `direct_activation_steering.project_out.supported`.
+- The patched server owns lens readout, fit-statistic accumulation, and projection math. Python owns the ridge solve, GGUF write/store, heatmap shaping, and UI orchestration.
+- `patches/llama.cpp-glass/0002-glass-skull-jacobian-lens.patch` applies after the existing `0001` patch at the pinned llama.cpp commit.

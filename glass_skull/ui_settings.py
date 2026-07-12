@@ -53,6 +53,18 @@ PERSISTED_UI_KEYS = [
     "graft_mode",
     "graft_scope",
     "graft_strength_mult",
+    # chat tab
+    "graft_chat_concept",
+    # Jacobian Lens tab
+    "jlens_top_k",
+    "jlens_layer_stride",
+    "jlens_position_window",
+    "jlens_fit_prompts",
+    "jlens_fit_stride",
+    "jlens_fit_ridge",
+    "jlens_fit_corpus_path",
+    "jlens_intervention_strength",
+    "jlens_auto_trace",
 ]
 
 

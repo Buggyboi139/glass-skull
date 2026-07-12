@@ -558,3 +558,9 @@ Patch-level llama.cpp tests are embedded in the patch under `tools/server/tests/
 - When touching model identity, preserve invalidation behavior so stale artifacts from another model are not rendered as current.
 - Runtime `data/` outputs are local artifacts; tracked samples and source-controlled defaults are the exceptions.
 - Be careful with user worktree changes. This repo is often dirty while being actively developed; do not revert unrelated edits.
+
+## Jacobian Lens integration
+
+The command deck includes a `jlens` workspace for fitting/attaching jlens-compatible GGUF lenses, chatting through the local model, reading replies as a layer-by-token heatmap, and applying steer/suppress/project-out interventions. Runtime lenses are model-fingerprinted under `data/jlens/lenses/`; `data/jlens/corpus/sample_corpus.txt` is the tracked fit example.
+
+The managed llama.cpp extension is patch `0002-glass-skull-jacobian-lens.patch`, applied after `0001`. It adds final-residual capture, lens load/readout/direction endpoints, in-process fit accumulation with binary matrix downloads, and token-scoped orthonormal project-out steering. Capability-gate all lens actions through `/glass-skull/info`; older servers must fail closed for ablation rather than silently degrading it.

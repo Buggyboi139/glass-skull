@@ -652,6 +652,7 @@ def test_main_map_section_has_dedicated_comparer_tab_controls() -> None:
     assert "st.session_state.map_compare_prompt_a = compare_a_default" not in main_source
     assert "st.session_state.map_compare_prompt_b = compare_b_default" not in main_source
     assert 'key="map_compare_activation_threshold"' in main_source
+    assert 'float(st.session_state.get("map_compare_activation_threshold", 0.20))' not in main_source
     assert "0.01," in main_source
     assert '"compare_activation_threshold": compare_activation_threshold' in main_source
     assert '"visualization_mode": "compare_prompts"' in main_source

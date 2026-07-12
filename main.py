@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from glass_skull import ui_theme as ui
@@ -32,17 +33,22 @@ from glass_skull.direct_activation_steering import (
 from glass_skull.activation_graft import (
     MODE_LABELS,
     SCOPE_LABELS,
+    append_concept_benchmark,
     build_concept,
+    latest_saved_run_for_concept,
     list_saved_runs,
     list_concepts,
     load_concept,
     load_run,
+    keep_pinned_concept,
     parse_prompt_pairs,
+    release_concept,
     run_steering,
     save_run_pin,
-    toggle_pinned_concept,
+    steering_payload_from_concept,
     unsave_run,
 )
+from glass_skull.benchmarks import BENCHMARK_MAX_QUESTIONS, list_benchmarks, load_benchmark, run_benchmark
 from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_pinned_runs, load_run_artifact, prune_experiments, prune_experiments_keep_latest, save_activation_patch_recipe, toggle_pinned_run, write_json, write_run_artifact
 from glass_skull.fuzzing import run_fuzz_experiment
 from glass_skull.llama_client import (
@@ -51,11 +57,31 @@ from glass_skull.llama_client import (
     chat_completion,
     check_server,
     direct_activation_steering_supported,
+    apply_chat_template_messages,
+    attach_lens,
+    detach_lens,
     get_glass_info,
+    get_lens_status,
+    jacobian_lens_fit_supported,
+    jacobian_lens_supported,
+    lens_direction,
     list_model_items,
     tokenize_content,
     trace_glass_prompt,
     trace_vectors_supported,
+    steering_project_out_supported,
+)
+from glass_skull.jacobian_lens import (
+    CORPUS_DIR,
+    default_fit_layers,
+    ensure_jlens_dirs,
+    fit_lens,
+    heatmap_frame,
+    lens_dir_for,
+    list_lenses,
+    load_corpus_file,
+    merge_interventions,
+    model_lens_fingerprint,
 )
 from glass_skull.llama_paths import DEFAULT_LLAMA_SERVER
 from glass_skull.logger import log_run
@@ -168,6 +194,7 @@ def init_state() -> None:
         "llama_model_alias": "",
         "llama_model_path": default_gguf_model_path_text(),
         "activeModelFingerprint": "",
+        "activeLiveModelFingerprint": "",
         "modelArtifactsInvalidated": False,
         "llama_server_bin": str(DEFAULT_LLAMA_SERVER),
         "max_new_tokens": 80,
@@ -242,6 +269,25 @@ def init_state() -> None:
         "graft_saved_pin_title": "",
         "graft_saved_pin_notes": "",
         "graft_saved_pin_editor_id": "",
+        "graft_chat_messages": [],
+        "graft_chat_status": "",
+        "graft_chat_concept": "none",
+        "graft_chat_strength_seeded_for": "",
+        "jlens_chat_messages": [],
+        "jlens_interventions": [],
+        "jlens_active_lens": "",
+        "jlens_last_trace": None,
+        "jlens_selected_cell": None,
+        "jlens_status": "",
+        "jlens_top_k": 5,
+        "jlens_layer_stride": 2,
+        "jlens_position_window": 48,
+        "jlens_fit_prompts": 100,
+        "jlens_fit_stride": 3,
+        "jlens_fit_ridge": 1e-4,
+        "jlens_fit_corpus_path": str(CORPUS_DIR / "sample_corpus.txt"),
+        "jlens_intervention_strength": 1.0,
+        "jlens_auto_trace": True,
         "map_compare_prompt_a": "",
         "map_compare_prompt_b": "",
         "map_compare_prompt_a_widget": "",
@@ -430,6 +476,7 @@ def server_status_label(label: str, status) -> str:
 
 def check_configured_server() -> None:
     st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=st.session_state.llama_model_alias)
+    invalidate_live_model_dependent_state(st.session_state, st.session_state.llama_status.glass_info)
     model_items = cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
     ensure_router_model_alias_from_items(model_items)
     st.session_state.router_models_auto_refreshed = True
@@ -960,6 +1007,12 @@ def clear_model_dependent_state(state) -> None:
         "map_compare_prompt_b": "",
         "map_compare_prompt_a_widget": "",
         "map_compare_prompt_b_widget": "",
+        "jlens_chat_messages": [],
+        "jlens_interventions": [],
+        "jlens_active_lens": "",
+        "jlens_last_trace": None,
+        "jlens_selected_cell": None,
+        "jlens_status": "",
     }
     for key, value in clear_values.items():
         state[key] = value() if callable(value) else value
@@ -980,6 +1033,31 @@ def invalidate_model_dependent_state(state, model_path: str | None, model_alias:
         return False
     state["activeModelFingerprint"] = fingerprint
     clear_model_dependent_state(state)
+    return True
+
+
+def invalidate_live_model_dependent_state(state, glass_info: dict[str, Any] | None) -> bool:
+    info = glass_info if isinstance(glass_info, dict) else {}
+    model = info.get("model") if isinstance(info.get("model"), dict) else {}
+    live_path = str(model.get("path") or "").strip()
+    live_id = str(model.get("id") or "").strip()
+    if not live_path and not live_id:
+        return False
+    fingerprint = "|".join([
+        live_path,
+        live_id,
+        str(info.get("embedding_width") or ""),
+        str(info.get("layers") or ""),
+    ])
+    if not state.get("activeLiveModelFingerprint"):
+        state["activeLiveModelFingerprint"] = fingerprint
+        return False
+    if state.get("activeLiveModelFingerprint") == fingerprint:
+        return False
+    current_status = state.get("llama_status")
+    state["activeLiveModelFingerprint"] = fingerprint
+    clear_model_dependent_state(state)
+    state["llama_status"] = current_status
     return True
 
 
@@ -2271,10 +2349,9 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
             with compare_cols[3]:
                 compare_activation_threshold = st.slider(
                     "Neuron threshold",
-                    0.0,
-                    1.0,
-                    float(st.session_state.get("map_compare_activation_threshold", 0.20)),
-                    0.01,
+                    min_value=0.0,
+                    max_value=1.0,
+                    step=0.01,
                     key="map_compare_activation_threshold",
                     help="Normalized activation threshold for red and purple unique-neuron markers. Common neurons are hidden unless they are on the main path or meet this threshold.",
                 )
@@ -2463,6 +2540,7 @@ def apply_router_model_selection(selected_model_alias: str) -> None:
     st.session_state.llama_model_alias = selected_model_alias
     st.session_state.llama_model_path = next_model_path
     st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=selected_model_alias, timeout=10.0)
+    invalidate_live_model_dependent_state(st.session_state, st.session_state.llama_status.glass_info)
     cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
     st.session_state.router_model_selector_sync_alias = selected_model_alias
 
@@ -2492,12 +2570,17 @@ def render_command_deck_model_selector() -> None:
             st.caption(f"Cached router models: {len(model_items)}")
 
 
-def _graft_layer_count(model_meta: dict | None, local_glass_info: dict | None) -> int:
+def _graft_layer_count(model_meta: dict | None, glass_info: dict | None) -> int:
     # /glass-skull/info reports the depth at the TOP level ("layers"), not on
-    # the "model" sub-object; missing it here once sent a 60-layer model's
-    # concept to layers 12-22 (the 32-layer fallback band) instead of 24-42.
-    info = local_glass_info or {}
-    for source in (model_meta or {}, info, (info.get("model") or {})):
+    # the "model" sub-object. The server outranks GGUF-derived model_meta:
+    # meta describes whatever llama_model_path pointed at, which can be a
+    # previously selected model. Returns 0 when no source knows the depth —
+    # callers must refuse to build rather than guess; the old silent
+    # 32-layer fallback built a 40-layer model's concepts at layers 12-22
+    # instead of 16-28, and early-layer steering changes output without
+    # expressing the concept.
+    info = glass_info or {}
+    for source in (info, (info.get("model") or {}), model_meta or {}):
         for key in ("layerCount", "layer_count", "n_layer", "layers"):
             value = source.get(key)
             if isinstance(value, bool) or isinstance(value, list):
@@ -2508,7 +2591,23 @@ def _graft_layer_count(model_meta: dict | None, local_glass_info: dict | None) -
                 value = 0
             if value > 0:
                 return value
-    return 32
+    return 0
+
+
+def _fetch_graft_glass_info() -> dict:
+    """Live /glass-skull/info for the active alias. Session-held server
+    status is None on a fresh session and stale after restarts, so the graft
+    tab asks the server at the moment the depth or width actually matters.
+    Generous timeout: the router may need to load the model first."""
+    try:
+        info = get_glass_info(
+            st.session_state.llama_url,
+            model_alias=st.session_state.llama_model_alias or None,
+            timeout=300.0,
+        )
+        return info if isinstance(info, dict) else {}
+    except Exception:
+        return {}
 
 
 def _graft_concept_model_error(concept: dict, active_hidden_size: int) -> str:
@@ -2693,6 +2792,10 @@ def _render_graft_saved_pins_section(run: dict[str, Any] | None) -> None:
             else:
                 if isinstance(run, dict) and run.get("id") == updated.get("id"):
                     st.session_state.graft_last_run = updated
+                st.session_state.graft_status = (
+                    "Unsaved pin and released its concept (no other pins reference it)."
+                    if updated.get("released_concept_id") else "Unsaved pin."
+                )
                 _reset_graft_pin_editors()
                 st.rerun()
 
@@ -2710,6 +2813,10 @@ def _run_graft_steering(concept_id: str, mode: str, scope: str, strength_mult: f
     except Exception as exc:
         st.session_state.graft_status = f"Could not load concept: {exc}"
         return
+    if active_hidden_size <= 0:
+        # fresh sessions have no cached width, which would silently skip the
+        # mismatch guard; ask the server before steering with a concept
+        active_hidden_size = int(_fetch_graft_glass_info().get("embedding_width") or 0)
     mismatch = _graft_concept_model_error(concept, active_hidden_size)
     if mismatch:
         st.session_state.graft_status = mismatch
@@ -2785,7 +2892,9 @@ def render_graft_help() -> None:
             "output quality stabilizes; Invert / scope / Reset rerun instantly. If output quality drops, use "
             "Autotune; if the effect is too subtle, raise the strength slider and run again.\n\n"
             "Building a new concept dumps previous unkept ones (**Keep concept** protects a concept). Unsaved steering "
-            "runs are pruned by later runs; **Saved pins** preserve specific results with local titles and notes."
+            "runs are pruned by later runs; **Saved pins** preserve specific results with local titles and notes. "
+            "Pins and kept concepts are one unit: saving a pin keeps its concept, unsaving the last pin for a concept "
+            "releases the concept, and releasing a concept unsaves every pin that references it."
         )
 
 
@@ -2824,26 +2933,37 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         except ValueError as exc:
             st.error(str(exc))
         else:
-            with st.status("Building concept...", expanded=True) as status:
-                try:
-                    concept = build_concept(
-                        st.session_state.llama_url,
-                        st.session_state.graft_concept_label or "concept",
-                        pairs,
-                        _graft_layer_count(model_meta, local_glass_info),
-                        model_alias=st.session_state.llama_model_alias or None,
-                        model_label=active_model_label(),
-                        token_scope=str(st.session_state.get("graft_scope") or "generated"),
-                        progress=status.write,
-                    )
-                except Exception as exc:
-                    status.update(label="Concept build failed", state="error")
-                    st.error(f"Concept build failed: {exc}")
-                    concept = None
-                else:
-                    status.update(label="Concept ready", state="complete")
-            if concept:
-                st.session_state.graft_last_concept_id = concept["id"]
+            # depth comes from the server at click time; session-held status
+            # goes stale across restarts and once built concepts on the wrong
+            # layer band (see _graft_layer_count)
+            layer_count = _graft_layer_count(model_meta, _fetch_graft_glass_info() or local_glass_info)
+            if layer_count <= 0:
+                st.error(
+                    "Could not read the model's layer count from the server, so the build was stopped: "
+                    "a guessed depth grafts the concept onto the wrong layers and it never expresses. "
+                    "Check the server connection (Settings > Refresh models) and build again."
+                )
+            else:
+                with st.status("Building concept...", expanded=True) as status:
+                    try:
+                        concept = build_concept(
+                            st.session_state.llama_url,
+                            st.session_state.graft_concept_label or "concept",
+                            pairs,
+                            layer_count,
+                            model_alias=st.session_state.llama_model_alias or None,
+                            model_label=active_model_label(),
+                            token_scope=str(st.session_state.get("graft_scope") or "generated"),
+                            progress=status.write,
+                        )
+                    except Exception as exc:
+                        status.update(label="Concept build failed", state="error")
+                        st.error(f"Concept build failed: {exc}")
+                        concept = None
+                    else:
+                        status.update(label="Concept ready", state="complete")
+                if concept:
+                    st.session_state.graft_last_concept_id = concept["id"]
 
     concepts = list_concepts()
     if st.session_state.get("graft_last_concept_id"):
@@ -2897,8 +3017,17 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
         current_selection = st.session_state.get("graft_selected_concept") or concept_ids[0]
         is_pinned = pinned_lookup.get(current_selection, False)
         if st.button("Release concept" if is_pinned else "Keep concept", width="stretch", key="graft_pin_concept",
-                     help="Kept concepts survive new builds. Unkept concepts are dumped each time you build a new one."):
-            toggle_pinned_concept(current_selection)
+                     help="Kept concepts survive new builds; unkept ones are dumped each time you build a new one. "
+                          "Keeps and saved pins are one unit: saving a pin keeps its concept, and releasing a concept also unsaves every pin that references it."):
+            if is_pinned:
+                released = release_concept(current_selection)
+                count = len(released["unsaved_run_ids"])
+                st.session_state.graft_status = (
+                    f"Released concept and unsaved {count} linked pin(s)." if count else "Released concept."
+                )
+            else:
+                keep_pinned_concept(current_selection)
+                st.session_state.graft_status = ""
             st.rerun()
     with run_cols[1]:
         selected_concept = st.selectbox("Concept", concept_ids, format_func=lambda value: concept_labels.get(value, value), key="graft_selected_concept", label_visibility="collapsed")
@@ -3010,6 +3139,684 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     _render_graft_saved_pins_section(run)
 
 
+def _graft_chat_settings(concept: dict[str, Any]) -> dict[str, Any]:
+    """Mode/scope/strength to apply a concept in chat: the newest saved pin
+    for the concept carries live-tested values (autotuned strength, chosen
+    scope); without one, fall back to the graft tab's own defaults."""
+    concept_id = str(concept.get("id") or "")
+    pin = latest_saved_run_for_concept(concept_id)
+    if pin and str(pin.get("steering_mode") or "") in MODE_LABELS:
+        return {
+            "mode": str(pin["steering_mode"]),
+            "scope": str(pin.get("token_scope") or concept.get("token_scope") or "all"),
+            "strength": float(pin.get("strength_multiplier") or 1.0),
+            "source": f"saved pin “{pin.get('title') or pin.get('concept_label') or pin.get('id')}”",
+        }
+    return {
+        "mode": "difference",
+        "scope": str(concept.get("token_scope") or "all"),
+        "strength": 1.0,
+        "source": "graft defaults",
+    }
+
+
+# Chat replies get their own generation budget instead of the micro tab's
+# max_new_tokens (default 80 truncates mid-sentence): short-story sized,
+# roughly 3 paragraphs. History window is sized to match the longer replies.
+GRAFT_CHAT_MAX_NEW_TOKENS = 512
+GRAFT_CHAT_HISTORY_MESSAGES = 24
+
+
+def _graft_chat_steering_plan(concept_id: str, strength_override: float | None) -> dict[str, Any]:
+    """Resolve the payload chat applies for a concept: pin/default settings
+    with the temporary slider override, guarded against wrong-model concepts.
+    Returns {payload, label, settings, error}; error is set on failure."""
+    try:
+        concept = load_concept(concept_id)
+    except Exception as exc:
+        return {"error": f"Could not load graft: {exc}"}
+    # fresh sessions have no cached width; ask the server so a
+    # wrong-model concept is blocked instead of 400ing mid-chat
+    active_hidden_size = int(_fetch_graft_glass_info().get("embedding_width") or 0)
+    mismatch = _graft_concept_model_error(concept, active_hidden_size)
+    if mismatch:
+        return {"error": mismatch}
+    settings = _graft_chat_settings(concept)
+    # the chat slider overrides strength per request; the pin and graft
+    # defaults are never written back
+    if strength_override is not None:
+        settings = {**settings, "strength": float(strength_override)}
+    try:
+        payload = steering_payload_from_concept(
+            concept,
+            settings["mode"],
+            token_scope=settings["scope"],
+            strength_multiplier=settings["strength"],
+        )["payload"]
+    except Exception as exc:
+        return {"error": f"Could not build graft payload: {exc}"}
+    return {
+        "payload": payload,
+        "label": str(concept.get("name") or concept_id),
+        "settings": settings,
+        "error": "",
+    }
+
+
+def _send_graft_chat_message(prompt: str, concept_id: str, strength_override: float | None = None) -> None:
+    prompt = prompt.strip()
+    if not prompt:
+        st.session_state.graft_chat_status = "Type a message first."
+        return
+    steering_payload = None
+    graft_label = ""
+    if concept_id and concept_id != "none":
+        plan = _graft_chat_steering_plan(concept_id, strength_override)
+        if plan["error"]:
+            st.session_state.graft_chat_status = plan["error"]
+            return
+        steering_payload = plan["payload"]
+        graft_label = plan["label"]
+    st.session_state.graft_chat_messages.append(
+        {"role": "user", "content": prompt, "ts": datetime.now().strftime("%H:%M:%S")}
+    )
+    try:
+        with st.spinner("Generating..."):
+            output = chat_completion(
+                st.session_state.llama_url,
+                prompt,
+                max_new_tokens=GRAFT_CHAT_MAX_NEW_TOKENS,
+                temperature=float(st.session_state.get("temperature", 0.8) or 0.8),
+                messages=st.session_state.graft_chat_messages[-GRAFT_CHAT_HISTORY_MESSAGES:],
+                model_alias=st.session_state.llama_model_alias or None,
+                direct_activation_steering=steering_payload,
+                direct_activation_steering_supported=steering_payload is not None,
+            )
+    except Exception as exc:
+        st.session_state.graft_chat_status = f"Generation failed: {exc}"
+        return
+    st.session_state.graft_chat_messages.append({
+        "role": "assistant",
+        "content": output or "(empty)",
+        "ts": datetime.now().strftime("%H:%M:%S"),
+        "graft": graft_label,
+    })
+    st.session_state.graft_chat_status = ""
+
+
+def _run_graft_chat_benchmark(
+    entry: dict[str, Any],
+    concept_id: str,
+    strength_override: float | None,
+    max_questions: int = BENCHMARK_MAX_QUESTIONS,
+    baseline: bool = False,
+) -> None:
+    steering_payload = None
+    graft_label = ""
+    applied = None
+    has_concept = bool(concept_id and concept_id != "none")
+    if has_concept and not baseline:
+        plan = _graft_chat_steering_plan(concept_id, strength_override)
+        if plan["error"]:
+            st.session_state.graft_chat_status = plan["error"]
+            return
+        steering_payload = plan["payload"]
+        graft_label = plan["label"]
+        applied = plan["settings"]
+    try:
+        items = load_benchmark(entry["path"])
+    except Exception as exc:
+        st.session_state.graft_chat_status = f"Could not load benchmark: {exc}"
+        return
+    if not items:
+        st.session_state.graft_chat_status = "Benchmark file has no readable question/answer items."
+        return
+    title = entry.get("title") or entry["name"]
+    with st.status(f"Benchmark: {title}", expanded=True) as status:
+        try:
+            result = run_benchmark(
+                st.session_state.llama_url,
+                items,
+                model_alias=st.session_state.llama_model_alias or None,
+                steering_payload=steering_payload,
+                max_questions=max(1, int(max_questions)),
+                progress=status.write,
+            )
+        except Exception as exc:
+            st.session_state.graft_chat_status = f"Benchmark failed: {exc}"
+            status.update(label="Benchmark failed", state="error")
+            return
+        status.update(label="Benchmark complete", state="complete")
+    grade_line = f"{result['correct']}/{result['asked']} correct ({result['score']:.0%})"
+    scope_note = f"{result['asked']} of {result['total']} questions" if result["asked"] < result["total"] else f"all {result['total']} questions"
+    saved_note = " No graft loaded, so the grade was not saved to a concept."
+    if has_concept:
+        # baseline runs are saved on the selected graft too, marked as
+        # baseline, so steered and unsteered grades sit side by side
+        note = {
+            "benchmark": title,
+            "score": result["score"],
+            "correct": result["correct"],
+            "asked": result["asked"],
+            "total": result["total"],
+            "mode": applied["mode"] if applied else "baseline",
+            "scope": applied["scope"] if applied else "",
+            "strength": applied["strength"] if applied else 0.0,
+            "model": active_model_label(),
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        try:
+            append_concept_benchmark(concept_id, note)
+            saved_note = " Baseline grade saved as a note on the graft." if baseline else " Grade saved as a note on the graft."
+        except Exception as exc:
+            saved_note = f" Could not save the grade to the graft: {exc}"
+    if applied:
+        graft_note = f"graft: {graft_label}, strength x{applied['strength']:.2f}"
+    elif has_concept:
+        graft_note = "baseline — graft ignored"
+    else:
+        graft_note = "graft: none"
+    st.session_state.graft_chat_messages.append({
+        "role": "benchmark",
+        "content": f"📊 **{title}** — {grade_line} ({scope_note}, {graft_note}).{saved_note}",
+        "ts": datetime.now().strftime("%H:%M:%S"),
+    })
+    st.session_state.graft_chat_status = ""
+
+
+def _render_graft_chat_benchmark_picker(concept_id: str, strength_override: float | None) -> None:
+    st.markdown("**Run a benchmark**")
+    try:
+        available = list_benchmarks()
+    except Exception as exc:
+        st.caption(f"Could not scan for benchmarks: {exc}")
+        return
+    if not available:
+        st.caption("No benchmark files found. Drop .json / .jsonl / .csv files with question + answer fields anywhere under tests/.")
+        return
+    names = [entry.get("title") or entry["name"] for entry in available]
+    ensure_widget_choice("graft_chat_benchmark", names, names[0])
+    chosen = st.selectbox("Benchmark", names, key="graft_chat_benchmark")
+    entry = next(item for item in available if (item.get("title") or item["name"]) == chosen)
+    questions = st.number_input(
+        "Questions to run",
+        min_value=1,
+        step=1,
+        value=min(entry["items"], BENCHMARK_MAX_QUESTIONS),
+        key="graft_chat_benchmark_count",
+        help="One request per question at temperature 0; large counts take proportionally long.",
+    )
+    has_concept = bool(concept_id and concept_id != "none")
+    baseline = False
+    if has_concept:
+        baseline = st.checkbox(
+            "Run baseline (without the graft)",
+            key="graft_chat_benchmark_baseline",
+            help="Runs the plain model instead of applying the loaded graft. The grade is still saved on the graft, marked as baseline, for comparison.",
+        )
+    run_count = min(int(questions), entry["items"])
+    if not has_concept:
+        graft_note = "no graft loaded — the grade will only appear here"
+    elif baseline:
+        graft_note = "baseline (graft ignored); the grade is saved on the graft as a baseline note"
+    else:
+        graft_note = "with the current graft; the grade is saved as a note on it"
+    st.caption(f"Runs {run_count} of {entry['items']} question(s) at temperature 0, {graft_note}.")
+    if st.button("Run benchmark", key="graft_chat_run_benchmark", type="primary", width="stretch"):
+        _run_graft_chat_benchmark(entry, concept_id, strength_override, max_questions=run_count, baseline=baseline)
+        st.rerun()
+
+
+def render_graft_chat_section(model_meta: dict | None, local_glass_info: dict | None) -> None:
+    ui.title_anchor("graft_chat", "Chat")
+    ui.section_header("Chat", "Talk to the local model with a saved activation graft applied to every reply, or plain with none.")
+
+    concepts = list_concepts()
+    options = ["none"] + [item["id"] for item in concepts]
+    labels = {"none": "No graft (plain chat)"}
+    labels.update({
+        item["id"]: f"{item['name']} ({item.get('model') or 'unknown model'}, {item['created_at'][:10]})"
+        for item in concepts
+    })
+    ensure_widget_choice("graft_chat_concept", options, "none")
+    selected = st.selectbox(
+        "Activation graft",
+        options,
+        format_func=lambda value: labels.get(value, value),
+        key="graft_chat_concept",
+        help="Saved graft concepts from the Activation Graft tab. The selected concept is applied as steering to every reply; its strength/mode/scope come from its newest saved pin, or the graft defaults if it has none.",
+    )
+
+    summary = next((item for item in concepts if item["id"] == selected), None)
+    strength_override = None
+    if summary:
+        settings = _graft_chat_settings(summary)
+        # seed the temporary slider from the graft's own strength whenever the
+        # selection changes or the widget was cleaned up (tab switch); the
+        # slider value itself is session-only and never written anywhere
+        if (
+            st.session_state.get("graft_chat_strength_seeded_for") != selected
+            or "graft_chat_strength" not in st.session_state
+        ):
+            st.session_state.graft_chat_strength_seeded_for = selected
+            st.session_state.graft_chat_strength = float(settings["strength"])
+        strength_override = float(st.session_state.graft_chat_strength)
+        if abs(strength_override - settings["strength"]) > 1e-9:
+            strength_note = (
+                f"strength x{strength_override:.2f} — temporary, {settings['source']} stays x{settings['strength']:.2f}"
+            )
+        else:
+            strength_note = f"strength x{strength_override:.2f}, from {settings['source']}"
+        active_hidden_size = int(
+            (model_meta or {}).get("hiddenSize")
+            or (local_glass_info or {}).get("embedding_width")
+            or 0
+        )
+        mismatch = _graft_concept_model_error(summary, active_hidden_size)
+        if mismatch:
+            st.error(f"🧬 Graft loaded but NOT applicable: {mismatch}")
+        else:
+            st.success(
+                f"🧬 **Graft loaded: {summary['name']}** — every reply is steered "
+                f"({MODE_LABELS.get(settings['mode'], settings['mode'])}, "
+                f"{SCOPE_LABELS.get(settings['scope'], settings['scope'])}, "
+                f"{strength_note})."
+            )
+        grades = summary.get("benchmark_results") or []
+        if grades:
+            st.caption("Benchmark notes: " + " · ".join(
+                f"{note.get('benchmark')} {float(note.get('score') or 0.0):.0%} ("
+                + ("baseline" if note.get("mode") == "baseline" else f"x{float(note.get('strength') or 0.0):.2f}")
+                + f", {str(note.get('created_at') or '')[:10]})"
+                for note in grades[-3:][::-1]
+            ))
+    else:
+        st.info("No graft loaded — replies come from the unmodified model.")
+
+    if st.session_state.get("graft_chat_status"):
+        st.warning(st.session_state.graft_chat_status)
+
+    chat_box = st.container(height=420, border=True)
+    with chat_box:
+        if not st.session_state.graft_chat_messages:
+            ui.empty_state("No messages yet", "Pick a graft (or none) and send a message.")
+        for msg in st.session_state.graft_chat_messages:
+            # benchmark rows are display-only: chat_completion only forwards
+            # user/assistant roles, so they never enter the model context
+            role = "assistant" if msg["role"] == "benchmark" else msg["role"]
+            avatar = "📊" if msg["role"] == "benchmark" else None
+            with st.chat_message(role, avatar=avatar):
+                st.write(msg["content"])
+                if msg["role"] == "assistant":
+                    st.caption(f"{msg.get('ts', '')} · graft: {msg.get('graft') or 'none'}".strip(" ·"))
+                elif msg.get("ts"):
+                    st.caption(msg["ts"])
+
+    input_cols = st.columns([0.6, 5.4], vertical_alignment="center")
+    with input_cols[0]:
+        with st.popover("➕", help="Run a benchmark from tests/ against the current graft", width="stretch"):
+            _render_graft_chat_benchmark_picker(selected, strength_override)
+    with input_cols[1]:
+        with st.form("graft_chat_form", clear_on_submit=True):
+            form_cols = st.columns([5, 1])
+            with form_cols[0]:
+                chat_prompt = st.text_input("Message", key="graft_chat_prompt_text", label_visibility="collapsed", placeholder="Send a message...")
+            with form_cols[1]:
+                send_clicked = st.form_submit_button("Send", type="primary", width="stretch")
+    if summary:
+        strength_override = st.slider(
+            "Temporary strength (this chat only)",
+            min_value=0.1,
+            max_value=3.0,
+            step=0.05,
+            key="graft_chat_strength",
+            help="Overrides the applied strength for messages sent from here. It never changes the concept, its saved pins, or the graft tab defaults, and resets to the graft's own strength when you pick a different graft or leave the tab.",
+        )
+    if st.button("Clear", key="graft_chat_clear", help="Clears the conversation. The loaded graft stays selected."):
+        st.session_state.graft_chat_messages = []
+        st.session_state.graft_chat_status = ""
+        st.rerun()
+    if send_clicked:
+        _send_graft_chat_message(chat_prompt, selected, strength_override)
+        st.rerun()
+
+
+def _jlens_live_info() -> dict[str, Any]:
+    return get_glass_info(
+        st.session_state.llama_url,
+        model_alias=st.session_state.llama_model_alias or None,
+    )
+
+
+def _jlens_send_message(prompt: str) -> None:
+    prompt = prompt.strip()
+    if not prompt:
+        st.session_state.jlens_status = "Type a message first."
+        return
+    try:
+        info = _jlens_live_info()
+        steering = merge_interventions(st.session_state.jlens_interventions, info)
+        st.session_state.jlens_chat_messages.append({"role": "user", "content": prompt})
+        with st.spinner("Generating..."):
+            output = chat_completion(
+                st.session_state.llama_url,
+                prompt,
+                max_new_tokens=GRAFT_CHAT_MAX_NEW_TOKENS,
+                temperature=float(st.session_state.get("temperature", 0.8) or 0.8),
+                messages=st.session_state.jlens_chat_messages[-GRAFT_CHAT_HISTORY_MESSAGES:],
+                model_alias=st.session_state.llama_model_alias or None,
+                direct_activation_steering=steering,
+                direct_activation_steering_supported=steering is not None,
+            )
+        st.session_state.jlens_chat_messages.append({
+            "role": "assistant",
+            "content": output or "(empty)",
+            "interventions": len(st.session_state.jlens_interventions),
+        })
+        save_chat(st.session_state.jlens_chat_messages, label="Jacobian Lens chat")
+
+        if st.session_state.jlens_auto_trace and jacobian_lens_supported(info):
+            lens_status = get_lens_status(
+                st.session_state.llama_url,
+                model_alias=st.session_state.llama_model_alias or None,
+            )
+        else:
+            lens_status = {}
+        if lens_status.get("attached"):
+            rendered = apply_chat_template_messages(
+                st.session_state.llama_url,
+                st.session_state.jlens_chat_messages[-GRAFT_CHAT_HISTORY_MESSAGES:],
+                model_alias=st.session_state.llama_model_alias or None,
+            )
+            if not rendered:
+                rendered = "\n".join(str(item.get("content") or "") for item in st.session_state.jlens_chat_messages)
+            available_layers = [int(layer) for layer in lens_status.get("layers") or []]
+            target_layer = int(lens_status.get("target_layer", -1))
+            stride = max(1, int(st.session_state.jlens_layer_stride))
+            layers = available_layers[::stride]
+            if target_layer >= 0 and target_layer not in layers:
+                layers.append(target_layer)
+            st.session_state.jlens_last_trace = trace_glass_prompt(
+                st.session_state.llama_url,
+                rendered,
+                model_alias=st.session_state.llama_model_alias or None,
+                layers=sorted(set(layers)),
+                streams=["resid_pre"],
+                with_pieces=True,
+                include_vectors=False,
+                lens={
+                    "top_k": int(st.session_state.jlens_top_k),
+                    "return": ["top_tokens"],
+                    "position_start": -int(st.session_state.jlens_position_window),
+                    "position_end": -1,
+                },
+            )
+        st.session_state.jlens_status = ""
+    except Exception as exc:
+        st.session_state.jlens_status = f"Jacobian Lens request failed: {exc}"
+
+
+def _jlens_add_intervention(kind: str, row: dict[str, Any], token: dict[str, Any], band: int) -> None:
+    try:
+        layer = int(row["layer"])
+        token_id = int(token["id"])
+        available = sorted({
+            int(item.get("layer", -1))
+            for item in (st.session_state.jlens_last_trace or {}).get("layer_inputs", [])
+            if isinstance(item, dict) and int(item.get("layer", -1)) >= 0
+        })
+        if available:
+            available = [value for value in available if value < max(available)]
+        layers = [value for value in available if abs(value - layer) <= band] if kind == "ablate" else [layer]
+        for target_layer in layers or [layer]:
+            result = lens_direction(
+                st.session_state.llama_url,
+                target_layer,
+                token_id,
+                model_alias=st.session_state.llama_model_alias or None,
+            )
+            st.session_state.jlens_interventions.append({
+                "id": f"{time.time_ns()}-{target_layer}",
+                "kind": kind,
+                "layer": target_layer,
+                "layers": [target_layer],
+                "token_id": token_id,
+                "piece": str(token.get("piece") or token_id),
+                "strength": float(st.session_state.jlens_intervention_strength),
+                "resid_norm": float(row.get("norm") or 0.0),
+                "vector": result["vector"],
+            })
+        st.session_state.jlens_status = ""
+    except Exception as exc:
+        st.session_state.jlens_status = f"Could not build intervention: {exc}"
+
+
+def _render_jlens_heatmap(project_out_supported: bool, final_layer: int) -> None:
+    trace = st.session_state.get("jlens_last_trace")
+    if not isinstance(trace, dict):
+        return
+    frame = heatmap_frame(trace)
+    if not frame["layers"] or not frame["positions"]:
+        st.info("The latest trace did not contain lens annotations.")
+        return
+    labels = ["final" if layer == final_layer else f"L{layer}" for layer in frame["layers"]]
+    fig = go.Figure(go.Heatmap(
+        x=frame["positions"],
+        y=labels,
+        z=frame["z"],
+        customdata=frame["hover"],
+        colorscale="Viridis",
+        colorbar={"title": "top-1 p"},
+        hovertemplate="position %{x}<br>%{y}<br>%{customdata}<extra></extra>",
+    ))
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        xaxis={"tickmode": "array", "tickvals": frame["positions"], "ticktext": frame["pieces"], "title": "token"},
+        yaxis={"title": "residual layer"},
+        height=max(360, 24 * len(frame["layers"])),
+    )
+    event = st.plotly_chart(
+        fig,
+        width="stretch",
+        key="jlens_heatmap",
+        on_select="rerun",
+        selection_mode="points",
+    )
+    points = event.get("selection", {}).get("points", []) if isinstance(event, dict) else []
+    if points:
+        point = points[0]
+        point_index = point.get("point_index") or point.get("pointIndex")
+        if isinstance(point_index, (list, tuple)) and len(point_index) == 2:
+            row_index, col_index = int(point_index[0]), int(point_index[1])
+            st.session_state.jlens_selected_cell = {
+                "layer": frame["layers"][row_index],
+                "position": frame["positions"][col_index],
+            }
+
+    selected = st.session_state.get("jlens_selected_cell")
+    if not isinstance(selected, dict):
+        st.caption("Select a heatmap cell to create a steering, suppression, or ablation intervention.")
+        return
+    row = next((
+        item for item in trace.get("layer_inputs", [])
+        if isinstance(item, dict)
+        and int(item.get("layer", -1)) == int(selected["layer"])
+        and int(item.get("token_index", -1)) == int(selected["position"])
+    ), None)
+    tokens = ((row or {}).get("lens") or {}).get("top_tokens") or []
+    if not row or not tokens:
+        return
+    st.markdown(f"**Selected: L{selected['layer']} · position {selected['position']}**")
+    if int(selected["layer"]) >= final_layer:
+        st.caption("The final residual is readout-only; choose an earlier layer to steer or ablate.")
+        return
+    band = st.slider("Ablation layer radius", 0, 4, 0, key="jlens_ablation_band")
+    for index, token in enumerate(tokens):
+        cols = st.columns([3, 1, 1, 1])
+        cols[0].write(f"{token.get('piece') or token.get('id')} · p={float(token.get('prob') or 0):.3f}")
+        for col, kind, label in zip(cols[1:], ("steer", "suppress", "ablate"), ("Steer +", "Suppress -", "Ablate")):
+            disabled = kind == "ablate" and not project_out_supported
+            help_text = "Rebuild the managed server to enable project-out ablation." if disabled else None
+            if col.button(label, key=f"jlens_{kind}_{selected['layer']}_{selected['position']}_{index}", width="stretch", disabled=disabled, help=help_text):
+                _jlens_add_intervention(kind, row, token, int(band))
+                st.rerun()
+
+
+def render_jacobian_lens_section(model_meta: dict | None, local_glass_info: dict | None) -> None:
+    ui.title_anchor("jacobian_lens", "Jacobian Lens")
+    ui.section_header("Jacobian Lens", "Read each residual layer through the model head, then steer or ablate what it predicts.")
+    ensure_jlens_dirs()
+    info = local_glass_info or {}
+    try:
+        info = _jlens_live_info()
+        invalidate_live_model_dependent_state(st.session_state, info)
+        if st.session_state.llama_status is not None:
+            st.session_state.llama_status.glass_info = info
+    except Exception:
+        pass
+    supported = jacobian_lens_supported(info)
+    if not supported:
+        st.warning("This server does not advertise Jacobian Lens support. Rebuild it with scripts/setup_llama_cpp_glass.py. Plain chat remains available.")
+
+    d_model = int(info.get("embedding_width") or (model_meta or {}).get("hiddenSize") or 0)
+    model_path = str((info.get("model") or {}).get("path") or st.session_state.llama_model_path or "")
+    fingerprint = model_lens_fingerprint(model_path, d_model)
+    lenses = list_lenses(fingerprint)
+    lens_paths = [item["path"] for item in lenses]
+    status: dict[str, Any] = {}
+    if supported:
+        try:
+            status = get_lens_status(st.session_state.llama_url, model_alias=st.session_state.llama_model_alias or None)
+        except Exception as exc:
+            st.session_state.jlens_status = f"Could not read lens status: {exc}"
+    attached_path = str(status.get("path") or "")
+    if attached_path:
+        st.session_state.jlens_active_lens = attached_path
+    ensure_widget_choice("jlens_lens_picker", lens_paths, attached_path or (lens_paths[0] if lens_paths else ""))
+    lens_cols = st.columns([5, 1, 1])
+    with lens_cols[0]:
+        selected_lens = st.selectbox(
+            "Lens",
+            lens_paths,
+            format_func=lambda path: Path(path).stem,
+            key="jlens_lens_picker",
+            disabled=not lens_paths,
+            placeholder="No fitted lenses for this model",
+        ) if lens_paths else ""
+    with lens_cols[1]:
+        if st.button("Attach", key="jlens_attach", disabled=not supported or not selected_lens, width="stretch"):
+            try:
+                attach_lens(st.session_state.llama_url, selected_lens, model_alias=st.session_state.llama_model_alias or None)
+                st.session_state.jlens_active_lens = selected_lens
+                st.rerun()
+            except Exception as exc:
+                st.session_state.jlens_status = f"Attach failed: {exc}"
+    with lens_cols[2]:
+        if st.button("Detach", key="jlens_detach", disabled=not status.get("attached"), width="stretch"):
+            try:
+                detach_lens(st.session_state.llama_url, model_alias=st.session_state.llama_model_alias or None)
+                st.session_state.jlens_active_lens = ""
+                st.session_state.jlens_last_trace = None
+                st.rerun()
+            except Exception as exc:
+                st.session_state.jlens_status = f"Detach failed: {exc}"
+    if status.get("attached"):
+        st.success(f"Attached: {Path(attached_path).name} · {len(status.get('layers') or [])} source layers")
+
+    with st.expander("Fit a lens", expanded=not lenses):
+        if not jacobian_lens_fit_supported(info):
+            st.caption("Lens fitting is unavailable on this server build.")
+        st.text_input("Corpus file", key="jlens_fit_corpus_path")
+        fit_cols = st.columns(3)
+        fit_cols[0].number_input("Prompts", min_value=1, max_value=1000, key="jlens_fit_prompts")
+        fit_cols[1].number_input("Layer stride", min_value=1, max_value=16, key="jlens_fit_stride")
+        fit_cols[2].number_input("Ridge", min_value=1e-8, max_value=1.0, format="%.6g", key="jlens_fit_ridge")
+        if st.button("Fit lens", type="primary", key="jlens_fit", disabled=not jacobian_lens_fit_supported(info), width="stretch"):
+            try:
+                fresh = _jlens_live_info()
+                if not jacobian_lens_fit_supported(fresh):
+                    raise RuntimeError("The live server does not advertise lens fitting.")
+                prompts = load_corpus_file(st.session_state.jlens_fit_corpus_path, int(st.session_state.jlens_fit_prompts))
+                layers = default_fit_layers(int(fresh.get("layers") or 0), int(st.session_state.jlens_fit_stride))
+                out_dir = lens_dir_for(fingerprint)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"regression-{datetime.now().strftime('%Y%m%d-%H%M%S')}.gguf"
+                with st.status("Fitting Jacobian Lens...", expanded=True) as progress:
+                    result = fit_lens(
+                        st.session_state.llama_url,
+                        prompts,
+                        layers,
+                        out_path=out_path,
+                        model_alias=st.session_state.llama_model_alias or None,
+                        ridge=float(st.session_state.jlens_fit_ridge),
+                        base_model=Path(model_path).name,
+                        corpus_label=Path(st.session_state.jlens_fit_corpus_path).name,
+                        progress=progress.write,
+                    )
+                    attach_lens(st.session_state.llama_url, result["path"], model_alias=st.session_state.llama_model_alias or None)
+                    progress.update(label="Lens fitted and attached", state="complete")
+                st.session_state.jlens_active_lens = result["path"]
+                st.rerun()
+            except Exception as exc:
+                st.session_state.jlens_status = f"Fit failed: {exc}"
+
+    control_cols = st.columns(4)
+    control_cols[0].number_input("Lens top-k", 1, 20, key="jlens_top_k")
+    control_cols[1].number_input("Trace layer stride", 1, 16, key="jlens_layer_stride")
+    control_cols[2].number_input("Position window", 8, 256, key="jlens_position_window")
+    control_cols[3].checkbox("Trace replies", key="jlens_auto_trace")
+
+    if st.session_state.jlens_interventions:
+        st.info(f"{len(st.session_state.jlens_interventions)} active intervention(s) will apply to each reply.")
+        for index, item in enumerate(list(st.session_state.jlens_interventions)):
+            intervention_id = str(item.get("id") or f"legacy-{item.get('kind')}-{item.get('layer')}-{item.get('token_id')}-{index}")
+            item["id"] = intervention_id
+            cols = st.columns([4, 2, 1])
+            cols[0].write(f"{item['kind']} · {item.get('piece')} · L{item['layer']}")
+            if item["kind"] == "ablate":
+                cols[1].caption("Full projection")
+            else:
+                item["strength"] = cols[1].slider(
+                    "Strength", 0.1, 3.0, float(item.get("strength") or 1.0), 0.05,
+                    key=f"jlens_intervention_strength_{intervention_id}", label_visibility="collapsed",
+                )
+            if cols[2].button("Remove", key=f"jlens_remove_{intervention_id}", width="stretch"):
+                st.session_state.jlens_interventions.pop(index)
+                st.rerun()
+        if st.button("Clear interventions", key="jlens_clear_interventions"):
+            st.session_state.jlens_interventions = []
+            st.rerun()
+
+    if st.session_state.get("jlens_status"):
+        st.warning(st.session_state.jlens_status)
+    chat_box = st.container(height=360, border=True)
+    with chat_box:
+        if not st.session_state.jlens_chat_messages:
+            ui.empty_state("No messages yet", "Attach a lens to trace replies, or use plain chat while fitting one.")
+        for message in st.session_state.jlens_chat_messages:
+            with st.chat_message(message["role"]):
+                st.write(message["content"])
+                if message["role"] == "assistant":
+                    st.caption(f"interventions: {message.get('interventions', 0)}")
+    with st.form("jlens_chat_form", clear_on_submit=True):
+        cols = st.columns([5, 1])
+        prompt = cols[0].text_input("Message", key="jlens_chat_prompt", label_visibility="collapsed", placeholder="Send a message...")
+        send = cols[1].form_submit_button("Send", type="primary", width="stretch")
+    if st.button("Clear chat", key="jlens_clear_chat"):
+        st.session_state.jlens_chat_messages = []
+        st.session_state.jlens_last_trace = None
+        st.rerun()
+    if send:
+        _jlens_send_message(prompt)
+        st.rerun()
+    _render_jlens_heatmap(
+        steering_project_out_supported(info),
+        int(info.get("layers") or max((heatmap_frame(st.session_state.jlens_last_trace or {}).get("layers") or [-1]))),
+    )
+
+
 def restore_default_ui_settings() -> None:
     """Drop the persisted settings file and session values so init_state
     reseeds every persisted key from the app defaults on the next rerun."""
@@ -3110,7 +3917,7 @@ def run_app() -> None:
     # Top-level workspace tabs. A keyed segmented control keeps the selection
     # across reruns (st.tabs snaps back to the first tab on every rerun);
     # persisted widget keys survive the unrendered tab via keep_ui_settings_alive.
-    deck_tabs = {"micro": "Micro · Node Mapping", "graft": "Activation Graft"}
+    deck_tabs = {"micro": "Micro · Node Mapping", "graft": "Activation Graft", "jlens": "Jacobian Lens", "chat": "Chat"}
     ensure_widget_choice("command_deck_tab", list(deck_tabs), "micro")
     active_deck_tab = st.segmented_control(
         "Workspace",
@@ -3121,6 +3928,12 @@ def run_app() -> None:
     ) or "micro"
     if active_deck_tab == "graft":
         render_activation_graft_section(model_meta, local_glass_info)
+        render_settings_expander(local_context)
+    elif active_deck_tab == "jlens":
+        render_jacobian_lens_section(model_meta, local_glass_info)
+        render_settings_expander(local_context)
+    elif active_deck_tab == "chat":
+        render_graft_chat_section(model_meta, local_glass_info)
         render_settings_expander(local_context)
     else:
         render_micro_help()

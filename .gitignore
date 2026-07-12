@@ -30,5 +30,9 @@ data/reports/
 .cache/
 managed/
 
+# downloaded evaluation items stay local; only the synthetic smoke fixture is tracked
+tests/llm_benchmarks/*.jsonl
+!tests/llm_benchmarks/sample_qa.example.jsonl
+
 # local working notes
 llm.txt
