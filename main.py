@@ -541,7 +541,7 @@ def render_run_status() -> None:
         st.success("Generation completed.")
     if status.get("trace_error"):
         st.warning(f"Trace unavailable: {status['trace_error']}")
-    elif status.get("trace_enabled"):
+    elif status.get("trace_captured"):
         st.success("Trace captured.")
     elif status.get("run_id"):
         st.info("Trace skipped.")
@@ -1879,7 +1879,9 @@ def _run_single_prompt(
                     )
                     run_status.write(f"Trace unavailable: {exc}")
 
-        dash_meta = st.session_state.get("local_dashboard_trace_meta", {}) or {"prompt": prompt, "backend": chat_backend, "trace_model": active_model_label(), "run_id": run_id}
+        # built from this run, not from local_dashboard_trace_meta: when a trace
+        # fails or is off, that still describes the last prompt that had one
+        dash_meta = {"prompt": prompt, "backend": chat_backend, "trace_model": active_model_label(), "run_id": run_id}
         if isinstance(trace_plan, dict):
             dash_meta["trace_layers"] = trace_plan.get("layers")
             dash_meta["trace_plan"] = trace_plan
@@ -1915,7 +1917,7 @@ def _run_single_prompt(
             "run_id": run_id,
             "mode": "Single message",
             "backend": chat_backend,
-            "trace_enabled": bool(auto_trace),
+            "trace_captured": trace_payload is not None,
             "trace_error": trace_error,
             "generation_error": error,
             "map_error": map_error,
@@ -1953,6 +1955,7 @@ def _run_batch(
     log_send_event("backend_selected", run_id=run_id, prompt_count=prompt_count, backend_url=backend_url, backend=chat_backend)
     progress = st.progress(0)
     status = st.empty()
+    trace_captured = False
     trace_error = None
     generation_error = None
     map_error = None
@@ -2054,10 +2057,11 @@ def _run_batch(
             st.warning(f"Map artifact unavailable: {map_error}")
         if error_count:
             generation_error = f"{error_count}/{prompt_count} prompts failed. See batch chat details."
+        trace_captured = bool(auto_trace and result["summary"].get("trace_supported"))
         trace_errors = [record["trace_error"] for record in result["records"] if record.get("trace_error")]
         if trace_errors:
             trace_error = f"{len(trace_errors)}/{prompt_count} prompts have no trace. {trace_errors[0]}"
-        elif auto_trace and not result["summary"].get("trace_supported"):
+        elif auto_trace and not trace_captured:
             trace_error = "No trace rows captured."
     except Exception as exc:
         generation_error = str(exc)
@@ -2086,7 +2090,7 @@ def _run_batch(
             "run_id": run_id,
             "mode": "Batch run",
             "backend": chat_backend,
-            "trace_enabled": bool(auto_trace),
+            "trace_captured": trace_captured,
             "trace_error": trace_error,
             "generation_error": generation_error,
             "map_error": map_error,
