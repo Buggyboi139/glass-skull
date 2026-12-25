@@ -1071,6 +1071,11 @@ def invalidate_live_model_dependent_state(state, glass_info: dict[str, Any] | No
     state["activeLiveModelFingerprint"] = fingerprint
     clear_model_dependent_state(state)
     state["llama_status"] = current_status
+    if live_path and state.get("llama_model_path"):
+        # the path in use was the old weights': kept, every trace would be
+        # refused as a mismatch until another model was picked
+        state["llama_model_path"] = live_path
+        state["activeModelFingerprint"] = f"{live_path}|{str(state.get('llama_model_alias') or '').strip()}"
     return True
 
 

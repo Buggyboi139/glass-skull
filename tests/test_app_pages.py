@@ -155,7 +155,7 @@ def test_model_can_be_changed_with_a_map_on_the_page(server: FakeServer, dropdow
 
 def test_refresh_models_clears_the_map_when_the_server_has_other_weights(server: FakeServer) -> None:
     app = open_app()
-    widget(app.button, "Refresh models").click().run()
+    widget(app.selectbox, "Active model").select("model-b").run()
     send(app, "hello there")
     server.weights = "v2"
 
@@ -163,7 +163,12 @@ def test_refresh_models_clears_the_map_when_the_server_has_other_weights(server:
 
     assert not app.exception
     assert app.session_state["server_check_status"].startswith("Server: online")
+    assert app.session_state["llama_status"].online
     assert app.session_state["last_behavior_artifact"] is None
+    # and the new weights can be traced, not refused as another model's
+    assert app.session_state["llama_model_path"] == "/models/model-b-v2.gguf"
+    send(app, "hello again")
+    assert "Trace captured." in texts(app.success)
 
 
 # runs
