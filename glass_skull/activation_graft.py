@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import DATA_DIR
-from .llama_client import apply_chat_template, chat_completion, trace_glass_prompt
+from .llama_client import EmptyReply, apply_chat_template, chat_completion, trace_glass_prompt
 
 GRAFT_DIR = DATA_DIR / "activation_graft"
 CONCEPT_DIR = GRAFT_DIR / "concepts"
@@ -609,6 +609,15 @@ def run_steering(
     auto_tune: bool = False,
 ) -> dict[str, Any]:
     note = progress or (lambda message: None)
+
+    def reply(prompt: str, **steering: Any) -> str:
+        try:
+            return chat_fn(base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias, **steering)
+        except EmptyReply:
+            # what too strong a graft can do: a result to show and to step
+            # down from, like any other degraded reply
+            return ""
+
     requested_multiplier = float(strength_multiplier)
     effective_multiplier = requested_multiplier
     plan = steering_payload_from_concept(concept, mode, token_scope=token_scope, strength_multiplier=effective_multiplier)
@@ -616,13 +625,10 @@ def run_steering(
     results = []
     for index, prompt in enumerate(prompts):
         note(f"Prompt {index + 1}/{len(prompts)}: baseline...")
-        baseline = chat_fn(base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias)
+        baseline = reply(prompt)
         note(f"Prompt {index + 1}/{len(prompts)}: steered...")
-        steered = chat_fn(
-            base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias,
-            direct_activation_steering=plan["payload"], direct_activation_steering_supported=True,
-        )
-        if index == 0 and auto_tune:
+        steered = reply(prompt, direct_activation_steering=plan["payload"], direct_activation_steering_supported=True)
+        if index == 0 and auto_tune and baseline:
             # probe: if the first steered output broke down, step the strength
             # into the coherent window instead of returning gibberish
             for _attempt in range(AUTO_TUNE_MAX_STEPS):
@@ -631,10 +637,7 @@ def run_steering(
                 effective_multiplier *= AUTO_TUNE_FACTOR
                 note(f"Output degraded; auto-tuning strength down to x{effective_multiplier:.2f}...")
                 plan = steering_payload_from_concept(concept, mode, token_scope=token_scope, strength_multiplier=effective_multiplier)
-                steered = chat_fn(
-                    base_url, prompt, max_new_tokens=max_new_tokens, temperature=0.0, model_alias=model_alias,
-                    direct_activation_steering=plan["payload"], direct_activation_steering_supported=True,
-                )
+                steered = reply(prompt, direct_activation_steering=plan["payload"], direct_activation_steering_supported=True)
         results.append({
             "prompt": prompt,
             "baseline": baseline,

@@ -43,6 +43,10 @@ class ServerNoAnswer(RuntimeError):
     """The server refused the connection, dropped it, or didn't answer in time."""
 
 
+class EmptyReply(RuntimeError):
+    """The server answered, but with no assistant text."""
+
+
 def normalize_base_url(base_url: str) -> str:
     base_url = base_url.strip().rstrip("/")
     if base_url.endswith("/v1"):
@@ -1267,7 +1271,7 @@ def chat_completion(
         content = _strip_reasoning(_extract_content(legacy_result))
 
     if not content.strip():
-        raise RuntimeError(
+        raise EmptyReply(
             "llama.cpp returned no assistant text. "
             "The server generated something in the terminal, but the HTTP response body did not contain a recognized text field."
         )

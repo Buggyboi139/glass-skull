@@ -80,9 +80,10 @@ Server health:
 - `check_server()` calls `/v1/models`, then `/glass-skull/info`.
 - `LlamaServerStatus` records model IDs, raw router model items, Glass Skull availability, direct activation steering status, activation patch support, latency, and errors.
 
-Failures (a `RuntimeError`):
+Failures (both are `RuntimeError`s):
 
 - `ServerNoAnswer`: the server refused or dropped the connection, or let the timeout go by. The message names the URL and the wait.
+- `EmptyReply`: `chat_completion()` got an answer with no assistant text. Graft runs keep it as an empty, degraded reply and benchmarks count it as wrong; neither stops.
 
 Glass Skull info:
 

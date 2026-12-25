@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import APP_DIR
-from .llama_client import chat_completion
+from .llama_client import EmptyReply, chat_completion
 
 QUESTION_KEYS = ("question", "prompt", "input", "problem", "q")
 ANSWER_KEYS = ("answer", "expected", "target", "correct_answer", "answer_key", "solution", "output", "a")
@@ -217,15 +217,18 @@ def run_benchmark(
     correct = 0
     for index, item in enumerate(asked_items):
         note(f"Question {index + 1}/{len(asked_items)}...")
-        response = chat_fn(
-            base_url,
-            render_question(item),
-            max_new_tokens=max_new_tokens,
-            temperature=0.0,
-            model_alias=model_alias,
-            direct_activation_steering=steering_payload,
-            direct_activation_steering_supported=steering_payload is not None,
-        )
+        try:
+            response = chat_fn(
+                base_url,
+                render_question(item),
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                model_alias=model_alias,
+                direct_activation_steering=steering_payload,
+                direct_activation_steering_supported=steering_payload is not None,
+            )
+        except EmptyReply:
+            response = ""  # a wrong answer, not the end of the benchmark
         passed = grade_response(response, item["answer"], item.get("choices"))
         correct += int(passed)
         results.append({

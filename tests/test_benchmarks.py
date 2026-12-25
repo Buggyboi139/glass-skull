@@ -79,6 +79,20 @@ def test_grade_response_multiple_choice_and_free_answers() -> None:
     assert not bench.grade_response("anything", "")
 
 
+def test_run_benchmark_goes_on_after_an_empty_reply() -> None:
+    from glass_skull.llama_client import EmptyReply
+
+    def fake_chat(base_url, prompt, **kwargs):
+        if "q1" in prompt:
+            raise EmptyReply("llama.cpp returned no assistant text.")
+        return "yes"
+
+    items = [{"question": f"q{i}", "answer": "yes"} for i in range(3)]
+    result = bench.run_benchmark("http://local", items, chat_fn=fake_chat)
+    assert (result["asked"], result["correct"]) == (3, 2)
+    assert result["results"][1] == {"question": "q1", "answer": "yes", "response": "", "correct": False}
+
+
 def test_run_benchmark_grades_counts_and_caps(tmp_path) -> None:
     items = [{"question": f"q{i}", "answer": "yes"} for i in range(4)]
     calls = []

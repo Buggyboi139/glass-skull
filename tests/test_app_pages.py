@@ -274,3 +274,55 @@ def test_clicking_a_lens_cell_offers_its_tokens(server: FakeServer, monkeypatch:
     assert not app.exception
     added = app.session_state["jlens_interventions"]
     assert [(item["kind"], item["layer"], item["token_id"]) for item in added] == [("steer", 2, 7)]
+
+
+# grafts
+
+
+def save_graft(**run: Any) -> None:
+    activation_graft.save_concept({
+        "id": "c1", "name": "sarcasm", "model": "model-a", "created_at": "2026-07-09T00:00:00+00:00",
+        "concept_vectors": {"5": [1.0, 0.5] + [0.0] * 14}, "summary_stats": {"hidden_size": 16, "mean_resid_norm": 10.0},
+    })
+    activation_graft.save_run({
+        "id": "r1", "saved": True, "title": "my pin", "created_at": "2026-07-09T00:00:00+00:00", "concept_id": "c1",
+        "concept_label": "sarcasm", "steering_mode": "difference", "token_scope": "all", "strength_multiplier": 1.0,
+        "target_count": 2, "norm_coverage": 0.98,
+        "results": [{"prompt": "p", "baseline": "b", "steered": "s", "change_score": 0.5, "verdict": "moderate change", "degradation": []}],
+        **run,
+    })
+
+
+def test_pin_that_was_autotuned_below_the_sliders_still_loads(server: FakeServer) -> None:
+    save_graft(strength_multiplier=0.0648, requested_multiplier=0.3, auto_tuned=True)
+    app = open_app()
+    go_to(app, "graft")
+    widget(app.button, "View + Load").click().run()
+
+    # before, a page of "The value 0.0648 is less than the min_value 0.1"
+    assert not app.exception
+    assert widget(app.slider, "Strength").value == 0.1
+
+    go_to(app, "chat")
+    widget(app.selectbox, "Activation graft").select("c1").run()
+    assert not app.exception
+    assert widget(app.slider, "Temporary strength (this chat only)").value == 0.1
+
+
+def test_strength_an_earlier_version_saved_below_the_slider_does_not_lock_the_page(server: FakeServer) -> None:
+    save_graft()
+    ui_settings.UI_SETTINGS_PATH.write_text(json.dumps({"command_deck_tab": "graft", "graft_strength_mult": 0.0648}), encoding="utf-8")
+    app = open_app()
+    assert app.session_state["command_deck_tab"] == "graft"
+    assert widget(app.slider, "Strength").value == 0.1
+
+
+def test_benchmark_counts_an_empty_reply_as_a_wrong_answer(server: FakeServer) -> None:
+    server.reply = ""
+    app = open_app()
+    go_to(app, "chat")
+    widget(app.button, "Run benchmark").click().run()
+
+    assert not app.exception
+    assert app.session_state["graft_chat_status"] == ""
+    assert "0/" in app.session_state["graft_chat_messages"][-1]["content"]

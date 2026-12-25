@@ -395,6 +395,26 @@ def test_run_steering_auto_tunes_down_when_first_output_degrades() -> None:
     assert manual["results"][0]["degradation"] != []
 
 
+def test_run_steering_keeps_an_empty_reply_as_a_degraded_result() -> None:
+    from glass_skull.llama_client import EmptyReply
+
+    concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [10.0, 0.0]}}
+
+    def fake_chat(base_url, prompt, direct_activation_steering=None, **kwargs):
+        if direct_activation_steering and max(abs(t["delta"]) for t in direct_activation_steering["targets"]) > graft.TARGET_APPLY_NORM * 0.7:
+            raise EmptyReply("llama.cpp returned no assistant text.")  # what chat_completion does with one
+        return "a calm answer about things"
+
+    # it used to end the run, and Autotune with it, on the case Autotune is for
+    manual = graft.run_steering("http://local", concept, ["p1", "p2"], "difference", chat_fn=fake_chat)
+    assert [result["steered"] for result in manual["results"]] == ["", ""]
+    assert manual["results"][0]["degradation"] == ["empty output"]
+
+    tuned = graft.run_steering("http://local", concept, ["p1", "p2"], "difference", chat_fn=fake_chat, auto_tune=True)
+    assert tuned["strength_multiplier"] == pytest.approx(graft.AUTO_TUNE_FACTOR)
+    assert all(result["steered"] and not result["degradation"] for result in tuned["results"])
+
+
 def test_run_steering_does_not_tune_when_output_is_coherent() -> None:
     concept = {"id": "c1", "name": "c", "concept_vectors": {"5": [1.0, 0.0]}}
 

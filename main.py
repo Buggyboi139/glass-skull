@@ -130,6 +130,8 @@ SEND_LIFECYCLE_LOG = LOG_DIR / "send_lifecycle.jsonl"
 AUTO_LOAD_ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
 ROUTER_MODEL_REFRESH_TIMEOUT = 0.75
 ROUTER_MODEL_SELECTOR_KEYS = ("command_deck_model_selector", "settings_model_selector")
+GRAFT_STRENGTH_MIN = 0.1
+GRAFT_STRENGTH_MAX = 3.0
 
 
 def normalize_chat_backend(label: str) -> str:
@@ -2684,6 +2686,12 @@ def _load_graft_saved_run_into_state(run: dict[str, Any]) -> None:
     st.session_state.graft_run_scope_override_concept_id = concept_id
 
 
+def _graft_slider_strength(value: Any) -> float:
+    """Autotune steps down past what the strength sliders hold, and pins keep
+    what it settled on; a slider given a value outside its range is an error."""
+    return max(GRAFT_STRENGTH_MIN, min(GRAFT_STRENGTH_MAX, float(value)))
+
+
 def _apply_graft_pending_controls() -> None:
     pending_targets = {
         "graft_selected_concept_pending": "graft_selected_concept",
@@ -2694,6 +2702,7 @@ def _apply_graft_pending_controls() -> None:
     for pending_key, target_key in pending_targets.items():
         if pending_key in st.session_state:
             st.session_state[target_key] = st.session_state.pop(pending_key)
+    st.session_state.graft_strength_mult = _graft_slider_strength(st.session_state.graft_strength_mult)
 
 
 def _default_graft_pin_title(run: dict[str, Any]) -> str:
@@ -3087,8 +3096,8 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
     st.caption(f"Scope ({scope_source}): {SCOPE_LABELS.get(scope, scope)}")
     strength_mult = st.slider(
         "Strength",
-        min_value=0.1,
-        max_value=3.0,
+        min_value=GRAFT_STRENGTH_MIN,
+        max_value=GRAFT_STRENGTH_MAX,
         step=0.05,
         key="graft_strength_mult",
         help="Scales the learned concept vector before it is applied. Start near x1.0; lower values make the effect subtler, while higher values make it stronger and may reduce output quality.",
@@ -3161,7 +3170,7 @@ def render_activation_graft_section(model_meta: dict | None, local_glass_info: d
             help_text = "Rerun from the current strength, stepping down automatically until output stops degrading." if tune else None
             if st.button(label, key=f"graft_tweak_{label}", width="stretch", help=help_text):
                 new_mode, new_scope, new_mult = adjust(run["steering_mode"], run["token_scope"], float(run["strength_multiplier"]))
-                new_mult = max(0.1, min(3.0, new_mult))
+                new_mult = _graft_slider_strength(new_mult)
                 _run_graft_steering(
                     run["concept_id"] or st.session_state.get("graft_last_concept_id", ""),
                     new_mode, new_scope, new_mult, active_hidden_size=active_hidden_size, auto_tune=tune,
@@ -3436,7 +3445,7 @@ def render_graft_chat_section(model_meta: dict | None, local_glass_info: dict | 
             or "graft_chat_strength" not in st.session_state
         ):
             st.session_state.graft_chat_strength_seeded_for = selected
-            st.session_state.graft_chat_strength = float(settings["strength"])
+            st.session_state.graft_chat_strength = _graft_slider_strength(settings["strength"])
         strength_override = float(st.session_state.graft_chat_strength)
         if abs(strength_override - settings["strength"]) > 1e-9:
             strength_note = (
@@ -3503,8 +3512,8 @@ def render_graft_chat_section(model_meta: dict | None, local_glass_info: dict | 
     if summary:
         strength_override = st.slider(
             "Temporary strength (this chat only)",
-            min_value=0.1,
-            max_value=3.0,
+            min_value=GRAFT_STRENGTH_MIN,
+            max_value=GRAFT_STRENGTH_MAX,
             step=0.05,
             key="graft_chat_strength",
             help="Overrides the applied strength for messages sent from here. It never changes the concept, its saved pins, or the graft tab defaults, and resets to the graft's own strength when you pick a different graft or leave the tab.",
