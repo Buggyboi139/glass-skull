@@ -6,12 +6,27 @@ import pytest
 
 from glass_skull.activation_map import build_activation_map_payload
 from glass_skull.activation_patch import (
+    PATCH_MODES,
     build_activation_patch_backend_payload,
     build_activation_patch_recipe,
     validate_activation_patch_recipe,
 )
+from glass_skull.llama_paths import GLASS_SKULL_ROOT, MANAGED_LLAMA_CPP_DIR
 from glass_skull.reports import render_run_report_markdown
 from glass_skull.run_artifacts import build_run_artifact, normalize_llama_trace
+
+
+ACTIVATION_PATCH_SOURCES = [
+    "src/llama-ext.h",
+    "src/llama-graph.h",
+    "src/llama-graph.cpp",
+    "src/llama-context.cpp",
+    "tools/server/server-task.h",
+    "tools/server/server-task.cpp",
+    "tools/server/server-schema.cpp",
+    "tools/server/server-context.cpp",
+]
+SERVER_PATCH_MODES = "zero|scale|add_delta|replace|blend"
 
 
 def test_activation_map_marks_vector_backed_nodes_as_high_confidence_real_vectors() -> None:
@@ -245,21 +260,27 @@ def test_run_report_includes_patch_recipe_and_vector_confidence() -> None:
     assert "patched" in markdown
 
 
-def test_managed_llama_cpp_sources_expose_activation_patch_contract() -> None:
-    root = Path("managed/llama.cpp-glass")
-    source_text = "\n".join(
-        (root / path).read_text(encoding="utf-8")
-        for path in [
-            "src/llama-ext.h",
-            "src/llama-graph.h",
-            "src/llama-graph.cpp",
-            "src/llama-context.cpp",
-            "tools/server/server-task.h",
-            "tools/server/server-task.cpp",
-            "tools/server/server-schema.cpp",
-            "tools/server/server-context.cpp",
-        ]
-    )
+def _patch_series_sources() -> dict[str, str]:
+    """What the llama.cpp patches add to each file, less what a later patch takes out again."""
+    added: dict[str, list[str]] = {}
+    patches = sorted((GLASS_SKULL_ROOT / "patches" / "llama.cpp-glass").glob("*.patch"))
+    assert patches
+    for patch in patches:
+        path, in_hunk = "", False
+        for line in patch.read_text(encoding="utf-8").split("\n"):
+            if line.startswith("diff --git "):
+                path, in_hunk = line.rsplit(" b/", 1)[1], False
+            elif line.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and line.startswith("+"):
+                added.setdefault(path, []).append(line[1:])
+            elif in_hunk and line.startswith("-") and line[1:] in added.get(path, []):
+                added[path].remove(line[1:])
+    return {path: "\n".join(lines) for path, lines in added.items()}
+
+
+def _assert_activation_patch_contract(sources: dict[str, str]) -> None:
+    source_text = "\n".join(sources[path] for path in ACTIVATION_PATCH_SOURCES)
 
     assert "glass_skull.activation_patch" in source_text
     assert "LLAMA_ACTIVATION_PATCH_MODE_ZERO" in source_text
@@ -271,4 +292,20 @@ def test_managed_llama_cpp_sources_expose_activation_patch_contract() -> None:
     assert "glass_skull_activation_patch_bias" in source_text
     assert "cur = cur * multiplier + bias" in source_text
     assert '{"request", "glass_skull.activation_patch"}' in source_text
-    assert '"zero|scale|add_delta|replace|blend"' in source_text
+    assert f'"{SERVER_PATCH_MODES}"' in source_text
+
+
+def test_llama_cpp_patch_series_adds_activation_patch_contract() -> None:
+    _assert_activation_patch_contract(_patch_series_sources())
+    assert sorted(SERVER_PATCH_MODES.split("|")) == sorted(PATCH_MODES)
+
+
+def test_managed_llama_cpp_sources_expose_activation_patch_contract() -> None:
+    if not MANAGED_LLAMA_CPP_DIR.exists():
+        pytest.skip(
+            f"no managed llama.cpp checkout at {MANAGED_LLAMA_CPP_DIR}; "
+            "scripts/setup_llama_cpp_glass.py makes it"
+        )
+    _assert_activation_patch_contract(
+        {path: (MANAGED_LLAMA_CPP_DIR / path).read_text(encoding="utf-8") for path in ACTIVATION_PATCH_SOURCES}
+    )
