@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import socket
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -283,6 +284,61 @@ def test_batch_runs_forward_request_observer_for_tokenizer_payload(tmp_path: Pat
         "prompt_id": 7,
         "prompt": "tokenize this batch prompt",
     }]
+
+
+def test_requests_name_the_server_that_never_answers() -> None:
+    from glass_skull import llama_client
+
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        # it takes the connection and says nothing; this used to read "timed out"
+        for ask in (llama_client.get_glass_info, llama_client.list_model_items):
+            with pytest.raises(llama_client.ServerNoAnswer, match=f"No answer from {url}.* within 0.2 seconds"):
+                ask(url, timeout=0.2)
+    with pytest.raises(llama_client.ServerNoAnswer, match=f"Request failed for {url}.*refused"):
+        llama_client.chat_completion(url, "hi", model_alias="model-a")
+
+
+@pytest.mark.parametrize("silent", ["chat", "trace"])
+def test_batch_stops_asking_a_server_that_does_not_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, silent: str) -> None:
+    import glass_skull.fuzzing as fuzzing
+    from glass_skull.llama_client import ServerNoAnswer
+    from glass_skull.prompt_loader import PromptItem
+
+    asked: list[tuple[str, str]] = []
+
+    def request(kind: str, prompt: str, answer: object) -> object:
+        asked.append((kind, prompt))
+        if kind == silent and prompt == "two":
+            raise ServerNoAnswer("No answer from http://local within 300 seconds")
+        return answer
+
+    monkeypatch.setattr(fuzzing, "create_experiment_dir", lambda name: tmp_path)
+    monkeypatch.setattr(fuzzing, "chat_completion", lambda url, prompt, **kwargs: request("chat", prompt, "ok"))
+    monkeypatch.setattr(fuzzing, "trace_glass_prompt", lambda url, prompt, **kwargs: request("trace", prompt, {
+        "layer_inputs": [{"layer": 0, "stream": "resid_pre", "token_index": 0, "activation_norm": 1.0}]
+    }))
+
+    result = fuzzing.run_fuzz_experiment(
+        name="batch",
+        prompts=[PromptItem(prompt_id=index, prompt=prompt) for index, prompt in enumerate(["one", "two", "three", "four"])],
+        chat_backend="llama.cpp",
+        trace_enabled=True,
+        llama_url="http://local",
+    )
+
+    # each of those waits is five minutes: one is enough
+    assert sum(1 for kind, _ in asked if kind == silent) == 2
+    records = result["records"]
+    if silent == "chat":
+        assert [record["output"] for record in records] == ["ok", "", "", ""]
+        assert "within 300 seconds" in records[1]["error"]
+        assert all("Not sent" in record["error"] for record in records[2:])
+        assert result["summary"]["error_count"] == 3
+    else:
+        assert [record["output"] for record in records] == ["ok"] * 4
+        assert [bool(record["trace_error"]) for record in records] == [False, True, True, True]
+        assert result["summary"]["error_count"] == 0
 
 
 def test_main_source_keeps_current_ui_shape_and_uses_current_contracts() -> None:

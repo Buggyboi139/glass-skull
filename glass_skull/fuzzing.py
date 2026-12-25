@@ -6,7 +6,7 @@ from typing import Any, Callable
 import pandas as pd
 
 from .experiment_store import append_jsonl, create_experiment_dir, write_dataframe, write_json, write_run_artifact
-from .llama_client import chat_completion, trace_glass_prompt
+from .llama_client import ServerNoAnswer, chat_completion, trace_glass_prompt
 from .prompt_loader import PromptItem, prompt_items_to_records
 from .run_artifacts import (
     activation_path_df,
@@ -77,6 +77,9 @@ def run_fuzz_experiment(
     records: list[dict[str, Any]] = []
     artifact_prompts: list[dict[str, Any]] = []
     outputs_path = exp_dir / "outputs.jsonl"
+    # set once the server has let a whole timeout go by: asking it again for
+    # every prompt left would hold the page for hours
+    chat_gone = trace_gone = False
 
     for idx, item in enumerate(prompts, start=1):
         if progress_callback:
@@ -84,10 +87,13 @@ def run_fuzz_experiment(
 
         started = time.perf_counter()
         error = None
+        trace_error = None
         output = ""
         trace_rows: list[dict[str, Any]] = []
 
         try:
+            if chat_gone:
+                raise ServerNoAnswer("Not sent: the model server stopped answering earlier in this batch.")
             prompt_request_observer = None
             if request_observer is not None:
                 def prompt_request_observer(snapshot: dict[str, Any], *, current_item: PromptItem = item) -> None:
@@ -108,9 +114,12 @@ def run_fuzz_experiment(
             )
         except Exception as exc:
             error = str(exc)
+            chat_gone = chat_gone or isinstance(exc, ServerNoAnswer)
 
         if trace_enabled:
             try:
+                if chat_gone or trace_gone:
+                    raise ServerNoAnswer("Not traced: the model server stopped answering earlier in this batch.")
                 payload = trace_glass_prompt(
                     llama_url,
                     item.prompt,
@@ -139,8 +148,10 @@ def run_fuzz_experiment(
                         )
                     ]
             except Exception as exc:
-                error = f"{error} | trace: {exc}" if error else f"trace: {exc}"
-                trace_rows = [trace_unavailable_row(str(run_id or ""), item.prompt_id, item.label, "llama.cpp", str(exc))]
+                # the reply is still good: only a failed generation fails a prompt
+                trace_error = str(exc)
+                trace_gone = trace_gone or isinstance(exc, ServerNoAnswer)
+                trace_rows = [trace_unavailable_row(str(run_id or ""), item.prompt_id, item.label, "llama.cpp", trace_error)]
 
         elapsed_ms = (time.perf_counter() - started) * 1000
         rec = {
@@ -149,9 +160,10 @@ def run_fuzz_experiment(
             "prompt": item.prompt,
             "output": output,
             "error": error,
+            "trace_error": trace_error,
             "elapsed_ms": elapsed_ms,
             "trace_layers": _trace_layers_from_rows(trace_rows),
-            "metadata": {**(item.metadata or {}), "run_id": run_id, "mode": mode},
+            "metadata": {**(item.metadata or {}), "run_id": run_id, "mode": mode, "trace_error": trace_error},
         }
         records.append(rec)
         artifact_prompts.append({

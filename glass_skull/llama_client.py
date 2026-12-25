@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import time
@@ -38,6 +39,10 @@ LOCAL_DIRECT_SYSTEM_PROMPT = (
 )
 
 
+class ServerNoAnswer(RuntimeError):
+    """The server refused the connection, dropped it, or didn't answer in time."""
+
+
 def normalize_base_url(base_url: str) -> str:
     base_url = base_url.strip().rstrip("/")
     if base_url.endswith("/v1"):
@@ -55,6 +60,15 @@ def _append_query(url: str, params: dict[str, str]) -> str:
         return url
     separator = "&" if "?" in url else "?"
     return url + separator + urlencode(clean)
+
+
+def _no_answer(url: str, exc: Exception, timeout: float) -> ServerNoAnswer:
+    # urllib only wraps what goes wrong while connecting: a server that takes
+    # the request and then goes quiet comes out as a bare "timed out"
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, TimeoutError):
+        return ServerNoAnswer(f"No answer from {url} within {timeout:g} seconds")
+    return ServerNoAnswer(f"Request failed for {url}: {reason or type(reason).__name__}")
 
 
 def _request_text(
@@ -81,8 +95,8 @@ def _request_text(
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:1000]}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Request failed for {url}: {exc.reason}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise _no_answer(url, exc, timeout) from exc
 
 
 def _request_bytes(
@@ -101,8 +115,8 @@ def _request_bytes(
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:1000]}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Request failed for {url}: {exc.reason}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise _no_answer(url, exc, timeout) from exc
 
 
 def _request_json(
@@ -267,6 +281,8 @@ def _request_json_object(
 ) -> dict[str, Any]:
     try:
         result = _request_json(method, url, payload=payload, timeout=timeout)
+    except ServerNoAnswer as exc:
+        raise ServerNoAnswer(f"{context} failed: {exc}") from exc
     except RuntimeError as exc:
         raise RuntimeError(f"{context} failed: {exc}") from exc
     except Exception as exc:

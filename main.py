@@ -2054,7 +2054,11 @@ def _run_batch(
             st.warning(f"Map artifact unavailable: {map_error}")
         if error_count:
             generation_error = f"{error_count}/{prompt_count} prompts failed. See batch chat details."
-        trace_error = None if (not auto_trace or result["summary"].get("trace_supported")) else "No trace rows captured."
+        trace_errors = [record["trace_error"] for record in result["records"] if record.get("trace_error")]
+        if trace_errors:
+            trace_error = f"{len(trace_errors)}/{prompt_count} prompts have no trace. {trace_errors[0]}"
+        elif auto_trace and not result["summary"].get("trace_supported"):
+            trace_error = "No trace rows captured."
     except Exception as exc:
         generation_error = str(exc)
         log_send_event(

@@ -80,6 +80,10 @@ Server health:
 - `check_server()` calls `/v1/models`, then `/glass-skull/info`.
 - `LlamaServerStatus` records model IDs, raw router model items, Glass Skull availability, direct activation steering status, activation patch support, latency, and errors.
 
+Failures (a `RuntimeError`):
+
+- `ServerNoAnswer`: the server refused or dropped the connection, or let the timeout go by. The message names the URL and the wait.
+
 Glass Skull info:
 
 - `get_glass_info(base_url, model_alias)` calls `GET /glass-skull/info`, with `?model=<alias>` when an alias is provided.
@@ -449,6 +453,8 @@ This is distinct from direct activation steering. Direct steering is hook-level 
 3. Normalizes trace rows or records a trace-unavailable row.
 4. Appends output records to JSONL.
 5. Writes artifact, report, and derived CSVs.
+
+A failed trace is the record's `trace_error` and does not fail its prompt. Once a request gets `ServerNoAnswer`, the same kind is not sent again for the prompts left, which are recorded as not sent or not traced.
 
 ## Launcher And Managed llama.cpp
 
