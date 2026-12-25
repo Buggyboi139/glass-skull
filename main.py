@@ -52,6 +52,7 @@ from glass_skull.benchmarks import BENCHMARK_MAX_QUESTIONS, list_benchmarks, loa
 from glass_skull.experiment_store import create_experiment_dir, latest_run_artifacts, load_pinned_runs, load_run_artifact, prune_experiments, prune_experiments_keep_latest, save_activation_patch_recipe, toggle_pinned_run, write_json, write_run_artifact
 from glass_skull.fuzzing import run_fuzz_experiment
 from glass_skull.llama_client import (
+    ServerNoAnswer,
     activation_patch_diagnostic,
     activation_patch_supported,
     chat_completion,
@@ -3634,10 +3635,19 @@ def _render_jlens_heatmap(project_out_supported: bool, final_layer: int) -> None
         x=frame["positions"],
         y=labels,
         z=frame["z"],
-        customdata=frame["hover"],
         colorscale="Viridis",
         colorbar={"title": "top-1 p"},
-        hovertemplate="position %{x}<br>%{y}<br>%{customdata}<extra></extra>",
+        hoverinfo="skip",
+    ))
+    # Plotly sends no selection from a heatmap, so an unseen marker on every
+    # cell, row by row, takes the hover and the click
+    fig.add_trace(go.Scatter(
+        x=frame["positions"] * len(labels),
+        y=[label for label in labels for _ in frame["positions"]],
+        text=[text for row in frame["hover"] for text in row],
+        mode="markers",
+        marker={"opacity": 0},
+        hovertemplate="position %{x}<br>%{y}<br>%{text}<extra></extra>",
     ))
     fig.update_layout(
         template="plotly_dark",
@@ -3646,6 +3656,8 @@ def _render_jlens_heatmap(project_out_supported: bool, final_layer: int) -> None
         xaxis={"tickmode": "array", "tickvals": frame["positions"], "ticktext": frame["pieces"], "title": "token"},
         yaxis={"title": "residual layer"},
         height=max(360, 24 * len(frame["layers"])),
+        hovermode="closest",
+        hoverdistance=-1,  # however wide a cell is, the nearest marker is its own
     )
     event = st.plotly_chart(
         fig,
@@ -3656,10 +3668,8 @@ def _render_jlens_heatmap(project_out_supported: bool, final_layer: int) -> None
     )
     points = event.get("selection", {}).get("points", []) if isinstance(event, dict) else []
     if points:
-        point = points[0]
-        point_index = point.get("point_index") or point.get("pointIndex")
-        if isinstance(point_index, (list, tuple)) and len(point_index) == 2:
-            row_index, col_index = int(point_index[0]), int(point_index[1])
+        row_index, col_index = divmod(int(points[0]["point_index"]), len(frame["positions"]))
+        if row_index < len(frame["layers"]):
             st.session_state.jlens_selected_cell = {
                 "layer": frame["layers"][row_index],
                 "position": frame["positions"][col_index],
@@ -3699,15 +3709,20 @@ def render_jacobian_lens_section(model_meta: dict | None, local_glass_info: dict
     ui.section_header("Jacobian Lens", "Read each residual layer through the model head, then steer or ablate what it predicts.")
     ensure_jlens_dirs()
     info = local_glass_info or {}
+    no_answer = ""
     try:
         info = _jlens_live_info()
         invalidate_live_model_dependent_state(st.session_state, info)
         if st.session_state.llama_status is not None:
             st.session_state.llama_status.glass_info = info
+    except ServerNoAnswer as exc:
+        no_answer = str(exc)
     except Exception:
         pass
     supported = jacobian_lens_supported(info)
-    if not supported:
+    if no_answer:
+        st.warning(f"{no_answer}. Is the server running at the Server URL in Settings? One that is still loading its model may not answer yet.")
+    elif not supported:
         st.warning("This server does not advertise Jacobian Lens support. Rebuild it with scripts/setup_llama_cpp_glass.py. Plain chat remains available.")
 
     d_model = int(info.get("embedding_width") or (model_meta or {}).get("hiddenSize") or 0)

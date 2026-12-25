@@ -209,3 +209,47 @@ def test_batch_keeps_its_replies_when_only_tracing_fails(server: FakeServer) -> 
     assert status["generation_error"] is None
     assert status["trace_captured"] is False
     assert "2/2 prompts have no trace" in status["trace_error"] and "no trace endpoint" in status["trace_error"]
+
+
+# finding your way
+
+
+def test_lens_page_tells_a_server_that_is_off_from_one_without_the_patch(server: FakeServer) -> None:
+    app = open_app()
+    server.errors["/glass-skull/info"] = llama_client.ServerNoAnswer("Request failed for http://127.0.0.1:8080: Connection refused")
+    go_to(app, "jlens")
+    assert "Connection refused" in texts(app.warning)
+    assert "Rebuild it" not in texts(app.warning)
+
+    server.errors["/glass-skull/info"] = RuntimeError("HTTP 404: File Not Found")
+    app.run()
+    assert "Rebuild it" in texts(app.warning)
+
+
+def test_clicking_a_lens_cell_offers_its_tokens(server: FakeServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    figures: list[Any] = []
+
+    def plotly_chart(figure: Any, **kwargs: Any) -> dict[str, Any]:
+        figures.append(figure)
+        return {"selection": {"points": [{"curve_number": 1, "point_index": 3}]}}
+
+    monkeypatch.setattr(streamlit, "plotly_chart", plotly_chart)
+    app = open_app()
+    go_to(app, "jlens")
+    app.session_state["jlens_last_trace"] = {"layer_inputs": [
+        {"layer": layer, "token_index": position, "norm": 4.0, "lens": {"top_tokens": [{"id": 7, "piece": f"top-{layer}-{position}", "prob": 0.5}]}}
+        for layer in (0, 2, 12) for position in (3, 4)
+    ]}
+    app.run()
+
+    # Plotly reports clicks on markers, never on a heatmap's cells
+    markers = next(trace for trace in figures[-1].data if trace.type == "scatter")
+    assert len(markers.x) == len(markers.y) == 6
+    assert (markers.x[3], markers.y[3]) == (4, "L2")
+    assert app.session_state["jlens_selected_cell"] == {"layer": 2, "position": 4}
+    assert "top-2-4" in texts(app.markdown)
+
+    widget(app.button, "Steer +").click().run()
+    assert not app.exception
+    added = app.session_state["jlens_interventions"]
+    assert [(item["kind"], item["layer"], item["token_id"]) for item in added] == [("steer", 2, 7)]
