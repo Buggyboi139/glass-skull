@@ -57,7 +57,7 @@ The older multi-backend framing is gone in practice. `normalize_chat_backend()` 
 Important UI functions in `main.py`:
 
 - `render_run_section()`: single-message and batch controls, trace toggle, generation controls.
-- `render_command_deck_model_selector()`: top-level active router model dropdown backed by the cached `/v1/models` inventory.
+- `render_command_deck_model_selector()`: top-level active router model dropdown backed by the cached `/v1/models` inventory. `change_router_model()` applies a change here, above the page's other widgets, for both dropdowns (Settings hands its pick over in `router_model_pending_alias`); one that fails puts both back on the model in use and says why.
 - `_run_single_prompt()`: trace then generate, persist artifact/report/log, update chat.
 - `_run_batch()`: run multiple prompts through `run_fuzz_experiment()`, persist artifact/report.
 - `render_map_section()`: build and render activation-map payload from the latest artifact.

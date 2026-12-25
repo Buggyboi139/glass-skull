@@ -112,6 +112,60 @@ def texts(items: Any) -> str:
     return "\n".join(str(item.value) for item in items)
 
 
+# choosing a model
+
+
+def test_model_that_fails_to_load_leaves_the_page_on_the_one_in_use(server: FakeServer) -> None:
+    server.errors["model-b"] = RuntimeError("HTTP 500: model failed to load")
+    app = open_app()
+
+    # before, the page asked the server for it again on every rerun and never settled
+    widget(app.selectbox, "Active model").select("model-b").run()
+
+    assert not app.exception
+    assert app.session_state["llama_model_alias"] == "model-a"
+    assert widget(app.selectbox, "Active model").value == "model-a"
+    assert widget(app.selectbox, "Model").value == "model-a"
+    assert "model-b" in texts(app.error) and "model failed to load" in texts(app.error)
+    assert server.count("/glass-skull/info") == 1
+
+    server.errors.clear()
+    widget(app.selectbox, "Active model").select("model-b").run()
+    assert app.session_state["llama_model_alias"] == "model-b"
+    assert not app.error
+
+
+@pytest.mark.parametrize("dropdown", ["Active model", "Model"])
+def test_model_can_be_changed_with_a_map_on_the_page(server: FakeServer, dropdown: str) -> None:
+    app = open_app()
+    for alias in ("model-b", "model-a"):
+        send(app, "hello there")
+        assert widget(app.selectbox, "Prompt")  # the map's own controls
+        widget(app.selectbox, dropdown).select(alias).run()
+
+        assert not app.exception and not app.error
+        assert app.session_state["llama_model_alias"] == alias
+        assert app.session_state["llama_model_path"] == f"/models/{alias}-v1.gguf"
+        assert widget(app.selectbox, "Active model").value == alias
+        assert widget(app.selectbox, "Model").value == alias
+        # what the server just said about the model is kept, not thrown away
+        assert app.session_state["llama_status"].glass_info["model"]["id"] == alias
+        assert app.session_state["last_behavior_artifact"] is None
+
+
+def test_refresh_models_clears_the_map_when_the_server_has_other_weights(server: FakeServer) -> None:
+    app = open_app()
+    widget(app.button, "Refresh models").click().run()
+    send(app, "hello there")
+    server.weights = "v2"
+
+    widget(app.button, "Refresh models").click().run()
+
+    assert not app.exception
+    assert app.session_state["server_check_status"].startswith("Server: online")
+    assert app.session_state["last_behavior_artifact"] is None
+
+
 # runs
 
 

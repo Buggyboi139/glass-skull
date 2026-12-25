@@ -189,6 +189,8 @@ def init_state() -> None:
         "router_models_auto_refreshed": False,
         "router_models_refreshed_url": "",
         "router_model_selector_sync_alias": "",
+        "router_model_pending_alias": "",
+        "router_model_error": "",
         "command_deck_model_selector": "",
         "settings_model_selector": "",
         "llama_model_alias": "",
@@ -481,6 +483,7 @@ def check_configured_server() -> None:
     ensure_router_model_alias_from_items(model_items)
     st.session_state.router_models_auto_refreshed = True
     st.session_state.router_models_refreshed_url = str(st.session_state.llama_url).strip()
+    st.session_state.router_model_error = ""
     st.session_state.server_check_status = server_status_label("Server", st.session_state.llama_status)
 
 
@@ -2547,10 +2550,30 @@ def apply_router_model_selection(selected_model_alias: str) -> None:
     next_model_path = _backend_info_model_path(selected_info)
     st.session_state.llama_model_alias = selected_model_alias
     st.session_state.llama_model_path = next_model_path
+    # clear for the new model here: left to the next run, it would also clear the status read below
+    invalidate_model_dependent_state(st.session_state, next_model_path, selected_model_alias)
     st.session_state.llama_status = check_server(st.session_state.llama_url, model_alias=selected_model_alias, timeout=10.0)
     invalidate_live_model_dependent_state(st.session_state, st.session_state.llama_status.glass_info)
     cache_router_model_items(st.session_state, _router_model_items(st.session_state.llama_status))
     st.session_state.router_model_selector_sync_alias = selected_model_alias
+
+
+def change_router_model(selected_model_alias: str) -> None:
+    """Load the model picked in either dropdown, then rerun. Only call this
+    from the Command Deck, above the page's other widgets: a new model resets
+    session keys that the map's widgets own once they are on the page."""
+    try:
+        with st.spinner("Loading model metadata..."):
+            apply_router_model_selection(selected_model_alias)
+        st.session_state.router_model_error = ""
+        st.session_state.settings_status = "Model changed. Cached backend info and trace artifacts were cleared."
+    except Exception as exc:
+        # put both dropdowns back on the model in use: left on the one that
+        # failed, every rerun would ask the server for it again without end
+        st.session_state.router_model_selector_sync_alias = st.session_state.llama_model_alias
+        st.session_state.router_model_error = f"Could not switch to {selected_model_alias}: {exc}"
+        st.session_state.settings_status = st.session_state.router_model_error
+    st.rerun()
 
 
 def render_command_deck_model_selector() -> None:
@@ -2559,17 +2582,16 @@ def render_command_deck_model_selector() -> None:
     with selector_cols[0]:
         if model_items:
             labels, option_ids, current_alias, _ = _router_model_selector_state(model_items)
+            pending_alias = st.session_state.router_model_pending_alias
+            st.session_state.router_model_pending_alias = ""
+            if pending_alias in option_ids and pending_alias != current_alias:
+                change_router_model(pending_alias)
             _sync_router_model_selector_keys(option_ids, current_alias, "command_deck_model_selector")
             selected_model_alias = st.selectbox("Active model", option_ids, format_func=lambda value: labels.get(value, value), key="command_deck_model_selector")
             if selected_model_alias != current_alias:
-                try:
-                    with st.spinner("Loading model metadata..."):
-                        apply_router_model_selection(selected_model_alias)
-                    st.session_state.settings_status = "Model changed. Cached backend info and trace artifacts were cleared."
-                    st.rerun()
-                except Exception as exc:
-                    st.session_state.settings_status = f"Model selection failed: {exc}"
-                    st.rerun()
+                change_router_model(selected_model_alias)
+            if st.session_state.router_model_error:
+                st.error(st.session_state.router_model_error)
         else:
             st.caption("Model list unavailable. Use Settings > Refresh models.")
     with selector_cols[1]:
@@ -3848,14 +3870,9 @@ def render_settings_expander(local_context: dict) -> None:
             _sync_router_model_selector_keys(option_ids, current_alias, "settings_model_selector")
             selected_model_alias = st.selectbox("Model", option_ids, format_func=lambda value: labels.get(value, value), key="settings_model_selector")
             if selected_model_alias != current_alias:
-                try:
-                    with st.spinner("Loading model metadata..."):
-                        apply_router_model_selection(selected_model_alias)
-                    st.session_state.settings_status = "Model changed. Cached backend info and trace artifacts were cleared."
-                    st.rerun()
-                except Exception as exc:
-                    st.session_state.settings_status = f"Model selection failed: {exc}"
-                    st.rerun()
+                # the Command Deck loads it at the top of the next run
+                st.session_state.router_model_pending_alias = selected_model_alias
+                st.rerun()
             if st.session_state.get("llama_model_path"):
                 st.caption(f"GGUF path: {st.session_state.llama_model_path}")
         else:
@@ -3865,9 +3882,9 @@ def render_settings_expander(local_context: dict) -> None:
             key="llama_server_bin",
             help="Saved for launcher configuration. Changing this field does not restart the currently running backend.",
         )
-        if st.button("Refresh models", key="settings_check_server", width="stretch"):
-            check_configured_server()
-            st.rerun()
+        # as a callback it runs before the page's widgets: other weights behind
+        # the same address reset session keys that the map's widgets own
+        st.button("Refresh models", key="settings_check_server", width="stretch", on_click=check_configured_server)
         st.number_input(
             "Experiments disk cap (GB)",
             min_value=0.0,
