@@ -11,7 +11,8 @@ Recognized fields per item (case/space-insensitive):
 - question: question | prompt | input | problem | q
 - answer:   answer | expected | target | correct_answer | answer_key |
             solution | output | a  (an integer answer with choices is
-            treated as a choice index)
+            treated as a choice index; one of the choices' own texts, as
+            that choice)
 - choices (optional): choices | options — rendered as A) B) C) ...
 """
 from __future__ import annotations
@@ -73,6 +74,11 @@ def _coerce_item(obj: Any) -> dict[str, Any] | None:
         answer = chr(65 + raw_answer)
     else:
         answer = str(raw_answer).strip()
+        text = _norm(answer)
+        texts = [_norm(choice) for choice in choices or []]
+        # with choices the model is asked for a letter, so the answer has to be one too
+        if text in texts and text not in set(_choice_letters(texts)):
+            answer = chr(65 + texts.index(text))
     item: dict[str, Any] = {"question": str(question).strip(), "answer": answer}
     if choices:
         item["choices"] = choices
@@ -178,6 +184,10 @@ def _norm(text: Any) -> str:
     return collapsed.strip(" .,:;!?\"'()")
 
 
+def _choice_letters(choices: list[str]) -> str:
+    return "".join(chr(97 + index) for index in range(min(len(choices), 26)))
+
+
 def grade_response(response: str, answer: str, choices: list[str] | None = None) -> bool:
     """Normalized answer matching: standalone-letter extraction for multiple
     choice, whole-token match for short answers, containment otherwise."""
@@ -186,9 +196,9 @@ def grade_response(response: str, answer: str, choices: list[str] | None = None)
     if not resp or not ans:
         return False
     if choices and len(ans) == 1 and ans.isalpha():
-        valid_letters = {chr(97 + index) for index in range(len(choices))}
-        match = re.search(r"\b([a-z])\b", resp)
-        if match and match.group(1) in valid_letters:
+        # only letters that name a choice: "I think B" and "It's B" answer B
+        match = re.search(rf"\b([{_choice_letters(choices)}])\b", resp)
+        if match:
             return match.group(1) == ans
         index = ord(ans) - 97
         if 0 <= index < len(choices):

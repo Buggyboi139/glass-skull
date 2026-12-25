@@ -79,6 +79,23 @@ def test_grade_response_multiple_choice_and_free_answers() -> None:
     assert not bench.grade_response("anything", "")
 
 
+def test_multiple_choice_answers_given_as_text_or_said_in_words(tmp_path) -> None:
+    # the model is asked for a letter, so an answer given as a choice's text becomes its letter
+    path = _write(tmp_path / "qa.jsonl", "\n".join(json.dumps(row) for row in [
+        {"question": "Capital of Italy?", "choices": ["Paris", "Rome"], "answer": "Rome"},
+        {"question": "1+1?", "choices": ["1", "2", "3"], "answer": "2"},
+        {"question": "Universal recipient?", "choices": ["A", "B", "AB", "O"], "answer": "AB"},
+        {"question": "Pick", "choices": ["red", "blue"], "answer": "B"},
+        {"question": "Pick", "choices": ["red", "blue"], "answer": "yellow"},
+    ]))
+    assert [item["answer"] for item in bench.load_benchmark(path)] == ["B", "B", "C", "B", "yellow"]
+
+    choices = ["red", "blue", "green"]
+    assert bench.grade_response("I think B", "B", choices)
+    assert bench.grade_response("It's B.", "B", choices)
+    assert not bench.grade_response("I think C", "B", choices)
+
+
 def test_run_benchmark_goes_on_after_an_empty_reply() -> None:
     from glass_skull.llama_client import EmptyReply
 
