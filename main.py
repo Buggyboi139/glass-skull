@@ -18,7 +18,6 @@ from glass_skull.activation_patch import (
     build_activation_patch_backend_payload,
     build_activation_patch_recipe,
     compare_patch_outputs,
-    validate_activation_patch_recipe,
 )
 from glass_skull.behavior_profiles import get_behavior_profile
 from glass_skull.behavior_scoring import score_run_artifact
@@ -1458,7 +1457,10 @@ def render_direct_activation_steering_panel(glass_info: dict | None, model_meta:
 
 def render_activation_patch_panel(glass_info: dict | None) -> None:
     st.subheader("Activation Patch")
-    st.caption(activation_patch_diagnostic(glass_info))
+    if st.session_state.llama_status is None:
+        st.caption("The server has not been checked yet: Settings > Refresh models shows whether it can patch activations.")
+    else:
+        st.caption(activation_patch_diagnostic(glass_info))
     source_artifact = latest_behavior_artifact()
     selected_target = st.session_state.get("map_steering_selected_target")
     if isinstance(selected_target, dict) and selected_target.get("node_id"):
@@ -1513,14 +1515,19 @@ def render_activation_patch_panel(glass_info: dict | None) -> None:
     )
     st.session_state.loaded_activation_patch_recipe = recipe
     source_for_payload = source_artifact if mode in {"replace", "blend"} else None
+    # a recipe names the run it is compared with and the run it makes
+    has_source_run = bool(recipe["source_run_id"])
+    patched_run_id = new_run_id("patched")
+    run_recipe = {**recipe, "target_run_id": patched_run_id, "patched_run_id": patched_run_id}
 
-    try:
-        validate_activation_patch_recipe(recipe)
-        preview_payload = build_activation_patch_backend_payload(recipe, source_for_payload)
-        st.json(preview_payload["glass_skull"]["activation_patch"], expanded=False)
-    except Exception as exc:
-        st.warning(f"Patch preview unavailable: {exc}")
-        preview_payload = None
+    if not has_source_run:
+        st.info("Run a prompt first: a patched reply is compared with the latest run.")
+    else:
+        try:
+            preview_payload = build_activation_patch_backend_payload(run_recipe, source_for_payload)
+            st.json(preview_payload["glass_skull"]["activation_patch"], expanded=False)
+        except Exception as exc:
+            st.warning(f"Patch preview unavailable: {exc}")
 
     p1, p2 = st.columns(2)
     with p1:
@@ -1531,7 +1538,7 @@ def render_activation_patch_panel(glass_info: dict | None) -> None:
             except Exception as exc:
                 st.error(f"Could not save patch recipe: {exc}")
     with p2:
-        run_patch = st.button("Run patched generation", type="primary", width="stretch", disabled=not bool(patch_prompt.strip()))
+        run_patch = st.button("Run patched generation", type="primary", width="stretch", disabled=not (patch_prompt.strip() and has_source_run))
 
     if run_patch:
         try:
@@ -1539,8 +1546,7 @@ def render_activation_patch_panel(glass_info: dict | None) -> None:
             current_info = get_glass_info(backend_url, model_alias=st.session_state.llama_model_alias)
             if not activation_patch_supported(current_info):
                 raise RuntimeError(activation_patch_diagnostic(current_info))
-            patch_payload = build_activation_patch_backend_payload(recipe, source_for_payload)
-            patched_run_id = new_run_id("patched")
+            patch_payload = build_activation_patch_backend_payload(run_recipe, source_for_payload)
             patched_output = chat_completion(
                 backend_url,
                 patch_prompt,
@@ -1560,7 +1566,7 @@ def render_activation_patch_panel(glass_info: dict | None) -> None:
             )
             st.session_state.last_activation_patch_comparison = {
                 **comparison,
-                "recipe": recipe,
+                "recipe": run_recipe,
             }
             st.success(f"Patched generation complete: {patched_run_id}")
         except Exception as exc:

@@ -211,6 +211,27 @@ def test_batch_keeps_its_replies_when_only_tracing_fails(server: FakeServer) -> 
     assert "2/2 prompts have no trace" in status["trace_error"] and "no trace endpoint" in status["trace_error"]
 
 
+def test_patched_generation_runs_against_the_latest_run(server: FakeServer) -> None:
+    app = open_app()
+    run_patch = widget(app.button, "Run patched generation")
+    assert run_patch.disabled
+    assert "Run a prompt first" in texts(app.info)
+
+    send(app, "hello there")
+    assert "Patch preview unavailable" not in texts(app.warning)
+    server.reply = "patched words come out"
+    widget(app.button, "Run patched generation").click().run()
+
+    assert not app.exception and not app.error
+    comparison = app.session_state["last_activation_patch_comparison"]
+    assert comparison["baseline_output"] == "plain words come out"
+    assert comparison["patched_output"] == "patched words come out"
+    assert comparison["recipe"]["source_run_id"] == app.session_state["last_behavior_artifact"]["run_id"]
+    assert comparison["recipe"]["target_run_id"] == comparison["patched_run_id"]
+    sent = [body for path, body in server.requests if path == "/v1/chat/completions"][-1]
+    assert sent["glass_skull"]["activation_patch"]["patches"][0]["mode"] == "zero"
+
+
 # finding your way
 
 
