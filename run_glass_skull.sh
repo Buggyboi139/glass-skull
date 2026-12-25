@@ -357,4 +357,6 @@ echo "llama.cpp: http://$LLAMA_HOST:$LLAMA_PORT"
 echo
 
 export STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+# the page is drawn dark: on a light base, Streamlit's own messages can't be read on it
+export STREAMLIT_THEME_BASE=dark
 python -m streamlit run main.py --server.address "$ADDRESS" --server.port "$PORT" --server.headless "$STREAMLIT_SERVER_HEADLESS"

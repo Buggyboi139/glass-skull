@@ -2647,11 +2647,12 @@ def _fetch_graft_glass_info() -> dict:
     tab asks the server at the moment the depth or width actually matters.
     Generous timeout: the router may need to load the model first."""
     try:
-        info = get_glass_info(
-            st.session_state.llama_url,
-            model_alias=st.session_state.llama_model_alias or None,
-            timeout=300.0,
-        )
+        with st.spinner("Asking the server about the model (it may have to load it first)..."):
+            info = get_glass_info(
+                st.session_state.llama_url,
+                model_alias=st.session_state.llama_model_alias or None,
+                timeout=300.0,
+            )
         return info if isinstance(info, dict) else {}
     except Exception:
         return {}
@@ -3937,14 +3938,14 @@ def render_settings_expander(local_context: dict) -> None:
         render_server_status_panel()
         ui.property_list(display_property_rows(local_context["property_rows"]))
         for err in local_context["errors"]:
-            st.warning(f"{err}. Update the GGUF model path in Settings.")
+            st.warning(f"{err}. The path comes from the server for the active model; until this computer can read that file, its metadata and tensors stay unknown here.")
         tensors = local_context.get("tensors_df", pd.DataFrame())
         st.subheader(f"Tensor index: {len(tensors)} GGUF tensor entries" if not tensors.empty else "Tensor index")
         plot_if_present(gguf_tensor_shape_scatter_fig(tensors), key_hint="tensor_shape")
         if not tensors.empty:
             st.dataframe(tensors, width="stretch", height=220)
         else:
-            ui.empty_state("No tensor index", "Update the GGUF model path in Settings or choose a readable GGUF file.")
+            ui.empty_state("No tensor index", "Read from the active model's GGUF file. Choose a model in the Command Deck whose file is on this computer.")
 
 
 def run_app() -> None:

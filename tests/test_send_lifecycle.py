@@ -4,6 +4,7 @@ import ast
 import time
 import traceback
 import types
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -137,6 +138,9 @@ class FakeStreamlit:
         placeholder = FakePlaceholder(self)
         self.placeholders.append(placeholder)
         return placeholder
+
+    def spinner(self, text: str) -> Any:
+        return nullcontext()
 
     def rerun(self) -> None:
         raise RerunSignal()

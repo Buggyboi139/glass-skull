@@ -18,7 +18,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 python -m compileall main.py glass_skull scripts smoke_check.py
 python smoke_check.py
-streamlit run main.py
+streamlit run main.py --theme.base dark
 ```
 
 Or use the launcher:

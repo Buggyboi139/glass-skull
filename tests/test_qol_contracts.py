@@ -551,3 +551,10 @@ def test_launcher_runs_streamlit_headless_to_avoid_duplicate_browser_windows() -
 
     assert 'STREAMLIT_SERVER_HEADLESS="${STREAMLIT_SERVER_HEADLESS:-true}"' in launcher_source
     assert '--server.headless "$STREAMLIT_SERVER_HEADLESS"' in launcher_source
+
+
+def test_app_is_started_on_the_dark_base_its_page_is_drawn_for() -> None:
+    launcher_source = Path("run_glass_skull.sh").read_text(encoding="utf-8")
+
+    assert launcher_source.index("export STREAMLIT_THEME_BASE=dark") < launcher_source.index("streamlit run main.py")
+    assert "streamlit run main.py --theme.base dark" in Path("README.md").read_text(encoding="utf-8")
