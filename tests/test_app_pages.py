@@ -235,6 +235,19 @@ def test_patched_generation_runs_against_the_latest_run(server: FakeServer) -> N
 # finding your way
 
 
+def test_clicking_the_open_tab_again_stays_on_it(server: FakeServer) -> None:
+    app = open_app()
+    for tab in ("graft", "jlens", "chat"):
+        go_to(app, tab)
+        widget(app.segmented_control, "Workspace").set_value(None).run()  # what that click sends
+        assert app.session_state["command_deck_tab"] == tab
+
+    go_to(app, "micro")
+    widget(app.segmented_control, "Mode").set_value("Batch run").run()
+    widget(app.segmented_control, "Mode").set_value(None).run()
+    assert app.session_state["active_run_mode"] == "Batch run"
+
+
 def test_lens_page_tells_a_server_that_is_off_from_one_without_the_patch(server: FakeServer) -> None:
     app = open_app()
     server.errors["/glass-skull/info"] = llama_client.ServerNoAnswer("Request failed for http://127.0.0.1:8080: Connection refused")

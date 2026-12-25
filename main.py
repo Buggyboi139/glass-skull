@@ -151,6 +151,14 @@ def ensure_widget_choice(key: str, options: list[Any], default: Any) -> Any:
     return st.session_state[key]
 
 
+def ensure_segmented_choice(key: str, options: list[Any], default: Any) -> Any:
+    """ensure_widget_choice for a segmented control, where a click on the
+    chosen option clears it: that option stays instead of the default."""
+    kept_key = f"{key}_kept"
+    st.session_state[kept_key] = ensure_widget_choice(key, options, st.session_state.get(kept_key, default))
+    return st.session_state[kept_key]
+
+
 def log_send_event(event: str, **fields: Any) -> None:
     entry = {
         "timestamp": datetime.now().isoformat(timespec="milliseconds"),
@@ -1667,7 +1675,7 @@ def render_run_section(active_backend: str, summary: dict, local_glass_info: dic
     run_mode_col, steering_col = st.columns([2.2, 1])
     with run_mode_col:
         run_mode_options = ["Single message", "Batch run"]
-        ensure_widget_choice("active_run_mode", run_mode_options, "Single message")
+        ensure_segmented_choice("active_run_mode", run_mode_options, "Single message")
         st.segmented_control("Mode", run_mode_options, key="active_run_mode")
         mode = st.session_state.active_run_mode
     with steering_col:
@@ -2327,7 +2335,7 @@ def render_map_section(summary: dict, local_context: dict, local_glass_info: dic
                 ui.empty_state("Activation map unavailable", "No activation summaries were captured for this run.")
             else:
                 aggregate_options = ["prompt", "label", "all"]
-                ensure_widget_choice("map_aggregate_group", aggregate_options, "label")
+                ensure_segmented_choice("map_aggregate_group", aggregate_options, "label")
                 group = st.segmented_control("Aggregate", aggregate_options, key="map_aggregate_group")
                 heat_df = batch_heatmap_df(artifact, group_by=group)
                 plot_if_present(label_activation_heatmap(heat_df) if group == "label" else batch_activation_heatmap(heat_df), key_hint="map_heat")
@@ -3973,7 +3981,7 @@ def run_app() -> None:
     # across reruns (st.tabs snaps back to the first tab on every rerun);
     # persisted widget keys survive the unrendered tab via keep_ui_settings_alive.
     deck_tabs = {"micro": "Micro · Node Mapping", "graft": "Activation Graft", "jlens": "Jacobian Lens", "chat": "Chat"}
-    ensure_widget_choice("command_deck_tab", list(deck_tabs), "micro")
+    ensure_segmented_choice("command_deck_tab", list(deck_tabs), "micro")
     active_deck_tab = st.segmented_control(
         "Workspace",
         list(deck_tabs),
