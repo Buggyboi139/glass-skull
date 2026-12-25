@@ -3567,7 +3567,7 @@ def _jlens_send_message(prompt: str) -> None:
             "content": output or "(empty)",
             "interventions": len(st.session_state.jlens_interventions),
         })
-        save_chat(st.session_state.jlens_chat_messages, label="Jacobian Lens chat")
+        save_chat(st.session_state.jlens_chat_messages, label="Jacobian Lens chat", workspace="jlens")
 
         if st.session_state.jlens_auto_trace and jacobian_lens_supported(info):
             lens_status = get_lens_status(

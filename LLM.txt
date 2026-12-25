@@ -359,7 +359,7 @@ Configured directories are in `glass_skull/config.py`:
 
 `glass_skull/experiment_store.py` handles run directories, JSON/JSONL/CSV writes, activation patch recipe storage, and latest artifact listing.
 
-`glass_skull/chat_store.py` stores chats as timestamped JSON files.
+`glass_skull/chat_store.py` stores chats as timestamped JSON files, each with the `workspace` it came from; `Load latest chat` in Micro takes only Micro's.
 
 `glass_skull/logger.py` writes SQLite run/observation/edge logs.
 

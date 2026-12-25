@@ -25,7 +25,7 @@ def _unique_chat_path(chat_id: str) -> Path:
     raise RuntimeError("Could not create a unique chat id.")
 
 
-def save_chat(messages: list[dict[str, Any]], label: str = "chat") -> Path | None:
+def save_chat(messages: list[dict[str, Any]], label: str = "chat", workspace: str = "micro") -> Path | None:
     if not messages:
         return None
     CHAT_DIR.mkdir(parents=True, exist_ok=True)
@@ -37,6 +37,7 @@ def save_chat(messages: list[dict[str, Any]], label: str = "chat") -> Path | Non
     payload = {
         "id": path.stem,
         "label": first_user[:120] or label,
+        "workspace": workspace,
         "created_at": created_at,
         "message_count": len(messages),
         "messages": messages,
@@ -57,6 +58,7 @@ def list_chats() -> list[dict[str, Any]]:
             {
                 "id": payload.get("id") or path.stem,
                 "label": payload.get("label") or path.stem,
+                "workspace": payload.get("workspace") or "micro",
                 "created_at": payload.get("created_at", ""),
                 "message_count": payload.get("message_count", len(payload.get("messages", []))),
                 "path": str(path),
@@ -66,15 +68,13 @@ def list_chats() -> list[dict[str, Any]]:
 
 
 def load_chat(chat_id: str | None = None) -> list[dict[str, Any]]:
-    chats = list_chats()
-    if not chats:
-        return []
+    """The chat with this id, or the latest of the Micro workspace's own."""
     if chat_id is None:
-        selected = chats[0]
+        selected = next((row for row in list_chats() if row["workspace"] == "micro"), None)
     else:
-        selected = next((row for row in chats if row["id"] == chat_id), None)
-        if selected is None:
-            return []
+        selected = next((row for row in list_chats() if row["id"] == chat_id), None)
+    if selected is None:
+        return []
     payload = json.loads(Path(selected["path"]).read_text(encoding="utf-8"))
     messages = payload.get("messages", [])
     return messages if isinstance(messages, list) else []

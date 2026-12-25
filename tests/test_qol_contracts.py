@@ -80,6 +80,23 @@ def test_chat_ids_do_not_collide_and_missing_chat_does_not_load_latest(tmp_path:
     assert chat_store.load_chat("missing") == []
 
 
+def test_latest_chat_is_the_micro_workspaces_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import glass_skull.chat_store as chat_store
+
+    monkeypatch.setattr(chat_store, "CHAT_DIR", tmp_path)
+    chat_store.save_chat([{"role": "user", "content": "a micro run"}])
+    # the later of the two by name: Micro's "Load latest chat" used to bring this one in
+    lens = chat_store.save_chat([{"role": "user", "content": "zz a lens chat"}], label="Jacobian Lens chat", workspace="jlens")
+
+    assert chat_store.load_chat()[0]["content"] == "a micro run"
+    assert chat_store.load_chat(lens.stem)[0]["content"] == "zz a lens chat"
+
+    older = json.loads(next(tmp_path.glob("*a_micro_run*.json")).read_text(encoding="utf-8"))
+    del older["workspace"]
+    (tmp_path / "99990101_000000_older.json").write_text(json.dumps({**older, "messages": [{"role": "user", "content": "from an older version"}]}), encoding="utf-8")
+    assert chat_store.load_chat()[0]["content"] == "from an older version"
+
+
 def test_llama_paths_honors_launcher_server_bin_env(monkeypatch: pytest.MonkeyPatch) -> None:
     import glass_skull.llama_paths as llama_paths
 
